@@ -82,7 +82,7 @@ fn worker(
     rx: mpsc::Receiver<()>,
     ci: bool,
     probe: bool,
-    report: impl Fn(String),
+    report: impl Fn(&'static str, String),
 ) {
     let mut file = None;
     let mut position = 0;
@@ -112,11 +112,14 @@ fn worker(
                     FileSource::open(req.fixture, ci)
                 };
                 file = Some(opened?);
-                report(format!(
-                    "{} open_sample_us={}",
-                    req.fixture.name(),
-                    before.elapsed().as_micros()
-                ));
+                report(
+                    "open",
+                    format!(
+                        "{} open_sample_us={}",
+                        req.fixture.name(),
+                        before.elapsed().as_micros()
+                    ),
+                );
             }
             Ok::<_, stratapad_core::FixtureError>(())
         })();
@@ -254,12 +257,13 @@ fn main() -> std::process::ExitCode {
 }
 
 fn report_failure(message: String) -> std::process::ExitCode {
-    use std::io::Write;
     // Give startup errors a chance to reach the terminal, but never let a
     // stalled stderr consumer keep the process alive after the window closes.
     let (done, finished) = mpsc::channel();
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
     std::thread::spawn(move || {
-        let _ = writeln!(std::io::stderr(), "Stratapad: {message}");
+        let _guard = tracing::dispatcher::set_default(&dispatch);
+        measure::diagnostic("error", &format!("Stratapad: {message}"));
         let _ = done.send(());
     });
     let _ = finished.recv_timeout(std::time::Duration::from_millis(100));
@@ -299,7 +303,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         move || {
             request_close(&requests, &wake, || {
                 if let Err(e) = slint::quit_event_loop() {
-                    report(e.to_string());
+                    report("error", e.to_string());
                 }
             })
         }
@@ -486,7 +490,7 @@ mod tests {
         use std::{io, process::Command};
         const CHILD: &str = "STRATAPAD_PIPE_TEST_CHILD";
         if std::env::var_os(CHILD).is_some() {
-            measure::reporter(true)("sample".into());
+            measure::reporter(true)("open", "sample".into());
             assert!(measure::result().unwrap_err().contains("output"));
             return;
         }

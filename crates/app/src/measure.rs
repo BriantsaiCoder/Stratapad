@@ -20,22 +20,37 @@ pub fn benchmark_line(line: std::fmt::Arguments<'_>) {
     }
 }
 
-pub fn reporter(probe: bool) -> impl Fn(String) + Clone {
+pub fn diagnostic(stage: &'static str, line: &str) {
     use std::io::Write;
+    if stage == "error" {
+        tracing::error!(stage, message = %line);
+    } else {
+        tracing::info!(stage, message = %line);
+    }
+    // Preserve the standalone prototype's text output only when no subscriber
+    // is installed. A subscriber that filters an event must stay silent.
+    if tracing::dispatcher::get_default(|d| d.is::<tracing::subscriber::NoSubscriber>()) {
+        let _ = writeln!(std::io::stderr(), "{line}");
+    }
+}
+
+pub fn reporter(probe: bool) -> impl Fn(&'static str, String) + Clone {
     // Ordinary diagnostics are best effort. Neither rendering nor file reads
     // may wait for a terminal or a pipe consumer, even during shutdown.
     let queue = (!probe).then(|| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<String>(4);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(&'static str, String)>(4);
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
         std::thread::spawn(move || {
-            for line in rx {
-                let _ = writeln!(std::io::stderr(), "{line}");
+            let _guard = tracing::dispatcher::set_default(&dispatch);
+            for (stage, line) in rx {
+                diagnostic(stage, &line);
             }
         });
         tx
     });
-    move |line| {
+    move |stage, line| {
         if let Some(tx) = &queue {
-            let _ = tx.try_send(line);
+            let _ = tx.try_send((stage, line));
         } else {
             benchmark_line(format_args!("{line}"));
         }
@@ -49,7 +64,7 @@ fn ordinary_diagnostics_never_wait_for_stderr() {
     let (done, finished) = std::sync::mpsc::channel();
     let writer = std::thread::spawn(move || {
         for _ in 0..8 {
-            report("sample".into());
+            report("open", "sample".into());
         }
         let _ = done.send(());
     });
@@ -116,7 +131,7 @@ pub fn attach(
     ui: &Pad,
     start: Instant,
     probe: bool,
-    report: impl Fn(String) + 'static,
+    report: impl Fn(&'static str, String) + 'static,
 ) -> Result<(), String> {
     let handle = ui.as_weak();
     let mut before = start;
@@ -170,13 +185,16 @@ pub fn attach(
                 return;
             };
             if last.is_none() {
-                report(format!(
-                    "first_content_ms={:.3} scale={} rows={} cols={}",
-                    now.duration_since(start).as_secs_f64() * 1000.,
-                    w.window().scale_factor(),
-                    w.get_rows(),
-                    w.get_cols()
-                ));
+                report(
+                    "first_content",
+                    format!(
+                        "first_content_ms={:.3} scale={} rows={} cols={}",
+                        now.duration_since(start).as_secs_f64() * 1000.,
+                        w.window().scale_factor(),
+                        w.get_rows(),
+                        w.get_cols()
+                    ),
+                );
             }
             if !probe {
                 last = Some(now);
