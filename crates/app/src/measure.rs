@@ -20,17 +20,27 @@ pub fn benchmark_line(line: std::fmt::Arguments<'_>) {
     }
 }
 
+// Install only on diagnostic threads. The UI and reader must not inherit a
+// synchronous stderr writer for third-party events.
+pub fn diagnostics() -> tracing::subscriber::DefaultGuard {
+    let level = std::env::var("STRATAPAD_LOG")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(tracing::level_filters::LevelFilter::INFO);
+    let sink = tracing_subscriber::fmt()
+        .without_time()
+        .with_target(false)
+        .with_writer(std::io::stderr)
+        .with_max_level(level)
+        .finish();
+    tracing::subscriber::set_default(sink)
+}
+
 pub fn diagnostic(stage: &'static str, line: &str) {
-    use std::io::Write;
     if stage == "error" {
         tracing::error!(stage, message = %line);
     } else {
         tracing::info!(stage, message = %line);
-    }
-    // Preserve the standalone prototype's text output only when no subscriber
-    // is installed. A subscriber that filters an event must stay silent.
-    if tracing::dispatcher::get_default(|d| d.is::<tracing::subscriber::NoSubscriber>()) {
-        let _ = writeln!(std::io::stderr(), "{line}");
     }
 }
 
@@ -39,9 +49,8 @@ pub fn reporter(probe: bool) -> impl Fn(&'static str, String) + Clone {
     // may wait for a terminal or a pipe consumer, even during shutdown.
     let queue = (!probe).then(|| {
         let (tx, rx) = std::sync::mpsc::sync_channel::<(&'static str, String)>(4);
-        let dispatch = tracing::dispatcher::get_default(Clone::clone);
         std::thread::spawn(move || {
-            let _guard = tracing::dispatcher::set_default(&dispatch);
+            let _guard = diagnostics();
             for (stage, line) in rx {
                 diagnostic(stage, &line);
             }
@@ -54,6 +63,33 @@ pub fn reporter(probe: bool) -> impl Fn(&'static str, String) + Clone {
         } else {
             benchmark_line(format_args!("{line}"));
         }
+    }
+}
+
+#[test]
+fn diagnostics_respect_the_configured_level() {
+    const CHILD: &str = "STRATAPAD_DIAGNOSTIC_TEST_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let _guard = diagnostics();
+        diagnostic("open", "sample-open");
+        diagnostic("error", "sample-failure");
+        return;
+    }
+    for (level, visible) in [("info", true), ("warn", false)] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "measure::diagnostics_respect_the_configured_level",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("STRATAPAD_LOG", level)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stderr.contains("sample-open"), visible, "{stderr}");
+        assert!(stderr.contains("sample-failure"), "{stderr}");
     }
 }
 

@@ -235,9 +235,8 @@ fn report_failure(message: String) -> std::process::ExitCode {
     // Give startup errors a chance to reach the terminal, but never let a
     // stalled stderr consumer keep the process alive after the window closes.
     let (done, finished) = mpsc::channel();
-    let dispatch = tracing::dispatcher::get_default(Clone::clone);
     std::thread::spawn(move || {
-        let _guard = tracing::dispatcher::set_default(&dispatch);
+        let _guard = measure::diagnostics();
         measure::diagnostic("error", &format!("Stratapad: {message}"));
         let _ = done.send(());
     });
