@@ -36,4 +36,14 @@ jobs:
       - name: Report discontinued transitive packages without relaxing the workspace check
         run: |
           printf '[advisories]\nunsound = "all"\nunmaintained = "all"\n' > "$RUNNER_TEMP/transitive.toml"
-          cargo +stable deny --locked --offline --config "$RUNNER_TEMP/transitive.toml" check -W unmaintained advisories
+          report="$RUNNER_TEMP/advisories.jsonl"
+          cargo +stable deny --locked --offline --config "$RUNNER_TEMP/transitive.toml" --format json check -W unmaintained advisories 2>&1 | tee "$report"
+          jq -r 'select(.fields.code == "unmaintained") | .fields.advisory | [.id,.package] | @tsv' "$report" > "$RUNNER_TEMP/maintenance.tsv"
+          while read -r id package; do
+            case "$id" in
+              RUSTSEC-2026-0192|RUSTSEC-2026-0370|RUSTSEC-2026-0371|RUSTSEC-2026-0372|RUSTSEC-2026-0441|RUSTSEC-2026-0543)
+                echo "::warning::Tracked unmaintained dependency $package ($id)" ;;
+              *) echo "::error::Unreviewed maintenance advisory $id" && exit 1 ;;
+            esac
+          done < "$RUNNER_TEMP/maintenance.tsv"
+        shell: bash
