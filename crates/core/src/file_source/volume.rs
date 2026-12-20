@@ -539,6 +539,24 @@ fn a_fixed_child_needs_a_stable_path_to_the_root() {
     )
     .unwrap_err();
     assert!(err.to_string().contains("policy=3"));
+    assert!(err.is_policy_refusal());
+    let parent_error = check_chain(
+        2,
+        0,
+        |_| Ok(()),
+        |node| {
+            if node == 1 {
+                config(26, "get parent device")?;
+            }
+            Ok(node - 1)
+        },
+    )
+    .unwrap_err();
+    let message = parent_error.to_string();
+    assert!(
+        message.contains("node 1 at depth 1") && message.contains("CONFIGRET 26"),
+        "{message}"
+    );
     assert!(check_chain(2, 0, |_| Ok(()), |_| Err(io::Error::other("gone"))).is_err());
     assert!(check_chain(2, 0, |_| Ok(()), Ok).is_err());
 }
