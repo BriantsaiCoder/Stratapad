@@ -31,7 +31,15 @@ pub enum FixtureError {
         #[source]
         source: std::str::Utf8Error,
     },
-    #[error(transparent)]
+    #[error("{operation} PnP node {node} at depth {depth}: {source}")]
+    DeviceNode {
+        operation: &'static str,
+        node: u32,
+        depth: u32,
+        #[source]
+        source: Box<FixtureError>,
+    },
+    #[error("{0}")]
     Io(#[from] io::Error),
     #[error("benchmark requires a fixed local volume")]
     UnsupportedVolume,

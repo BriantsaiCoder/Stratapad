@@ -31,7 +31,9 @@ impl FixtureError {
     pub(super) fn is_policy_refusal(&self) -> bool {
         match self {
             Self::VolumePolicy(_) => true,
-            Self::Access { source, .. } => source.is_policy_refusal(),
+            Self::Access { source, .. } | Self::DeviceNode { source, .. } => {
+                source.is_policy_refusal()
+            }
             _ => false,
         }
     }
@@ -311,18 +313,17 @@ fn check_chain(
     // A controller or dock can be removable even when its child disk is fixed.
     // Bound traversal and fail closed on disappearing nodes or inconsistent trees.
     for depth in 0..64 {
-        check(node).map_err(|e| {
-            let message = format!("PnP node {node} at depth {depth}: {e}");
-            match e {
-                FixtureError::VolumePolicy(_) => FixtureError::VolumePolicy(message),
-                _ => io::Error::other(message).into(),
-            }
-        })?;
+        let context = |operation, source| FixtureError::DeviceNode {
+            operation,
+            node,
+            depth,
+            source: Box::new(source),
+        };
+        check(node).map_err(|e| context("query policy for", e))?;
         if node == root {
             return Ok(());
         }
-        node = parent(node)
-            .map_err(|e| io::Error::other(format!("parent of PnP node {node}: {e}")))?;
+        node = parent(node).map_err(|e| context("get parent of", e.into()))?;
     }
     Err(io::Error::other("device tree root not reached within 64 levels").into())
 }
@@ -481,6 +482,49 @@ fn missing_unrelated_device_does_not_veto_the_target() {
         ))
         .is_err()
     );
+}
+
+#[test]
+fn ancestor_failure_keeps_node_depth_and_original_error() {
+    use std::error::Error;
+    for parent_query in [true, false] {
+        let failed = check_chain(
+            3,
+            1,
+            |node| {
+                if node == 2 && !parent_query {
+                    return Err(io::Error::from_raw_os_error(5).into());
+                }
+                Ok(())
+            },
+            |node| {
+                if node == 2 && parent_query {
+                    return Err(io::Error::from_raw_os_error(5));
+                }
+                Ok(node - 1)
+            },
+        )
+        .unwrap_err();
+        let message = failed.to_string();
+        assert!(
+            message.contains("node 2") && message.contains("depth 1"),
+            "{message}"
+        );
+        assert!(!failed.is_policy_refusal());
+        let mut cause = failed.source();
+        while let Some(error) = cause {
+            if error.is::<io::Error>() {
+                break;
+            }
+            cause = error.source();
+        }
+        assert_eq!(
+            cause
+                .and_then(|e| e.downcast_ref::<io::Error>())
+                .and_then(io::Error::raw_os_error),
+            Some(5)
+        );
+    }
 }
 
 #[test]
