@@ -192,7 +192,7 @@ fn worker(
                 }
                 Err(e) => {
                     if ui.get_measuring() {
-                        eprintln!("fixture read failed: {e}");
+                        measure::benchmark_line(format_args!("fixture read failed: {e}"));
                         ui.invoke_close_window();
                         return;
                     }
@@ -215,7 +215,7 @@ fn arm_exit_deadline(limit: std::time::Duration) {
     std::thread::spawn(move || {
         std::thread::sleep(limit);
         // Even stderr may be blocked. The exit code is the timeout signal.
-        std::process::exit(124);
+        platform::exit_on_timeout();
     });
 }
 
@@ -231,7 +231,27 @@ fn join_worker(
     thread.join().map_err(|_| "file worker panicked")
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => report_failure(error.to_string()),
+    }
+}
+
+fn report_failure(message: String) -> std::process::ExitCode {
+    use std::io::Write;
+    // Give startup errors a chance to reach the terminal, but never let a
+    // stalled stderr consumer keep the process alive after the window closes.
+    let (done, finished) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = writeln!(std::io::stderr(), "Stratapad: {message}");
+        let _ = done.send(());
+    });
+    let _ = finished.recv_timeout(std::time::Duration::from_millis(100));
+    std::process::ExitCode::FAILURE
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
     let mut ci = false;
     let mut probe = false;
@@ -418,6 +438,43 @@ mod tests {
                 assert!(requests.lock().unwrap().take_pending().is_none());
             });
         }
+    }
+
+    #[test]
+    fn ordinary_error_exit_does_not_wait_for_stderr() {
+        let lock = std::io::stderr().lock();
+        let (tx, rx) = mpsc::channel();
+        let task = std::thread::spawn(move || {
+            let _ = tx.send(report_failure("simulated failure".into()));
+        });
+        let exit = rx.recv_timeout(std::time::Duration::from_secs(2));
+        drop(lock);
+        task.join().unwrap();
+        assert_eq!(exit.unwrap(), std::process::ExitCode::FAILURE);
+    }
+
+    #[test]
+    fn closed_benchmark_pipe_reports_failure_without_panic() {
+        use std::{io, process::Command};
+        const CHILD: &str = "STRATAPAD_PIPE_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            measure::reporter(true)("sample".into());
+            assert!(measure::result().unwrap_err().contains("output"));
+            return;
+        }
+        let (reader, writer) = io::pipe().unwrap();
+        drop(reader);
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::closed_benchmark_pipe_reports_failure_without_panic",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .stderr(writer)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", out.status);
     }
 
     #[test]

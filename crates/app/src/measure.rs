@@ -8,6 +8,18 @@ use std::{
 const COUNT: usize = 300;
 const STEP: i32 = 3;
 
+// The M0 executable runs at most one benchmark. A closed output pipe is a
+// failed measurement, even if the last frame has already finished drawing.
+static OUTPUT_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn benchmark_line(line: std::fmt::Arguments<'_>) {
+    use std::{io::Write, sync::atomic::Ordering};
+    if !OUTPUT_FAILED.load(Ordering::Acquire) && writeln!(std::io::stderr(), "{line}").is_err() {
+        OUTPUT_FAILED.store(true, Ordering::Release);
+        let _ = slint::quit_event_loop();
+    }
+}
+
 pub fn reporter(probe: bool) -> impl Fn(String) + Clone {
     use std::io::Write;
     // Ordinary diagnostics are best effort. Neither rendering nor file reads
@@ -25,7 +37,7 @@ pub fn reporter(probe: bool) -> impl Fn(String) + Clone {
         if let Some(tx) = &queue {
             let _ = tx.try_send(line);
         } else {
-            eprintln!("{line}");
+            benchmark_line(format_args!("{line}"));
         }
     }
 }
@@ -62,6 +74,9 @@ pub fn update(times: [Instant; 6]) {
     TIMING.set(Some(times));
 }
 pub fn result() -> Result<(), &'static str> {
+    if OUTPUT_FAILED.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("benchmark output failed");
+    }
     RESULT.get()
 }
 
@@ -83,7 +98,7 @@ pub fn select_monitor(ui: &Pad) {
                 p.y + 96,
             ));
         } else {
-            eprintln!("requested display unavailable: {hz} Hz");
+            benchmark_line(format_args!("requested display unavailable: {hz} Hz"));
         }
     });
 }
@@ -91,7 +106,7 @@ pub fn select_monitor(ui: &Pad) {
 fn finish(result: Result<(), &'static str>) {
     RESULT.set(result);
     if let Err(e) = slint::quit_event_loop() {
-        eprintln!("{e}");
+        benchmark_line(format_args!("{e}"));
     }
 }
 
@@ -160,18 +175,18 @@ pub fn attach(
                     .window()
                     .with_winit_window(|win| {
                         let size = win.inner_size();
-                        eprintln!(
+                        benchmark_line(format_args!(
                             "native_scale={} viewport_px={}x{}",
                             win.scale_factor(),
                             size.width,
                             size.height
-                        );
+                        ));
                         win.current_monitor()
                             .and_then(|m| m.refresh_rate_millihertz())
                     })
                     .flatten()
                     .filter(|r| *r != 0);
-                eprintln!("current_mHz={rate:?}");
+                benchmark_line(format_args!("current_mHz={rate:?}"));
             }
             last = Some(now);
             let expected = 1 + samples.len() * STEP as usize;
@@ -180,7 +195,9 @@ pub fn attach(
                 .row_data(w.get_first() as usize)
                 .and_then(|s| s.get(..9)?.parse::<usize>().ok());
             if actual != Some(expected) {
-                eprintln!("invalid scroll sample: expected={expected} actual={actual:?}");
+                benchmark_line(format_args!(
+                    "invalid scroll sample: expected={expected} actual={actual:?}"
+                ));
                 return finish(Err("unexpected viewport during measurement"));
             }
             if samples.len() == COUNT {
@@ -190,13 +207,17 @@ pub fn attach(
                     .filter(|row| processing(row) >= limit)
                     .count();
                 let old = samples.iter().filter(|row| row[8] >= limit).count();
-                eprintln!("frames={COUNT} first_row={expected} ge16ms={old} work_ge16ms={over}");
-                eprintln!("extra_redraws={extra_draws}");
+                benchmark_line(format_args!(
+                    "frames={COUNT} first_row={expected} ge16ms={old} work_ge16ms={over}"
+                ));
+                benchmark_line(format_args!("extra_redraws={extra_draws}"));
                 if let Some(mhz) = rate {
                     let gaps = samples.iter().map(|row| missed_cycles(row[8], mhz));
                     let long = gaps.clone().filter(|n| *n > 0).count();
                     let missed = gaps.sum::<u64>();
-                    eprintln!("long_intervals={long} estimated_missed_cycles={missed}");
+                    benchmark_line(format_args!(
+                        "long_intervals={long} estimated_missed_cycles={missed}"
+                    ));
                 }
                 for (i, name) in [
                     "dispatch",
@@ -225,16 +246,16 @@ pub fn attach(
                     v.sort_unstable();
                     if matches!(*name, "prepare" | "ui" | "draw") {
                         let count = v.iter().filter(|&&d| d > Duration::from_millis(2)).count();
-                        eprintln!("{name}_gt2ms={count}");
+                        benchmark_line(format_args!("{name}_gt2ms={count}"));
                     }
                     let ms = |i: usize| v[i].as_secs_f64() * 1000.;
-                    eprintln!(
+                    benchmark_line(format_args!(
                         "{name} p50/p95/p99/max_ms={:.3}/{:.3}/{:.3}/{:.3}",
                         ms(149),
                         ms(284),
                         ms(296),
                         ms(299)
-                    );
+                    ));
                 }
                 finish(if over == 0 {
                     Ok(())
@@ -243,7 +264,7 @@ pub fn attach(
                 });
             } else if let Err(e) = handle.upgrade_in_event_loop(|ui| ui.invoke_benchmark_step(STEP))
             {
-                eprintln!("{e}");
+                benchmark_line(format_args!("{e}"));
                 finish(Err("scroll dispatch failed"));
             }
         })

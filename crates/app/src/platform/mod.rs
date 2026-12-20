@@ -43,3 +43,31 @@ pub fn protect_ime_shortcuts(ui: &crate::ui::Pad) {
         });
     }
 }
+
+// Hard timeout only, while the M0 process owns no writable user data.
+// ExitProcess can deadlock in DLL detach if a blocked worker holds a lock.
+#[cfg(windows)]
+#[allow(
+    unsafe_code,
+    reason = "Win32 self-termination without DLL detach on a hard timeout"
+)]
+pub fn exit_on_timeout() -> ! {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn TerminateProcess(process: *mut c_void, code: u32) -> i32;
+    }
+    // SAFETY: The OS-provided pseudo-handle always names this process.
+    // It is borrowed for this call only and must not be closed.
+    unsafe {
+        TerminateProcess(GetCurrentProcess(), 124);
+    }
+    // Successful self-termination never returns.
+    std::process::exit(124)
+}
+
+#[cfg(not(windows))]
+pub fn exit_on_timeout() -> ! {
+    std::process::exit(124)
+}
