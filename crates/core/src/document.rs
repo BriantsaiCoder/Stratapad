@@ -30,6 +30,7 @@ pub struct FileSource {
     pub preview: String,
     encoding: &'static Encoding,
     bom: usize,
+    explicit: bool,
     bytes: u64,
     binary: AtomicBool,
     indexing: AtomicBool,
@@ -353,7 +354,7 @@ impl FileSource {
                 if !self.wide() && memchr::memchr(0, data).is_some() {
                     return Err(binary_error());
                 }
-                if self.bom == 0 && encoding == UTF_8 {
+                if !self.explicit && self.bom == 0 && encoding == UTF_8 {
                     let valid = Encoding::utf8_valid_up_to(data);
                     if valid < data.len() {
                         // Reread up to three trailing bytes with the next block.
@@ -488,6 +489,18 @@ impl FileSource {
         self.long
     }
     pub fn open(path: &Path) -> io::Result<Arc<Self>> {
+        Self::open_with(path, None)
+    }
+
+    /// A BOM is authoritative. Refuse conflicting choices rather than hiding bytes.
+    pub fn open_as(path: &Path, label: &str) -> io::Result<Arc<Self>> {
+        let encoding = Encoding::for_label_no_replacement(label.as_bytes())
+            .filter(|e| *e != encoding_rs::ISO_2022_JP)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        Self::open_with(path, Some(encoding))
+    }
+
+    fn open_with(path: &Path, selected: Option<&'static Encoding>) -> io::Result<Arc<Self>> {
         if !path.metadata()?.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -514,7 +527,14 @@ impl FileSource {
             )
         })?;
         let eof = metadata.len() == bytes.len() as u64;
-        let (encoding, bom) = Encoding::for_bom(&bytes).unwrap_or_else(|| (detect(&bytes, eof), 0));
+        let (encoding, bom) = Encoding::for_bom(&bytes)
+            .unwrap_or_else(|| (selected.unwrap_or_else(|| detect(&bytes, eof)), 0));
+        if selected.is_some_and(|e| e != encoding) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "encoding conflicts with BOM",
+            ));
+        }
         let mut decoder = encoding.new_decoder_without_bom_handling();
         let mut preview =
             String::with_capacity(decoder.max_utf8_buffer_length(bytes.len()).unwrap());
@@ -560,6 +580,7 @@ impl FileSource {
             preview,
             encoding,
             bom,
+            explicit: selected.is_some(),
             bytes: metadata.len(),
             binary: AtomicBool::new(binary),
             indexing: AtomicBool::new(false),
@@ -625,6 +646,34 @@ mod tests {
         text.push('中');
         sample(text.as_bytes(), |p| {
             assert_eq!(FileSource::open(p).unwrap().preview.len(), 65535)
+        });
+    }
+
+    #[test]
+    fn explicit_encoding_survives_index_and_validates_bom() {
+        sample(&[0xa4, 0xa4, b'\n'], |p| {
+            let doc = FileSource::open_as(p, "UTF-8").unwrap();
+            assert_eq!(doc.preview, "��\n");
+            assert_eq!(
+                doc.start_index().unwrap().finish(&doc).unwrap().encoding,
+                UTF_8
+            );
+            assert_eq!(FileSource::open_as(p, "Big5").unwrap().preview, "中\n");
+            assert!(FileSource::open_as(p, "bad name").is_err());
+        });
+        sample(&[0xff, 0xfe, 65, 0, 13, 0, 10, 0], |p| {
+            assert!(FileSource::open_as(p, "UTF-8").is_err());
+            let doc = FileSource::open_as(p, "UTF-16LE").unwrap();
+            assert_eq!(doc.preview, "A\r\n");
+            assert_eq!(
+                doc.start_index()
+                    .unwrap()
+                    .finish(&doc)
+                    .unwrap()
+                    .offset(2)
+                    .unwrap(),
+                8
+            );
         });
     }
 
