@@ -76,13 +76,14 @@ fn header_changed(reset: bool, current: &str, next: Fixture) -> bool {
     reset || !current.starts_with(next.name())
 }
 
-fn worker(
+type FrameResult = Result<(usize, Vec<String>, f32), stratapad_core::FixtureError>;
+
+fn worker<T>(
     window: slint::Weak<Pad>,
     requests: Arc<Mutex<Request>>,
     rx: mpsc::Receiver<()>,
-    ci: bool,
-    probe: bool,
-    report: impl Fn(&'static str, String),
+    open: impl Fn(Fixture) -> Result<T, stratapad_core::FixtureError>,
+    read: impl Fn(&mut T, &mut usize, Request) -> FrameResult,
 ) {
     let mut file = None;
     let mut position = 0;
@@ -103,35 +104,15 @@ fn worker(
         }
         // A coalesced wake may precede the actual request it consumes.
         let started = received.max(req.sent);
-        let opened = (|| {
-            if file.is_none() {
-                let before = Instant::now();
-                let opened = if probe {
-                    FileSource::open_benchmark(req.fixture, ci)
-                } else {
-                    FileSource::open(req.fixture, ci)
-                };
-                file = Some(opened?);
-                report(
-                    "open",
-                    format!(
-                        "{} open_sample_us={}",
-                        req.fixture.name(),
-                        before.elapsed().as_micros()
-                    ),
-                );
-            }
-            Ok::<_, stratapad_core::FixtureError>(())
-        })();
-        let Some(result) = read_unless_closed(&requests, || {
-            opened?;
-            let src = file.as_mut().expect("opened above");
-            let (lines, fraction) =
-                src.viewport(&mut position, req.seek, req.delta, req.rows, req.width)?;
-            Ok::<_, stratapad_core::FixtureError>((src.bytes(), lines, fraction))
-        }) else {
-            break;
+        let opened = match file.as_mut() {
+            Some(src) => Ok(src),
+            None => open(req.fixture).map(|src| file.insert(src)),
         };
+        // The window may have closed while open was blocked.
+        if requests.lock().expect("request mutex").closed {
+            break;
+        }
+        let result = opened.and_then(|src| read(src, &mut position, req));
         let finished = Instant::now();
         // A single pending callback takes the newest completed viewport.
         let frame = (req, started, finished, result, position);
@@ -221,12 +202,6 @@ fn worker(
     }
 }
 
-fn read_unless_closed<T>(requests: &Mutex<Request>, read: impl FnOnce() -> T) -> Option<T> {
-    // Opening may have blocked while the window closed. Never hold the lock across I/O.
-    let closed = requests.lock().expect("request mutex").closed;
-    (!closed).then(read)
-}
-
 fn arm_exit_deadline(limit: std::time::Duration) {
     // A stalled device can outlive the event loop and block the worker join.
     // The M0 process owns only read-only fixtures, never unsaved documents.
@@ -314,7 +289,30 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         slint::CloseRequestResponse::HideWindow
     });
     let handle = ui.as_weak();
-    let thread = std::thread::spawn(move || worker(handle, inbox, rx, ci, probe, report));
+    let open = move |fixture: Fixture| {
+        let before = Instant::now();
+        let file = if probe {
+            FileSource::open_benchmark(fixture, ci)?
+        } else {
+            FileSource::open(fixture, ci)?
+        };
+        report(
+            "open",
+            format!(
+                "{} open_sample_us={}",
+                fixture.name(),
+                before.elapsed().as_micros()
+            ),
+        );
+        Ok(file)
+    };
+    let thread = std::thread::spawn(move || {
+        worker(handle, inbox, rx, open, |src, position, req| {
+            let (lines, fraction) =
+                src.viewport(position, req.seek, req.delta, req.rows, req.width)?;
+            Ok((src.bytes(), lines, fraction))
+        })
+    });
     let handle = ui.as_weak();
     let submit = move |fixture: Option<Fixture>, seek: Option<f32>, delta: i32| {
         let entered = Instant::now();
@@ -445,15 +443,23 @@ mod tests {
 
     #[test]
     fn closing_during_open_skips_the_viewport_read() {
-        let requests = Mutex::new(Request::initial(Instant::now()));
-        let (tx, _rx) = mpsc::sync_channel(1);
-        assert!(requests.lock().unwrap().take_pending().is_some());
-        assert_eq!(read_unless_closed(&requests, || 1), Some(1));
-        stop_reads(&requests, &tx);
-        assert_eq!(
-            read_unless_closed(&requests, || panic!("unexpected read")),
-            None
+        let requests = Arc::new(Mutex::new(Request::initial(Instant::now())));
+        requests.lock().unwrap().revision = 1;
+        let (tx, rx) = mpsc::sync_channel(1);
+        tx.send(()).unwrap();
+        let opened = std::cell::Cell::new(false);
+        worker(
+            slint::Weak::default(),
+            requests.clone(),
+            rx,
+            |_| {
+                opened.set(true);
+                request_close(&requests, &tx, || {});
+                Ok(())
+            },
+            |_, _, _| panic!("unexpected viewport read after close"),
         );
+        assert!(opened.get());
     }
 
     #[test]
