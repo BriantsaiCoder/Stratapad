@@ -99,7 +99,7 @@ impl FileSource {
         Self::load(&Self::fixture_path(fixture, ci)?, fixture, true)
     }
 
-    fn fixture_path(fixture: Fixture, ci: bool) -> io::Result<PathBuf> {
+    fn fixture_path(fixture: Fixture, ci: bool) -> Result<PathBuf, FixtureError> {
         let dir = if ci { "testdata/ci" } else { "testdata/local" };
         // Run standalone cross-compiled tests from crates/core, just like Cargo.
         let path = if cfg!(test) {
@@ -111,7 +111,7 @@ impl FileSource {
         let batch = path.join("fixtures");
         let nested = batch
             .try_exists()
-            .map_err(|e| io::Error::new(e.kind(), format!("locate {}: {e}", batch.display())))?;
+            .map_err(|e| FixtureError::Io(e).at("locate", &batch))?;
         Ok(if nested { batch } else { path }.join(fixture.name()))
     }
 
@@ -130,7 +130,7 @@ impl FileSource {
             {
                 use std::os::windows::fs::OpenOptionsExt;
                 let file = options.share_mode(1).open(path)?; // FILE_SHARE_READ only
-                volume::require_fixed_volume(&file)?;
+                volume::require_fixed_volume(&file, path)?;
                 file
             }
             #[cfg(not(windows))]
@@ -145,14 +145,11 @@ impl FileSource {
         let len = usize::try_from(metadata.len()).map_err(io::Error::other)?;
         let map = if benchmark && cfg!(windows) {
             file.try_lock_shared()
-                .map_err(|e| io::Error::other(format!("lock: {e}")))?;
+                .map_err(|e| FixtureError::Io(e.into()).at("lock", path))?;
             // SAFETY: Only the isolated Windows benchmark maps generated fixtures.
             // The retained read-only handle denies write/delete sharing, including
             // conflicting existing writers. Drop the mapping before the handle.
-            Some(
-                unsafe { Mmap::map(&file) }
-                    .map_err(|e| io::Error::new(e.kind(), format!("map: {e}")))?,
-            )
+            Some(unsafe { Mmap::map(&file) }.map_err(|e| FixtureError::Io(e).at("map", path))?)
         } else {
             None
         };
@@ -391,7 +388,7 @@ mod tests {
         #[cfg(not(windows))]
         let mut source = FileSource::open_benchmark(Fixture::Big, true).unwrap();
         #[cfg(windows)]
-        let mut source = match volume::require_fixed_volume(&ordinary.file) {
+        let mut source = match volume::require_fixed_volume(&ordinary.file, &ordinary.path) {
             Ok(()) => {
                 let mapped = FileSource::open_benchmark(Fixture::Big, true).unwrap();
                 assert!(mapped.map.is_some());

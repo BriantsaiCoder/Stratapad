@@ -1,5 +1,5 @@
 //! Only the explicit Windows benchmark uses device discovery.
-use super::{File, FixtureError, PathBuf, io};
+use super::{File, FixtureError, Path, PathBuf, io};
 use std::os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle};
 use std::{
     ffi::{OsString, c_void},
@@ -62,7 +62,7 @@ fn check_hotplug([size, flags]: [u32; 2]) -> Result<(), FixtureError> {
     Ok(())
 }
 
-pub(super) fn require_fixed_volume(file: &File) -> Result<(), FixtureError> {
+pub(super) fn require_fixed_volume(file: &File, filename: &Path) -> Result<(), FixtureError> {
     const VOLUME_NAME_GUID: u32 = 1;
     let mut path = vec![0u16; 32768];
     // SAFETY: File owns a live handle. The writable length is in UTF-16 units.
@@ -75,11 +75,9 @@ pub(super) fn require_fixed_volume(file: &File) -> Result<(), FixtureError> {
         )
     } as usize;
     if n == 0 {
-        return Err(io::Error::other(format!(
-            "resolve volume GUID: {}",
-            io::Error::last_os_error()
-        ))
-        .into());
+        return Err(
+            FixtureError::Io(io::Error::last_os_error()).at("resolve volume GUID", filename)
+        );
     }
     if n >= path.len() {
         return Err(FixtureError::UnsupportedVolume);
@@ -482,6 +480,24 @@ fn missing_unrelated_device_does_not_veto_the_target() {
         ))
         .is_err()
     );
+}
+
+#[test]
+fn guid_lookup_preserves_the_windows_error() {
+    use std::error::Error;
+    // The NUL device has a valid handle but no volume GUID.
+    let path = Path::new("NUL");
+    let error = require_fixed_volume(&File::open(path).unwrap(), path).unwrap_err();
+    assert!(
+        error.to_string().contains("resolve volume GUID NUL"),
+        "{error}"
+    );
+    let mut cause = &error as &dyn Error;
+    while let Some(source) = cause.source() {
+        cause = source;
+    }
+    let code = cause.downcast_ref::<io::Error>().unwrap().raw_os_error();
+    assert!(matches!(code, Some(n) if n != 0));
 }
 
 #[test]
