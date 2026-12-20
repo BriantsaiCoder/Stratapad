@@ -63,6 +63,8 @@ const BLOCK: usize = 1024 * 1024;
 pub struct LineIndex {
     source: Arc<FileSource>,
     checkpoints: Vec<u64>,
+    // Additional (line, offset) pairs only for byte-heavy spans.
+    gaps: Vec<(u64, u64)>,
     pub encoding: &'static Encoding,
     pub long_line: bool,
     lines: u64,
@@ -165,8 +167,15 @@ impl LineIndex {
                 "line outside document",
             ));
         }
-        let start = self.checkpoints[((line - 1) / STEP) as usize];
+        let mut start = self.checkpoints[((line - 1) / STEP) as usize];
         let mut remaining = (line - 1) % STEP;
+        if let Some(&(number, pos)) =
+            self.gaps[..self.gaps.partition_point(|&(n, _)| n <= line)].last()
+            && pos > start
+        {
+            start = pos;
+            remaining = line - number;
+        }
         if remaining == 0 {
             self.source.check()?;
             return Ok(start);
@@ -299,6 +308,8 @@ impl FileSource {
     ) -> io::Result<LineIndex> {
         let start = self.bom as u64;
         let mut checkpoints = vec![start];
+        let mut gaps = Vec::new();
+        let mut anchor = start;
         let mut lines = 1u64;
         let mut counts = [0u64; 3];
         let mut encoding = self.encoding;
@@ -339,6 +350,10 @@ impl FileSource {
                 counts[eol as usize] += 1;
                 if lines.is_multiple_of(STEP) {
                     checkpoints.push(offset);
+                    anchor = offset;
+                } else if offset - anchor >= BLOCK as u64 {
+                    gaps.push((lines + 1, offset));
+                    anchor = offset;
                 }
                 lines += 1;
                 true
@@ -352,6 +367,7 @@ impl FileSource {
         Ok(LineIndex {
             source: self.clone(),
             checkpoints,
+            gaps,
             encoding,
             long_line: long_line || self.bytes - last >= SAMPLE as u64,
             lines,
