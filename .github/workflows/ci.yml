@@ -32,6 +32,10 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo +stable install cargo-deny --version 0.22.3 --locked
+      - name: Start the locked checks with a fresh registry index
+        run: |
+          home=$(mktemp -d "$RUNNER_TEMP/cargo.XXXXXXXX")
+          echo "CARGO_HOME=$home" >> "$GITHUB_ENV"
       - run: cargo +stable deny --locked check -D index-failure licenses advisories sources
       - name: Report discontinued transitive packages without relaxing the workspace check
         run: |
