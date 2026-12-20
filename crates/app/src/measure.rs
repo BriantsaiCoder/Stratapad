@@ -1,0 +1,229 @@
+use crate::ui::Pad;
+use slint::{ComponentHandle, Model, RenderingState, winit_030::WinitWindowAccessor};
+use std::{
+    cell::Cell,
+    time::{Duration, Instant},
+};
+
+const COUNT: usize = 300;
+const STEP: i32 = 3;
+
+fn processing(stages: &[Duration; 9]) -> Duration {
+    let [_, prepare, _, read, _, apply, _, draw, _] = *stages;
+    prepare + read + apply + draw
+}
+
+thread_local! {
+    static TIMING: Cell<Option<[Instant;6]>> = const {Cell::new(None)};
+    static RESULT: Cell<Result<(), &'static str>> = const {Cell::new(Err("incomplete scroll run"))};
+}
+
+// Only UI-thread callbacks access this slot. Coalesced requests never reach it.
+pub fn update(times: [Instant; 6]) {
+    TIMING.set(Some(times));
+}
+pub fn result() -> Result<(), &'static str> {
+    RESULT.get()
+}
+
+pub fn select_monitor(ui: &Pad) {
+    let Some(hz) = std::env::var("STRATAPAD_BENCH_HZ")
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+    else {
+        return;
+    };
+    ui.window().with_winit_window(|w| {
+        if let Some(m) = w.available_monitors().find(|m| {
+            m.refresh_rate_millihertz()
+                .is_some_and(|rate| rate.abs_diff(hz.saturating_mul(1000)) < 1000)
+        }) {
+            let p = m.position();
+            w.set_outer_position(slint::winit_030::winit::dpi::PhysicalPosition::new(
+                p.x + 96,
+                p.y + 96,
+            ));
+        } else {
+            eprintln!("requested display unavailable: {hz} Hz");
+        }
+    });
+}
+
+fn finish(result: Result<(), &'static str>) {
+    RESULT.set(result);
+    if let Err(e) = slint::quit_event_loop() {
+        eprintln!("{e}");
+    }
+}
+
+// Keep complete intervals alongside the work budget. Rendering notifications
+// precede presentation and cannot tell us which frames reached the display.
+pub fn attach(ui: &Pad, start: Instant, probe: bool) -> Result<(), String> {
+    let handle = ui.as_weak();
+    let mut before = start;
+    let mut last = None;
+    let mut samples = Vec::new();
+    let mut rate = None;
+    let mut extra_draws = 0;
+    ui.window()
+        .set_rendering_notifier(move |state, _| {
+            let now = Instant::now();
+            if matches!(state, RenderingState::BeforeRendering) {
+                before = now;
+                return;
+            }
+            if !matches!(state, RenderingState::AfterRendering) {
+                return;
+            }
+            let Some(times) = TIMING.take() else {
+                if probe && last.is_some() {
+                    extra_draws += 1;
+                }
+                return;
+            };
+            let Some(w) = handle.upgrade() else {
+                return;
+            };
+            if last.is_none() {
+                eprintln!(
+                    "first_content_ms={:.3} scale={} rows={} cols={}",
+                    now.duration_since(start).as_secs_f64() * 1000.,
+                    w.window().scale_factor(),
+                    w.get_rows(),
+                    w.get_cols()
+                );
+            }
+            if !probe {
+                last = Some(now);
+                return;
+            }
+            let [entered, sent, started, finished, arrived, ready] = times;
+            if let Some(prev) = last {
+                samples.push([
+                    entered - prev,
+                    sent - entered,
+                    started - sent,
+                    finished - started,
+                    arrived - finished,
+                    ready - arrived,
+                    before - ready,
+                    now - before,
+                    now - prev,
+                ]);
+            } else {
+                samples.reserve(COUNT);
+                rate = w
+                    .window()
+                    .with_winit_window(|win| {
+                        let size = win.inner_size();
+                        eprintln!(
+                            "native_scale={} viewport_px={}x{}",
+                            win.scale_factor(),
+                            size.width,
+                            size.height
+                        );
+                        win.current_monitor()
+                            .and_then(|m| m.refresh_rate_millihertz())
+                    })
+                    .flatten()
+                    .filter(|r| *r != 0);
+                eprintln!("current_mHz={rate:?}");
+            }
+            last = Some(now);
+            let expected = 1 + samples.len() * STEP as usize;
+            let actual = w
+                .get_lines()
+                .row_data(w.get_first() as usize)
+                .and_then(|s| s.get(..9)?.parse::<usize>().ok());
+            if actual != Some(expected) {
+                eprintln!("invalid scroll sample: expected={expected} actual={actual:?}");
+                return finish(Err("unexpected viewport during measurement"));
+            }
+            if samples.len() == COUNT {
+                let limit = Duration::from_millis(16);
+                let over = samples
+                    .iter()
+                    .filter(|row| processing(row) >= limit)
+                    .count();
+                let old = samples.iter().filter(|row| row[8] >= limit).count();
+                eprintln!("frames={COUNT} first_row={expected} ge16ms={old} work_ge16ms={over}");
+                eprintln!("extra_redraws={extra_draws}");
+                if let Some(mhz) = rate {
+                    let gaps = samples.iter().map(|row| missed_cycles(row[8], mhz));
+                    let long = gaps.clone().filter(|n| *n > 0).count();
+                    let missed = gaps.sum::<u64>();
+                    eprintln!("long_intervals={long} estimated_missed_cycles={missed}");
+                }
+                for (i, name) in [
+                    "dispatch",
+                    "prepare",
+                    "wake",
+                    "read",
+                    "delivery",
+                    "ui",
+                    "wait",
+                    "draw",
+                    "total",
+                    "work",
+                    "request_to_draw",
+                ]
+                .iter()
+                .enumerate()
+                {
+                    let mut v = samples
+                        .iter()
+                        .map(|s| match *name {
+                            "work" => processing(s),
+                            "request_to_draw" => s[8] - s[0],
+                            _ => s[i],
+                        })
+                        .collect::<Vec<_>>();
+                    v.sort_unstable();
+                    if matches!(*name, "prepare" | "ui" | "draw") {
+                        let count = v.iter().filter(|&&d| d > Duration::from_millis(2)).count();
+                        eprintln!("{name}_gt2ms={count}");
+                    }
+                    let ms = |i: usize| v[i].as_secs_f64() * 1000.;
+                    eprintln!(
+                        "{name} p50/p95/p99/max_ms={:.3}/{:.3}/{:.3}/{:.3}",
+                        ms(149),
+                        ms(284),
+                        ms(296),
+                        ms(299)
+                    );
+                }
+                finish(if over == 0 {
+                    Ok(())
+                } else {
+                    Err("M0 frame processing >= 16 ms")
+                });
+            } else if let Err(e) = handle.upgrade_in_event_loop(|ui| ui.invoke_benchmark_step(STEP))
+            {
+                eprintln!("{e}");
+                finish(Err("scroll dispatch failed"));
+            }
+        })
+        .map_err(|e| format!("render notifier: {e:?}"))
+}
+
+// Nearest refresh cycle, with half-cycle tolerance for callback jitter.
+fn missed_cycles(interval: Duration, mhz: u32) -> u64 {
+    let cycles = (interval.as_secs_f64() * f64::from(mhz) / 1000.).round() as u64;
+    cycles.saturating_sub(1)
+}
+
+#[test]
+fn gaps_follow_the_display_rate() {
+    let interval = Duration::from_micros(16667);
+    assert_eq!(missed_cycles(interval, 60000), 0);
+    assert_eq!(missed_cycles(interval, 120000), 1);
+    assert_eq!(missed_cycles(Duration::from_millis(50), 60000), 2);
+}
+
+#[test]
+fn processing_excludes_scheduling_but_counts_all_work() {
+    let stages = [4, 1, 2, 3, 2, 1, 10, 2, 25].map(Duration::from_millis);
+    assert_eq!(processing(&stages), Duration::from_millis(7));
+    let slow = [0, 1, 0, 3, 0, 1, 0, 11, 16].map(Duration::from_millis);
+    assert_eq!(processing(&slow), Duration::from_millis(16));
+}

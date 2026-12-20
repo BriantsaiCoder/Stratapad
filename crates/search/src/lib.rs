@@ -1,0 +1,1 @@
+//! Stratapad search library.

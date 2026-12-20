@@ -1,0 +1,15 @@
+[package]
+name = "stratapad"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Slint's generated vtables locally allow unsafe code.
+[lints.rust]
+unsafe_code = "deny"
+
+[dependencies]
+stratapad-core = { path = "../core" }
+slint = { version = "1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-femtovg", "compat-1-2","unstable-winit-030"] }

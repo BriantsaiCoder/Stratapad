@@ -1,0 +1,354 @@
+mod measure;
+mod platform;
+mod ui;
+
+use slint::{
+    ComponentHandle, Model, ModelRc, SharedString, VecModel, winit_030::WinitWindowAccessor,
+};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Instant;
+use stratapad_core::{FileSource, Fixture, columns};
+use ui::Pad;
+
+fn input_preview(
+    text: SharedString,
+    cursor: i32,
+    preedit: SharedString,
+) -> (SharedString, SharedString) {
+    let at = text.floor_char_boundary(cursor.max(0) as usize);
+    let (left, right) = text.split_at(at);
+    (SharedString::from(left) + preedit.as_str(), right.into())
+}
+
+#[derive(Clone, Copy)]
+struct Request {
+    fixture: Fixture,
+    reset: bool,
+    seek: Option<f32>,
+    delta: i32,
+    entered: Instant,
+    sent: Instant,
+    rows: usize,
+    width: usize,
+    revision: i32,
+}
+
+fn worker(
+    window: slint::Weak<Pad>,
+    requests: Arc<Mutex<Request>>,
+    rx: mpsc::Receiver<()>,
+    ci: bool,
+) {
+    let mut file = None;
+    let mut position = 0;
+    let mut revision = 0;
+    while rx.recv().is_ok() {
+        let req = {
+            let mut pending = requests.lock().expect("request mutex");
+            let r = *pending;
+            pending.delta = 0;
+            pending.reset = false;
+            pending.seek = None;
+            r
+        };
+        if req.revision == revision {
+            continue;
+        }
+        revision = req.revision;
+        if req.reset {
+            file = None;
+            position = 0;
+        }
+        let started = Instant::now();
+        let result = (|| {
+            if file.is_none() {
+                let before = Instant::now();
+                file = Some(FileSource::open(req.fixture, ci)?);
+                eprintln!(
+                    "{} map_sample_us={}",
+                    req.fixture.name(),
+                    before.elapsed().as_micros()
+                );
+            }
+            let src = file.as_ref().expect("opened above");
+            let (lines, fraction) =
+                src.viewport(&mut position, req.seek, req.delta, req.rows, req.width)?;
+            Ok::<_, std::io::Error>((src.bytes(), lines, fraction))
+        })();
+        let finished = Instant::now();
+        let latest = requests.clone();
+        let deliver = move |ui: Pad| {
+            let arrived = Instant::now();
+            if latest.lock().expect("request mutex").revision != req.revision {
+                return;
+            }
+            let long = req.fixture == Fixture::Long;
+            ui.set_horizontal(long);
+            match result {
+                Ok((bytes, lines, fraction)) => {
+                    ui.set_fraction(fraction);
+                    let mode = if long {
+                        "長行  ·  水平捲動"
+                    } else {
+                        "唯讀  ·  滾輪或 Page Up / Down 捲動"
+                    };
+                    if req.reset || ui.get_lines().row_count() == 0 {
+                        let size = if bytes < 1048576 {
+                            format!("{:.1} KiB", bytes as f64 / 1024.)
+                        } else {
+                            format!("{:.1} MiB", bytes as f64 / 1048576.)
+                        };
+                        ui.set_label(format!("{}    {size}", req.fixture.name()).into());
+                    }
+                    ui.set_status(format!("{mode}      |      UTF-8      |      位移 {position} bytes      |      受控測試檔").into());
+                    let mut model = ui.get_lines();
+                    let mut first = ui.get_first() as usize;
+                    let replace = model.row_count() != lines.len();
+                    refresh(&mut model, &mut first, &lines, req.delta);
+                    if replace {
+                        ui.set_lines(model);
+                    }
+                    ui.set_first(first as i32);
+                    // The worker has finished. Queue a native redraw now instead
+                    // of waiting another display tick to start drawing.
+                    if !req.reset {
+                        ui.window().with_winit_window(|win| win.request_redraw());
+                    }
+
+                    measure::update([
+                        req.entered,
+                        req.sent,
+                        started,
+                        finished,
+                        arrived,
+                        Instant::now(),
+                    ]);
+                }
+                Err(e) => {
+                    if ui.get_measuring() {
+                        eprintln!("fixture read failed: {e}");
+                        ui.invoke_close_window();
+                        return;
+                    }
+                    ui.set_fraction(0.);
+                    ui.set_lines(ModelRc::default());
+                    ui.set_label("無法讀取測試檔".into());
+                    ui.set_status(format!("{e}   ·   請核對測試檔，從專案根目錄重新開啟").into());
+                }
+            }
+        };
+        if window.upgrade_in_event_loop(deliver).is_err() {
+            break;
+        }
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let start = Instant::now();
+    let mut ci = false;
+    let mut probe = false;
+    for arg in std::env::args_os().skip(1) {
+        if arg == "--ci" {
+            ci = true;
+        } else if arg == "--bench" {
+            probe = true;
+        } else {
+            return Err("Usage: stratapad [--ci] [--bench]".into());
+        }
+    }
+    let ui = Pad::new()?;
+    ui.set_measuring(probe);
+    if probe {
+        slint::Timer::single_shot(std::time::Duration::from_secs(30), || {
+            eprintln!("incomplete scroll run: timeout");
+            if let Err(e) = slint::quit_event_loop() {
+                eprintln!("{e}");
+            }
+        });
+    }
+    ui.set_mono(platform::mono().into());
+    ui.on_count_cells(|s| columns(s.as_str()) as i32);
+    ui.on_input_preview(input_preview);
+    ui.on_close_window(|| {
+        if let Err(e) = slint::quit_event_loop() {
+            eprintln!("{e}");
+        }
+    });
+    measure::attach(&ui, start, probe)?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    let pending = Arc::new(Mutex::new(Request {
+        fixture: Fixture::Big,
+        reset: true,
+        seek: None,
+        delta: 0,
+        entered: start,
+        sent: start,
+        rows: 1,
+        width: 1,
+        revision: 0,
+    }));
+    let inbox = pending.clone();
+    let handle = ui.as_weak();
+    let thread = std::thread::spawn(move || worker(handle, inbox, rx, ci));
+    let handle = ui.as_weak();
+    let submit = move |fixture: Option<Fixture>, seek: Option<f32>, delta: i32| {
+        let entered = Instant::now();
+        let Some(ui) = handle.upgrade() else { return };
+        let mut req = pending.lock().expect("request mutex");
+        if let Some(f) = fixture {
+            req.reset = true;
+            req.fixture = f;
+        }
+        if seek.is_some() {
+            req.seek = seek;
+            req.delta = 0;
+        }
+        if req.revision == 0 && fixture.is_none() {
+            return;
+        }
+        req.entered = entered;
+        req.delta = req.delta.saturating_add(delta);
+        req.rows = ui.get_rows().max(1) as usize;
+        req.width = ui.get_cols().max(1) as usize;
+        req.revision = req.revision.wrapping_add(1);
+        req.sent = Instant::now();
+        drop(req);
+        // A queued wake-up will also pick up a newer pending request.
+        if let Err(mpsc::TrySendError::Disconnected(_)) = tx.try_send(()) {
+            ui.set_status("讀取程序已結束".into());
+        }
+    };
+    let scroll = submit.clone();
+    ui.on_scroll(move |delta| {
+        if !probe {
+            scroll(None, None, delta);
+        }
+    });
+    let step = submit.clone();
+    ui.on_benchmark_step(move |delta| step(None, None, delta));
+    let seek = submit.clone();
+    ui.on_seek(move |p| {
+        if !probe {
+            seek(None, Some(p), 0)
+        }
+    });
+    let reset = submit.clone();
+    ui.on_reset_view(move || {
+        if !probe {
+            reset(None, Some(0.), 0)
+        }
+    });
+    let initial = submit.clone();
+    ui.on_picked(move |index| {
+        if probe {
+            return;
+        }
+        submit(
+            Some(match index {
+                1 => Fixture::Mixed,
+                2 => Fixture::Long,
+                _ => Fixture::Big,
+            }),
+            Some(0.),
+            0,
+        )
+    });
+    ui.show()?;
+    platform::protect_ime_shortcuts(&ui);
+    let weak = ui.as_weak();
+    slint::invoke_from_event_loop(move || {
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        if probe {
+            measure::select_monitor(&ui);
+        }
+        platform::fit_window(ui.window());
+        initial(Some(Fixture::Big), Some(0.), 0);
+    })?;
+    let result = slint::run_event_loop();
+    ui.hide()?;
+    drop(ui);
+    thread.join().map_err(|_| "file worker panicked")?;
+    result?;
+    if probe {
+        measure::result()?;
+    }
+    Ok(())
+}
+
+// Keep the existing Text items for overlapping rows. Delta is only a hint:
+// seeks, EOF clamping and coalesced requests may change the actual shift.
+fn refresh(
+    model: &mut ModelRc<SharedString>,
+    first: &mut usize,
+    lines: &[String],
+    delta: i32,
+) -> usize {
+    let n = lines.len();
+    if n == 0 || model.row_count() != n {
+        *first = 0;
+        *model = ModelRc::new(VecModel::from(
+            lines
+                .iter()
+                .map(|s| SharedString::from(s.as_str()))
+                .collect::<Vec<_>>(),
+        ));
+        return n;
+    }
+    *first = (*first + delta.rem_euclid(n as i32) as usize) % n;
+    let mut writes = 0;
+    for (i, line) in lines.iter().enumerate() {
+        let slot = (*first + i) % n;
+        if model.row_data(slot).as_deref() != Some(line.as_str()) {
+            model.set_row_data(slot, line.as_str().into());
+            writes += 1;
+        }
+    }
+    writes
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preedit_follows_the_utf8_caret_and_cancels_without_changing_text() {
+        let text = SharedString::from("A中B");
+        let (left, right) = input_preview(text.clone(), 4, "ㄨ".into());
+        assert_eq!((left.as_str(), right.as_str()), ("A中ㄨ", "B"));
+        let (left, right) = input_preview(text, 4, "".into());
+        assert_eq!((left.as_str(), right.as_str()), ("A中", "B"));
+    }
+
+    fn rows(start: usize, len: usize) -> Vec<String> {
+        (start..start + len).map(|i| format!("第{i}行")).collect()
+    }
+
+    #[test]
+    fn scrolling_keeps_visible_rows_and_corrects_stale_deltas() {
+        let mut model = ModelRc::new(VecModel::from(
+            rows(0, 25)
+                .into_iter()
+                .map(SharedString::from)
+                .collect::<Vec<_>>(),
+        ));
+        let mut first = 0;
+        for (start, len, delta, expected) in [
+            (3, 25, 3, 3),
+            (2, 25, -1, 1),
+            (999, 25, 0, 25),
+            (1005, 25, 3, 25),
+            (1005, 25, 0, 0),
+            (1005, 12, 0, 12),
+            (0, 0, 0, 0),
+        ] {
+            let incoming = rows(start, len);
+            let writes = refresh(&mut model, &mut first, &incoming, delta);
+            assert_eq!(model.row_count(), len);
+            for (i, s) in incoming.iter().enumerate() {
+                assert_eq!(model.row_data((first + i) % len).unwrap().as_str(), s);
+            }
+            assert_eq!(writes, expected);
+        }
+    }
+}
