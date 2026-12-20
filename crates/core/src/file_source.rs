@@ -144,8 +144,7 @@ impl FileSource {
         }
         let len = usize::try_from(metadata.len()).map_err(io::Error::other)?;
         let map = if benchmark && cfg!(windows) {
-            file.try_lock_shared()
-                .map_err(|e| FixtureError::Io(e.into()).at("lock", path))?;
+            lock_fixture(&file, path)?;
             // SAFETY: Only the isolated Windows benchmark maps generated fixtures.
             // The retained read-only handle denies write/delete sharing, including
             // conflicting existing writers. Drop the mapping before the handle.
@@ -253,6 +252,19 @@ impl FileSource {
     }
 }
 
+fn lock_fixture(file: &File, path: &Path) -> Result<(), FixtureError> {
+    file.try_lock_shared().map_err(|error| {
+        // Rust normalizes a conflicting lock to WouldBlock without an OS code.
+        let source = match error {
+            std::fs::TryLockError::WouldBlock => {
+                io::Error::new(io::ErrorKind::WouldBlock, "conflicting file lock")
+            }
+            std::fs::TryLockError::Error(source) => source,
+        };
+        FixtureError::Io(source).at("lock", path)
+    })
+}
+
 // Seeking can land inside a multi-byte character. Find LF before decoding.
 fn row_start(data: &[u8], byte: usize) -> Result<usize, FixtureError> {
     let start = byte.saturating_sub(ROW_BYTES);
@@ -329,6 +341,33 @@ fn view(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conflicting_lock_reports_would_block_and_allows_retry() {
+        let path = std::env::temp_dir().join(format!("stratapad-lock-{}.log", std::process::id()));
+        let owner = File::create_new(&path).unwrap();
+        let reader = File::open(&path).unwrap();
+        owner.try_lock().unwrap();
+        let error = lock_fixture(&reader, &path).unwrap_err();
+        drop(owner);
+        lock_fixture(&reader, &path).unwrap();
+        drop(reader);
+        std::fs::remove_file(&path).unwrap();
+        assert!(
+            error.to_string().contains("conflicting file lock"),
+            "{error}"
+        );
+        let FixtureError::Access {
+            source,
+            path: actual,
+            ..
+        } = error
+        else {
+            panic!("{error}")
+        };
+        assert_eq!(actual, path);
+        assert!(matches!(*source, FixtureError::Io(e) if e.kind() == io::ErrorKind::WouldBlock));
+    }
 
     #[test]
     fn errors_identify_the_file_and_bad_utf8_offset() {
