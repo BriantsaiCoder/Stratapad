@@ -49,7 +49,7 @@ pub fn run(path: &Path, mut out: impl io::Write) -> io::Result<()> {
     let mut worst = 0.0_f64;
     let mut last = 0;
     // Include checkpoint neighbours and evenly distributed arbitrary lines.
-    let lines = index.lines;
+    let lines = index.lines();
     for line in [999, 1000, 1001]
         .into_iter()
         .filter(|&n| n <= lines)
@@ -61,13 +61,14 @@ pub fn run(path: &Path, mut out: impl io::Write) -> io::Result<()> {
     }
     writeln!(
         out,
-        "bytes={} lines={lines} encoding={} eol={:?} large={} readonly={} log={} long={} first_ms={first:.3} index_ms={elapsed:.3} jump_max_ms={worst:.3} last_offset={last} private_bytes={private}",
+        "bytes={} lines={lines} encoding={} eol={:?} large={} readonly={} log={} drive={:?} long={} first_ms={first:.3} index_ms={elapsed:.3} jump_max_ms={worst:.3} last_offset={last} private_bytes={private}",
         doc.bytes,
         index.encoding.name(),
         index.eol,
         doc.is_large(),
         doc.read_only(),
         doc.is_log(),
+        doc.drive,
         index.long_line
     )
 }

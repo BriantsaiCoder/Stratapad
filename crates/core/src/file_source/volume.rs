@@ -39,6 +39,39 @@ impl FixtureError {
     }
 }
 
+// A drive letter is only a hint. Junctions and layered storage prevent
+// using the root drive type as a guarantee of mapping safety.
+pub(crate) fn drive_hint(path: &Path) -> crate::Drive {
+    use crate::Drive;
+    use std::path::{Component, Prefix};
+    let Ok(path) = std::path::absolute(path) else {
+        return Drive::Unknown;
+    };
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return Drive::Unknown;
+    };
+    let letter = match prefix.kind() {
+        Prefix::UNC(..) | Prefix::VerbatimUNC(..) => return Drive::Remote,
+        Prefix::Disk(c) | Prefix::VerbatimDisk(c) => c,
+        _ => return Drive::Unknown,
+    };
+    let root = [letter as u16, b':' as u16, b'\\' as u16, 0];
+    // SAFETY: This is a live NUL-terminated UTF-16 drive root.
+    match unsafe { GetDriveTypeW(root.as_ptr()) } {
+        3 => Drive::Fixed,
+        4 => Drive::Remote,
+        2 | 5 | 6 => Drive::Other,
+        _ => Drive::Unknown,
+    }
+}
+
+#[test]
+fn network_paths_need_no_drive_query() {
+    for path in [r"\\server\share\file", r"\\?\UNC\server\share\file"] {
+        assert_eq!(drive_hint(Path::new(path)), crate::Drive::Remote);
+    }
+}
+
 fn check_drive_type(kind: u32) -> Result<(), FixtureError> {
     match kind {
         3 => Ok(()), // DRIVE_FIXED

@@ -63,6 +63,8 @@ impl FixtureError {
 
 #[cfg(windows)]
 mod volume;
+#[cfg(windows)]
+pub(crate) use volume::drive_hint;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Fixture {

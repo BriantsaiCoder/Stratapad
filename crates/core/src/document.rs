@@ -14,7 +14,17 @@ use std::{
 
 const SAMPLE: usize = 64 * 1024;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Drive {
+    Fixed,
+    Remote,
+    Other,
+    Unknown,
+}
+
 pub struct FileSource {
+    pub drive: Drive,
+    pub first_eol: Option<Eol>,
     file: Mutex<File>,
     modified: Option<std::time::SystemTime>,
     pub preview: String,
@@ -54,7 +64,7 @@ pub struct LineIndex {
     checkpoints: Vec<u64>,
     pub encoding: &'static Encoding,
     pub long_line: bool,
-    pub lines: u64,
+    lines: u64,
     pub eol: Option<Eol>,
 }
 
@@ -103,6 +113,10 @@ impl Drop for IndexJob {
     }
 }
 impl LineIndex {
+    pub fn lines(&self) -> u64 {
+        self.lines
+    }
+
     /// One-based logical line to absolute byte position, excluding the BOM.
     pub fn offset(&self, line: u64) -> io::Result<u64> {
         if line == 0 || line > self.lines {
@@ -389,6 +403,18 @@ impl FileSource {
             preview = preview.replace('\0', "␀");
         }
         let doc = Arc::new(Self {
+            #[cfg(windows)]
+            drive: crate::file_source::drive_hint(path),
+            #[cfg(not(windows))]
+            drive: Drive::Unknown,
+            first_eol: preview
+                .find(['\r', '\n'])
+                .and_then(|at| match &preview.as_bytes()[at..] {
+                    [b'\r', b'\n', ..] => Some(Eol::CrLf),
+                    [b'\r'] if !eof => None,
+                    [b'\r', ..] => Some(Eol::Cr),
+                    _ => Some(Eol::Lf),
+                }),
             file: Mutex::new(file),
             modified: metadata.modified().ok(),
             preview,
@@ -619,6 +645,18 @@ mod tests {
         sample(&data, |p| {
             let doc = FileSource::open(p).unwrap();
             assert!(doc.start_index().unwrap().finish(&doc).is_err());
+        });
+    }
+
+    #[test]
+    fn first_line_ending_is_provisional() {
+        sample(b"one\r\ntwo\nthree\n", |p| {
+            let doc = FileSource::open(p).unwrap();
+            assert_eq!(doc.first_eol, Some(Eol::CrLf));
+            assert_eq!(
+                doc.start_index().unwrap().finish(&doc).unwrap().eol,
+                Some(Eol::Lf)
+            );
         });
     }
 }
