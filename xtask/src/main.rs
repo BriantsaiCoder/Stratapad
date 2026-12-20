@@ -1,3 +1,4 @@
+mod bench;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -131,12 +132,19 @@ fn output(dir: &Path, name: &str) -> io::Result<Output<BufWriter<File>>> {
 
 fn main() -> io::Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [cmd, path] = args.as_slice()
+        && cmd == "bench-open"
+    {
+        let path = Path::new(path);
+        return bench::run(path, io::stdout().lock())
+            .map_err(|e| file_error("bench-open", path, e));
+    }
     if args.first().is_none_or(|s| s != "gen-testdata")
         || args.iter().skip(1).any(|s| s != "--ci" && s != "--crlf")
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "cargo xtask gen-testdata [--ci] [--crlf]",
+            "cargo xtask gen-testdata [--ci] [--crlf] | cargo xtask bench-open <path>",
         ));
     }
     let ci = args.iter().any(|s| s == "--ci");
