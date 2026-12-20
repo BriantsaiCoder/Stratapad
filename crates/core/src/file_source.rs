@@ -35,6 +35,8 @@ pub enum FixtureError {
     Io(#[from] io::Error),
     #[error("benchmark requires a fixed local volume")]
     UnsupportedVolume,
+    #[error("{0}")]
+    VolumePolicy(String),
     #[error("invalid M0 fixture: {0}")]
     Format(&'static str),
     #[error("fixture resized; close and reopen")]
@@ -391,14 +393,14 @@ mod tests {
             // Hosted Windows runners can expose removable NVMe storage. D06
             // requires rejection there, even for a generated benchmark file.
             Err(policy) => {
-                let reason = policy.to_string();
-                assert!(reason.contains(": unsafe removal policy="), "{reason}");
+                assert!(policy.is_policy_refusal(), "{policy}");
                 let rejected = FileSource::open_benchmark(Fixture::Big, true)
                     .err()
                     .expect("a removable volume must not be mapped");
+                assert!(rejected.is_policy_refusal(), "{rejected}");
                 assert_eq!(
                     rejected.to_string(),
-                    format!("open {}: {reason}", ordinary.path.display())
+                    format!("open {}: {policy}", ordinary.path.display())
                 );
                 let bounded = FileSource::open(Fixture::Big, true).unwrap();
                 assert!(bounded.map.is_none());

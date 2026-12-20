@@ -26,9 +26,42 @@ unsafe extern "system" {
         overlapped: *mut c_void,
     ) -> i32;
 }
+#[cfg(test)]
+impl FixtureError {
+    pub(super) fn is_policy_refusal(&self) -> bool {
+        match self {
+            Self::VolumePolicy(_) => true,
+            Self::Access { source, .. } => source.is_policy_refusal(),
+            _ => false,
+        }
+    }
+}
+
+fn check_drive_type(kind: u32) -> Result<(), FixtureError> {
+    match kind {
+        3 => Ok(()), // DRIVE_FIXED
+        2 | 4..=6 => Err(FixtureError::VolumePolicy(format!(
+            "non-fixed drive type={kind}"
+        ))),
+        _ => Err(FixtureError::UnsupportedVolume),
+    }
+}
+
+fn check_hotplug([size, flags]: [u32; 2]) -> Result<(), FixtureError> {
+    if size != 8 {
+        return Err(FixtureError::UnsupportedVolume);
+    }
+    // Three media/device flags, excluding WriteCacheEnableOverride.
+    if flags & 0x00ff_ffff != 0 {
+        return Err(FixtureError::VolumePolicy(format!(
+            "hotplug flags={flags:#x}"
+        )));
+    }
+    Ok(())
+}
+
 pub(super) fn require_fixed_volume(file: &File) -> Result<(), FixtureError> {
     const VOLUME_NAME_GUID: u32 = 1;
-    const DRIVE_FIXED: u32 = 3;
     let mut path = vec![0u16; 32768];
     // SAFETY: File owns a live handle. The writable length is in UTF-16 units.
     let n = unsafe {
@@ -57,9 +90,8 @@ pub(super) fn require_fixed_volume(file: &File) -> Result<(), FixtureError> {
     path[end] = 0;
     let root = PathBuf::from(OsString::from_wide(&path[..end - 1]));
     // SAFETY: The volume GUID root ends with a backslash and a NUL in this buffer.
-    if unsafe { GetDriveTypeW(path.as_ptr()) } != DRIVE_FIXED {
-        return Err(FixtureError::UnsupportedVolume.at("check drive type", &root));
-    }
+    check_drive_type(unsafe { GetDriveTypeW(path.as_ptr()) })
+        .map_err(|e| e.at("check drive type", &root))?;
     let volume = File::options()
         .access_mode(0)
         .open(&root)
@@ -68,10 +100,7 @@ pub(super) fn require_fixed_volume(file: &File) -> Result<(), FixtureError> {
     const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 5_636_096;
     let hotplug = query::<2>(&volume, IOCTL_STORAGE_GET_HOTPLUG_INFO)
         .map_err(|e| FixtureError::Io(e).at("query hotplug info", &root))?;
-    // Size and three media/device flags, excluding WriteCacheEnableOverride.
-    if hotplug[0] != 8 || hotplug[1] & 0x00ff_ffff != 0 {
-        return Err(FixtureError::UnsupportedVolume.at("check hotplug info", &root));
-    }
+    check_hotplug(hotplug).map_err(|e| e.at("check hotplug info", &root))?;
     // VOLUME_DISK_EXTENTS has an eight-byte aligned DISK_EXTENT array.
     // Multi-disk, unknown and incomplete results cannot establish stability.
     let extents = query::<8>(&volume, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS)
@@ -281,8 +310,13 @@ fn check_chain(
     // A controller or dock can be removable even when its child disk is fixed.
     // Bound traversal and fail closed on disappearing nodes or inconsistent trees.
     for depth in 0..64 {
-        check(node)
-            .map_err(|e| io::Error::other(format!("PnP node {node} at depth {depth}: {e}")))?;
+        check(node).map_err(|e| {
+            let message = format!("PnP node {node} at depth {depth}: {e}");
+            match e {
+                FixtureError::VolumePolicy(_) => FixtureError::VolumePolicy(message),
+                _ => io::Error::other(message).into(),
+            }
+        })?;
         if node == root {
             return Ok(());
         }
@@ -327,11 +361,49 @@ fn validate_policy(policy: u32, default: u32, capabilities: u32) -> Result<(), F
     // ExpectNoRemoval is the only accepted policy. Reject overrides as
     // well as ejectable, removable or dock devices even on fixed media.
     if policy != 1 || default != 1 || capabilities & (2 | 4 | 8) != 0 {
-        return Err(io::Error::other(format!(
+        let reason = format!(
             "unsafe removal policy={policy}, hardware default={default}, capabilities={capabilities} (expected 1, 1, no eject/removable/dock flags)"
-        )).into());
+        );
+        if !(1..=3).contains(&policy) || !(1..=3).contains(&default) {
+            return Err(io::Error::other(reason).into());
+        }
+        return Err(FixtureError::VolumePolicy(reason));
     }
     Ok(())
+}
+
+#[test]
+fn only_explicit_storage_policies_count_as_refusals() {
+    assert!(check_drive_type(3).is_ok());
+    assert!(check_hotplug([8, 0x0100_0000]).is_ok());
+    for rejected in [
+        check_drive_type(2),
+        check_hotplug([8, 1]),
+        check_hotplug([8, 1 << 8]),
+        check_hotplug([8, 1 << 16]),
+        check_chain(1, 1, |_| validate_policy(2, 2, 98), |_| unreachable!()),
+    ] {
+        assert!(
+            rejected
+                .unwrap_err()
+                .at("open", std::path::Path::new("fixture"))
+                .is_policy_refusal()
+        );
+    }
+    for failed in [
+        check_drive_type(0),
+        check_drive_type(1),
+        check_hotplug([4, 1]),
+        validate_policy(0, 1, 0),
+        check_chain(
+            1,
+            1,
+            |_| Err(io::Error::other("query failed").into()),
+            |_| unreachable!(),
+        ),
+    ] {
+        assert!(!failed.unwrap_err().is_policy_refusal());
+    }
 }
 
 #[test]
