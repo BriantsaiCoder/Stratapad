@@ -15,7 +15,7 @@ pub fn fit_window(window: &slint::Window) {
             if let Some(monitor) = win.current_monitor() {
                 let screen = monitor.size();
                 let size = win.outer_size();
-                if size.width > screen.width || size.height > screen.height {
+                if size.width > screen.width * 9 / 10 || size.height > screen.height * 9 / 10 {
                     window.set_maximized(true);
                 }
             }
@@ -23,14 +23,22 @@ pub fn fit_window(window: &slint::Window) {
     }
 }
 
-pub fn protect_ime_shortcuts(ui: &crate::ui::Pad) {
+pub fn protect_ime_shortcuts(ui: &crate::ui::Pad, dropped: impl Fn(std::path::PathBuf) + 'static) {
     use slint::ComponentHandle;
     use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
 
-    if cfg!(target_os = "windows") {
+    {
         // Microsoft Bopomofo can commit between Ctrl-down and the shortcut key.
         let handle = ui.as_weak();
         ui.window().on_winit_window_event(move |_, event| {
+            if let WindowEvent::DroppedFile(path) = event
+                && handle.upgrade().is_some_and(|u| !u.get_composing())
+            {
+                dropped(path.clone());
+            }
+            if !cfg!(target_os = "windows") {
+                return EventResult::Propagate;
+            }
             let ctrl = match event {
                 WindowEvent::ModifiersChanged(mods) => mods.state().control_key(),
                 WindowEvent::Focused(false) => false,
@@ -70,4 +78,117 @@ pub fn exit_on_timeout() -> ! {
 #[cfg(not(windows))]
 pub fn exit_on_timeout() -> ! {
     std::process::exit(124)
+}
+
+pub fn is_mac() -> bool {
+    cfg!(target_os = "macos")
+}
+pub fn cjk() -> &'static str {
+    if is_mac() {
+        "PingFang TC"
+    } else {
+        "Microsoft JhengHei"
+    }
+}
+
+#[cfg(windows)]
+#[allow(
+    unsafe_code,
+    reason = "System file picker with an owned UTF-16 result buffer"
+)]
+pub fn pick(window: &slint::Window) -> Result<Option<std::path::PathBuf>, ()> {
+    use slint::winit_030::{
+        WinitWindowAccessor,
+        winit::raw_window_handle::{HasWindowHandle, RawWindowHandle},
+    };
+    use std::os::windows::ffi::OsStringExt;
+
+    // OPENFILENAMEW uses one-byte packing only on Win32 x86.
+    #[cfg_attr(target_arch = "x86", repr(C, packed))]
+    #[cfg_attr(not(target_arch = "x86"), repr(C))]
+    struct OpenFile {
+        size: u32,
+        owner: isize,
+        instance: usize,
+        filter: *const u16,
+        custom: *mut u16,
+        max_custom: u32,
+        index: u32,
+        file: *mut u16,
+        capacity: u32,
+        short: *mut u16,
+        max_short: u32,
+        dir: *const u16,
+        title: *const u16,
+        flags: u32,
+        offset: u16,
+        extension: u16,
+        suffix: *const u16,
+        data: isize,
+        hook: usize,
+        template: *const u16,
+        reserved: usize,
+        reserved_value: u32,
+        extra: u32,
+    }
+    #[link(name = "comdlg32")]
+    unsafe extern "system" {
+        fn GetOpenFileNameW(dialog: *mut OpenFile) -> i32;
+        fn CommDlgExtendedError() -> u32;
+    }
+    let owner = window
+        .with_winit_window(|w| match w.window_handle().ok()?.as_raw() {
+            RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+            _ => None,
+        })
+        .flatten()
+        .ok_or(())?;
+    let mut path = vec![0u16; 32768];
+    let filter: Vec<_> = "所有檔案\0*.*\0文字與記錄檔\0*.txt;*.log;*.csv\0\0"
+        .encode_utf16()
+        .collect();
+    // SAFETY: All fields are integers or nullable raw pointers. Zero means absent.
+    let mut dialog: OpenFile = unsafe { std::mem::zeroed() };
+    dialog.size = std::mem::size_of::<OpenFile>() as u32;
+    dialog.owner = owner;
+    dialog.filter = filter.as_ptr();
+    dialog.index = 1;
+    dialog.file = path.as_mut_ptr();
+    dialog.capacity = path.len() as u32;
+    // Explorer, no recent list, existing path/file, don't change process directory.
+    dialog.flags = 0x80000 | 0x02000000 | 0x0800 | 0x1000 | 0x08;
+    // SAFETY: The owner is live, the filter is double-NUL terminated and the buffers
+    // are retained until this synchronous modal call returns.
+    if unsafe { GetOpenFileNameW(&mut dialog) } == 0 {
+        // SAFETY: Reads the error from the preceding common dialog on this thread.
+        return if unsafe { CommDlgExtendedError() } == 0 {
+            Ok(None)
+        } else {
+            Err(())
+        };
+    }
+    let len = path.iter().position(|c| *c == 0).ok_or(())?;
+    Ok(Some(std::ffi::OsString::from_wide(&path[..len]).into()))
+}
+
+#[cfg(target_os = "macos")]
+pub fn pick(_: &slint::Window) -> Result<Option<std::path::PathBuf>, ()> {
+    use std::os::unix::ffi::OsStringExt;
+    let output = std::process::Command::new("/usr/bin/osascript")
+        .args(["-e", "POSIX path of (choose file)"])
+        .output()
+        .map_err(|_| ())?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let mut path = output.stdout;
+    if path.last() == Some(&b'\n') {
+        path.pop();
+    }
+    Ok(Some(std::ffi::OsString::from_vec(path).into()))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn pick(_: &slint::Window) -> Result<Option<std::path::PathBuf>, ()> {
+    Err(())
 }

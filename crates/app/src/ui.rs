@@ -1,112 +1,202 @@
 slint::slint! {
     #[edition = "1.19"]
-    import { AboutSlint, Button, Palette } from "std-widgets.slint";
+    import { AboutSlint, Button, LineEdit, Palette } from "std-widgets.slint";
+
+    export struct Run { column: int, wide: bool, content: string }
+    component Rail inherits Rectangle {
+        in property <bool> across;
+        in property <float> fraction;
+        callback seek(float);
+        property <length> travel: max(1px,(root.across ? self.width : self.height) - 42px);
+        background: Palette.alternate-background;
+        Rectangle {
+            x: root.across ? root.fraction * root.travel : 3px;
+            y: root.across ? 3px : root.fraction * root.travel;
+            width: root.across ? 42px : 11px;
+            height: root.across ? 11px : 42px;
+            border-radius: 5px;
+            background: drag.pressed ? #138b82 : drag.has-hover ? #38817d : #788997;
+        }
+        drag := TouchArea {
+            property <length> pos: root.across ? self.mouse-x : self.mouse-y;
+            property <length> grip;
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                    let d = self.pos - root.fraction * root.travel;
+                    self.grip = d >= 0px && d <= 42px ? d : 21px;
+                    root.seek(clamp((self.pos - self.grip) / root.travel, 0, 1));
+                }
+            }
+            moved => {
+                if self.pressed { root.seek(clamp((self.pos - self.grip) / root.travel, 0, 1)); }
+            }
+        }
+    }
 
     export component Pad inherits Window {
-        title: "Stratapad";
-        background: #ffffff;
-        preferred-width: 1120px;
-        preferred-height: 740px;
-        min-width: 660px;
-        min-height: 340px;
-
+        title: root.label == "" ? "Stratapad" : root.label + "  —  Stratapad";
+        background: Palette.background;
+        preferred-width: 920px;
+        preferred-height: 560px;
+        min-width: 650px;
+        min-height: 336px;
         in property <string> mono;
+        in property <string> cjk;
         in property <int> first;
         in property <bool> measuring;
-        in property <string> label: "載入中…";
+        in property <string> label;
         in property <string> status;
-        in property <string> read-error;
+        in property <string> progress;
+        in property <string> position;
+        in-out property <string> read-error;
         in property <[string]> lines;
+        in property <[string]> numbers;
         in property <bool> horizontal;
+        in property <float> across;
+        in property <bool> indexing;
+        in property <bool> paused;
+        in property <bool> log;
+        in property <bool> following;
+        in property <bool> mac;
         in-out property <bool> about;
         in-out property <bool> typing;
-        private property <length> line-height-px: 26px;
+        private property <bool> opened: root.label != "";
+        private property <length> line-height-px: 24px;
         private property <length> cell: max(1px, measure.preferred-width / 10);
         forward-focus: nav;
-        private property <length> cx: 20px;
+        private property <length> cx: 96px;
         private property <length> cy: 0px;
-        out property <int> rows: max(1, floor(view.height / root.line-height-px));
-        out property <int> cols: max(1, floor((view.width - 38px) / root.cell));
+        out property <int> rows: max(1, floor((view.height - 18px) / root.line-height-px));
+        out property <int> cols: max(1, floor((view.width - 118px) / root.cell));
         in property <float> fraction;
         callback seek(float);
         callback scroll(int);
+        callback pan(int);
+        callback seek-across(float);
         callback benchmark-step(int);
-        callback reset-view();
         callback close-window();
-        callback picked(int);
+        callback open-file();
+        callback reload(string);
+        callback jump(string) -> bool;
+        callback follow();
+        callback pause();
+        pure callback runs(string) -> [Run];
         pure callback count-cells(string) -> int;
         pure callback input-preview(string, int, string) -> {left: string, right: string};
-
+        public function focus-document() { nav.focus(); }
         changed rows => { root.scroll(0); }
         changed cols => { root.scroll(0); }
-
         in property <bool> ime-control;
         out property <bool> composing: proxy.preedit-text != "" || root.ime-control;
         MenuBar {
             Menu {
                 title: "檔案";
-                MenuItem { enabled: !root.composing; title: "開啟測試檔"; shortcut: @keys(Control + O); activated => { root.picked(0); } }
+                MenuItem { enabled: !root.composing; title: "開啟檔案…"; shortcut: @keys(Control + O); activated => { root.open-file(); } }
+                MenuItem { enabled: root.opened && !root.composing; title: "重新載入"; activated => { root.reload(""); } }
                 MenuItem { enabled: !root.composing; title: "關閉視窗"; shortcut: @keys(Control + W); activated => { root.close-window(); } }
             }
             Menu {
                 title: "檢視";
-                MenuItem { enabled: !root.composing; title: "回到開頭"; shortcut: @keys(Control + Home); activated => { root.reset-view(); } }
-                MenuItem { enabled: !root.composing; title: "中英文混排"; activated => { root.picked(1); } }
-                MenuItem { enabled: !root.composing; title: "超長行"; activated => { root.picked(2); } }
+                MenuItem { enabled: root.opened && !root.composing; title: "跳至行號…"; shortcut: @keys(Control + G); activated => { entry.focus(); } }
+                MenuItem { enabled: root.opened && !root.composing; title: "文件開頭"; shortcut: @keys(Control + Home); activated => { root.seek(0); } }
+                MenuItem { enabled: root.opened && !root.composing; title: "文件結尾"; shortcut: @keys(Control + End); activated => { root.seek(1); } }
+                MenuItem { enabled: root.log && !root.composing; title: root.following ? "停止跟隨" : "跟隨檔尾"; activated => { root.follow(); } }
+                Menu { title: "佈景主題";
+                    MenuItem { title: "跟隨系統"; activated => { Palette.color-scheme = ColorScheme.unknown; } }
+                    MenuItem { title: "淺色"; activated => { Palette.color-scheme = ColorScheme.light; } }
+                    MenuItem { title: "深色"; activated => { Palette.color-scheme = ColorScheme.dark; } }
+                }
+            }
+            Menu {
+                title: "以其他編碼重新開啟";
+                MenuItem { enabled: root.opened; title: "自動偵測"; activated => { root.reload("auto"); } }
+                MenuItem { enabled: root.opened; title: "UTF-8"; activated => { root.reload("UTF-8"); } }
+                MenuItem { enabled: root.opened; title: "UTF-16LE"; activated => { root.reload("UTF-16LE"); } }
+                MenuItem { enabled: root.opened; title: "UTF-16BE"; activated => { root.reload("UTF-16BE"); } }
+                MenuItem { enabled: root.opened; title: "Big5"; activated => { root.reload("Big5"); } }
+                MenuItem { enabled: root.opened; title: "GB18030"; activated => { root.reload("GB18030"); } }
+                MenuItem { enabled: root.opened; title: "Shift_JIS"; activated => { root.reload("Shift_JIS"); } }
+                MenuItem { enabled: root.opened; title: "windows-1252"; activated => { root.reload("windows-1252"); } }
             }
             Menu {
                 title: "說明";
+                MenuItem { enabled: !root.composing; title: "中文輸入測試（不寫入檔案）"; activated => {
+                    root.typing = !root.typing;
+                    if root.typing { proxy.text = ""; proxy.focus(); } else { nav.focus(); }
+                } }
                 MenuItem { enabled: !root.composing; title: "關於 Stratapad"; activated => { root.about = true; } }
             }
         }
-
         measure := Text { text: "0000000000"; font-family: root.mono; font-size: 16px; visible: false; }
         VerticalLayout {
             spacing: 0px;
             Rectangle {
-                height: 48px;
+                height: 50px;
                 cache-rendering-hint: true;
-                background: Palette.background;
+                background: Palette.alternate-background;
                 HorizontalLayout {
-                    padding-left: 16px; padding-right: 16px; spacing: 10px;
-                    Text { text: root.label; font-weight: 600; color: Palette.foreground; vertical-alignment: center; horizontal-stretch: 1; }
-                    for name[index] in ["大型 log", "混合字型", "超長行"] : Button {
-                        enabled: !root.composing;
-                        text: name;
-                        clicked => { root.picked(index); }
+                    padding: 9px; spacing: 8px;
+                    Button { text: "開啟檔案"; enabled: !root.composing; clicked => { root.open-file(); } }
+                    Text { text: root.opened ? root.label : "Stratapad"; overflow: elide; min-width: 0px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
+                    if root.log : Button { text: root.following ? "停止跟隨" : "跟隨檔尾"; enabled: !root.composing; clicked => { root.follow(); } }
+                    entry := LineEdit {
+                        enabled: root.opened && !root.composing; width: 112px;
+                        input-type: number; placeholder-text: "輸入行號";
+                        accepted => { if root.jump(self.text) { self.text = ""; nav.focus(); } }
                     }
-                    Button { enabled: !root.composing; text: root.typing ? "結束輸入測試" : "測試中文輸入";
-                        clicked => {
-                            root.typing = !root.typing;
-                            if (root.typing) { proxy.focus(); } else { nav.focus(); }
-                        }
-                    }
+                    Button { text: "跳行"; enabled: entry.enabled; clicked => {
+                        if (entry.text == "") { entry.focus(); }
+                        else if root.jump(entry.text) { entry.text = ""; nav.focus(); }
+                    } }
+                    if root.typing : Button { text: "結束測試"; clicked => { root.typing = false; nav.focus(); } }
                 }
             }
-
             view := Rectangle {
-                vertical-stretch: 1;
-                clip: true;
-                for line[index] in root.lines: Text {
-                    x: 20px; y: Math.mod(index + root.lines.length - root.first, max(1,root.lines.length)) * root.line-height-px; height: root.line-height-px;
-                    font-family: root.mono; font-size: 16px;
-                    vertical-alignment: center;
-                    color: #253448;
-                    text: line;
+                vertical-stretch: 1; clip: true;
+                if root.opened: Rectangle { x: 0px; width: 84px; background: Palette.alternate-background; }
+                for line[index] in root.lines: Rectangle {
+                    y: Math.mod(index + root.lines.length - root.first, max(1,root.lines.length)) * root.line-height-px;
+                    height: root.line-height-px;
+                    Text {
+                        x: 0px; width: 74px; font-family: root.mono; font-size: 14px;
+                        horizontal-alignment: right; vertical-alignment: center;
+                        color: Palette.foreground; opacity: 0.7;
+                        text: root.numbers[index];
+                    }
+                    for run in root.runs(line): Text {
+                        x: 96px + root.cell * run.column;
+                        font-family: run.wide ? root.cjk : root.mono;
+                        font-size: run.wide ? 2 * root.cell : 16px;
+                        horizontal-alignment: left;
+                        vertical-alignment: center; color: Palette.foreground; text: run.content;
+                    }
                 }
                 nav := FocusScope {
                     key-pressed(ev) => {
-                        if root.measuring { return reject; }
-                        if (ev.text == Key.PageDown) { root.scroll(root.rows - 2); return accept; }
-                        if (ev.text == Key.PageUp) { root.scroll(2 - root.rows); return accept; }
-                        if (ev.text == Key.DownArrow || ev.text == Key.RightArrow) { root.scroll(1); return accept; }
-                        if (ev.text == Key.UpArrow || ev.text == Key.LeftArrow) { root.scroll(-1); return accept; }
+                        if root.measuring || root.composing || !root.opened { return reject; }
+                        if ev.text == Key.PageDown { root.scroll(max(1,root.rows - 1)); return accept; }
+                        if ev.text == Key.PageUp { root.scroll(min(-1,1 - root.rows)); return accept; }
+                        if ev.text == Key.DownArrow || ev.text == Key.UpArrow {
+                            if root.mac && ev.modifiers.control { root.seek(ev.text == Key.DownArrow ? 1 : 0); }
+                            else { root.scroll(ev.text == Key.DownArrow ? 1 : -1); }
+                            return accept;
+                        }
+                        if ev.text == Key.Home || ev.text == Key.End {
+                            if ev.modifiers.control { root.seek(ev.text == Key.Home ? 0 : 1); }
+                            else { root.seek-across(ev.text == Key.Home ? 0 : 1); }
+                            return accept;
+                        }
+                        if ev.text == Key.RightArrow || ev.text == Key.LeftArrow {
+                            if root.mac && ev.modifiers.control { root.seek-across(ev.text == Key.RightArrow ? 1 : 0); }
+                            else { root.pan(ev.text == Key.RightArrow ? 4 : -4); }
+                            return accept;
+                        }
                         reject
                     }
                 }
                 proxy := TextInput {
                     x: min(root.cx, view.width - 140px); y: min(root.cy, view.height - root.line-height-px);
-                    width: view.width - self.x - (root.horizontal ? 0px : track.width); height: root.line-height-px;
+                    width: view.width - self.x - (17px); height: root.line-height-px;
                     enabled: root.typing;
                     opacity: 0;
                     font-size: 16px; font-family: root.mono;
@@ -117,16 +207,16 @@ slint::slint! {
                 TouchArea {
                     enabled: !root.measuring;
                     clicked => {
-                        if (root.composing) { return; }
+                        if (!root.opened || root.composing) { return; }
                         nav.focus();
-                        root.cx = max(20px, min(view.width - 140px, 20px + floor((self.mouse-x - 20px)/root.cell) * root.cell));
+                        root.cx = max(96px, min(view.width - 140px, 96px + floor((self.mouse-x - 96px)/root.cell) * root.cell));
                         root.cy = min(view.height - root.line-height-px, floor(self.mouse-y / root.line-height-px) * root.line-height-px);
                         if (root.typing) { proxy.focus(); }
                     }
                     scroll-event(event) => {
                         if (event.delta-y == 0px && (!root.horizontal || event.delta-x == 0px)) { return reject; }
                         if (root.horizontal && event.delta-x != 0px) {
-                            root.scroll(event.delta-x < 0px ? 16 : -16);
+                            root.pan(event.delta-x < 0px ? 16 : -16);
                         } else {
                             root.scroll(event.delta-y < 0px ? 3 : -3);
                         }
@@ -154,75 +244,55 @@ slint::slint! {
                         width: 2px; background: #11685f;
                     }
                 }
-                // Keep errors outside the vertical layout. Changing the row
-                // count here would cause another read of the failing viewport.
-                if root.read-error != "": Text {
-                    x: 14px;
-                    y: root.typing && proxy.y < parent.height / 2 ? parent.height / 2 : 0px;
-                    width: parent.width - 48px; height: parent.height / 2 - 20px;
-                    text: root.read-error;
-                    wrap: char-wrap;
-                    vertical-alignment: center;
-                    color: #9f281e;
-                    font-size: 14px;
-                }
-                track := Rectangle {
-                    x: root.horizontal ? 0px : parent.width - self.width;
-                    y: root.horizontal ? parent.height - self.height : 0px;
-                    width: root.horizontal ? parent.width : 18px;
-                    height: root.horizontal ? 18px : parent.height;
-                    background: #edf1f4;
-                    property <length> travel: (root.horizontal ? self.width : self.height) - 42px;
-                    thumb := Rectangle {
-                        x: root.horizontal ? root.fraction * track.travel : 3px;
-                        y: root.horizontal ? 3px : root.fraction * track.travel;
-                        width: root.horizontal ? 42px : 12px;
-                        height: root.horizontal ? 12px : 42px;
-                        border-radius: 6px;
-                        background: drag.pressed ? #09695f : drag.has-hover ? #37746d : #738798;
+                if !root.opened && root.read-error == "": VerticalLayout {
+                    alignment: center; spacing: 12px;
+                    Text { font-size: 26px; font-weight: 600; horizontal-alignment: center; text: "Stratapad"; }
+                    Text { horizontal-alignment: center; text: "把文字檔拖到這裡，或選取檔案開始閱讀"; }
+                    HorizontalLayout {
+                        alignment: center;
+                        Button { primary: true; text: root.mac ? "開啟檔案   ⌘O" : "開啟檔案   Ctrl+O"; clicked => { root.open-file(); } }
                     }
-                    drag := TouchArea {
-                        enabled: !root.measuring;
-                        property <length> pos: root.horizontal ? self.mouse-x : self.mouse-y;
-                        property <length> grip;
-                        pointer-event(e) => {
-                            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
-                                let d = self.pos - root.fraction * track.travel;
-                                self.grip = d >= 0px && d <= 42px ? d : 21px;
-                                root.seek(clamp((self.pos - self.grip) / track.travel, 0, 1));
-                            }
-                        }
-                        moved => {
-                            if (self.pressed) {
-                                root.seek(clamp((self.pos - self.grip) / track.travel, 0, 1));
-                            }
-                        }
+                }
+                if root.opened: Rail {
+                    x: parent.width - self.width; y: 0px; width: 17px; height: parent.height - 17px;
+                    fraction: root.fraction; seek(f) => { root.seek(f); }
+                }
+                if root.horizontal: Rail {
+                    x: 0px; width: parent.width - 17px; height: 17px;
+                    y: parent.height - self.height; across: true;
+                    fraction: root.across; seek(f) => { root.seek-across(f); }
+                }
+                if root.read-error != "": Rectangle {
+                    y: 0px; height: 62px; background: #ffefda;
+                    HorizontalLayout {
+                        padding: 10px; spacing: 8px;
+                        Text { text: root.read-error; wrap: word-wrap; vertical-alignment: center; color: #682f0b; horizontal-stretch: 1; }
+                        Button { text: "重新載入"; clicked => { root.reload(""); } }
+                        Button { text: "關閉提示"; clicked => { root.read-error = ""; nav.focus(); } }
                     }
                 }
             }
             Rectangle {
-                height: 34px; background: #f3f6f8;
-                Text {
-                    x: 14px; width: parent.width - 148px; vertical-alignment: center;
-                    text: root.read-error != "" ? "讀取失敗  ·  請核對測試檔，從專案根目錄重新開啟" :
-                          root.typing ? "輸入測試  ·  點選文字區移動輸入位置    |    已確定 " + root.count-cells(proxy.text) + " 欄    |    不寫回檔案" : root.status;
-                    font-size: 13px; color: #125f59; overflow: elide;
-                }
-                Text {
-                    x: parent.width - 130px; width: 115px;
-                    vertical-alignment: center; horizontal-alignment: right;
-                    text: "位置  " + round(root.fraction * 1000) / 10 + "%";
-                    font-size: 14px; font-weight: 600; color: #09695f;
+                height: 38px; background: Palette.alternate-background;
+                HorizontalLayout {
+                    padding-left: 12px; padding-right: 12px; padding-top: 3px; padding-bottom: 3px; spacing: 12px;
+                    Text { vertical-alignment: center; font-size: 13px; overflow: elide; min-width: 0px;
+                        text: root.typing ? "輸入測試   ·   已確定 " + root.count-cells(proxy.text) + " 欄   ·   不寫回檔案" : root.status;
+                        horizontal-stretch: 1; }
+                    Text { vertical-alignment: center; font-size: 13px; text: root.progress; }
+                    if root.indexing || root.paused: Button { text: root.paused ? "重建索引" : "取消"; clicked => { root.pause(); nav.focus(); } }
+                    Text { vertical-alignment: center; font-size: 13px; font-weight: 600; text: root.position; }
                 }
             }
         }
         if root.about: Rectangle {
             background: Palette.background;
+            TouchArea { }
             VerticalLayout {
                 alignment: center; spacing: 12px;
-                Text { text: "Stratapad   ·   M0"; horizontal-alignment: center; font-size: 22px; }
+                Text { text: "Stratapad   ·   M2"; horizontal-alignment: center; font-size: 22px; }
                 AboutSlint { height: 112px; }
-                Button { text: "關閉"; clicked => { root.about = false; } }
+                Button { text: "關閉"; clicked => { root.about = false; nav.focus(); } }
             }
         }
     }

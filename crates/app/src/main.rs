@@ -1,13 +1,16 @@
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 mod measure;
 mod platform;
 mod ui;
+mod viewer;
 
 use slint::{
     ComponentHandle, Model, ModelRc, SharedString, VecModel, winit_030::WinitWindowAccessor,
 };
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
-use stratapad_core::{Fixture, FixtureSource, columns};
+use stratapad_core::columns;
 use ui::Pad;
 
 fn input_preview(
@@ -20,49 +23,82 @@ fn input_preview(
     (SharedString::from(left) + preedit.as_str(), right.into())
 }
 
-#[derive(Clone, Copy)]
+use std::{
+    io,
+    path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
+};
+use stratapad_core::Viewport;
+use viewer::{Document, Frame};
+
+#[derive(Clone)]
 struct Request {
     closed: bool,
-    fixture: Fixture,
-    reset: bool,
+    path: Option<PathBuf>,
+    encoding: Option<String>,
+    generation: u64,
+    follow: bool,
+    paused: bool,
     seek: Option<f32>,
     delta: i32,
     entered: Instant,
     sent: Instant,
-    rows: usize,
-    width: usize,
-    revision: i32,
+    view: Viewport,
+    total: Option<u64>,
+    extent: usize,
+    revision: u64,
+    cancel: Arc<AtomicBool>,
 }
 
 impl Request {
     fn initial(start: Instant) -> Self {
-        Request {
+        Self {
             closed: false,
-            fixture: Fixture::Big,
-            reset: true,
+            path: None,
+            encoding: None,
+            generation: 0,
+            follow: false,
+            paused: false,
             seek: None,
             delta: 0,
             entered: start,
             sent: start,
-            rows: 1,
-            width: 1,
+            view: Viewport {
+                top: 1,
+                left: 0,
+                rows: 1,
+                width: 1,
+            },
+            total: None,
+            extent: 0,
             revision: 0,
+            cancel: Arc::default(),
         }
+    }
+    fn reopen(&mut self) {
+        self.generation += 1;
+        self.paused = false;
+        self.total = None;
+        self.extent = 0;
+        self.follow = false;
+        self.view.top = 1;
+        self.view.left = 0;
+        self.seek = None;
     }
     fn take_pending(&mut self) -> Option<Self> {
         if self.closed {
             return None;
         }
-        let r = *self;
+        let req = self.clone();
         self.delta = 0;
-        self.reset = false;
-        self.seek = None;
-        Some(r)
+        Some(req)
     }
 }
 
 fn stop_reads(requests: &Mutex<Request>, wake: &mpsc::SyncSender<()>) {
-    requests.lock().expect("request mutex").closed = true;
+    let mut req = requests.lock().expect("request mutex");
+    req.closed = true;
+    req.cancel.store(true, Ordering::Relaxed);
     let _ = wake.try_send(());
 }
 
@@ -71,51 +107,79 @@ fn request_close(requests: &Mutex<Request>, wake: &mpsc::SyncSender<()>, quit: i
     quit();
 }
 
-fn header_changed(reset: bool, current: &str, next: Fixture) -> bool {
-    // A newer scroll can supersede the first result of a file switch.
-    reset || !current.starts_with(next.name())
-}
-
-type FrameResult = Result<(usize, Vec<String>, f32), stratapad_core::FixtureError>;
-
-fn worker<T>(
+fn worker(
     window: slint::Weak<Pad>,
     requests: Arc<Mutex<Request>>,
     rx: mpsc::Receiver<()>,
-    open: impl Fn(Fixture) -> Result<T, stratapad_core::FixtureError>,
-    read: impl Fn(&mut T, &mut usize, Request) -> FrameResult,
+    wake: mpsc::SyncSender<()>,
+    probe: bool,
 ) {
-    let mut file = None;
-    let mut position = 0;
+    let mut document: Option<Document> = None;
+    let mut generation = 0;
     let mut revision = 0;
+    let mut follow = false;
     let mailbox = Arc::new(Mutex::new(None));
-    while rx.recv().is_ok() {
+    loop {
+        let timed = if let Some(doc) = &document {
+            match rx.recv_timeout(doc.interval(follow)) {
+                Ok(()) => false,
+                Err(mpsc::RecvTimeoutError::Timeout) => true,
+                Err(_) => break,
+            }
+        } else {
+            if follow {
+                matches!(
+                    rx.recv_timeout(std::time::Duration::from_millis(500)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                )
+            } else if rx.recv().is_err() {
+                break;
+            } else {
+                false
+            }
+        };
         let received = Instant::now();
         let Some(req) = requests.lock().expect("request mutex").take_pending() else {
             break;
         };
-        if req.revision == revision {
-            continue;
-        }
+        let Some(path) = &req.path else { continue };
+        let manual = revision != req.revision;
         revision = req.revision;
-        if req.reset {
-            file = None;
-            position = 0;
+        follow = req.follow;
+        if generation != req.generation {
+            generation = req.generation;
+            document = None;
         }
-        // A coalesced wake may precede the actual request it consumes.
         let started = received.max(req.sent);
-        let opened = match file.as_mut() {
-            Some(src) => Ok(src),
-            None => open(req.fixture).map(|src| file.insert(src)),
+        let mut read = || -> io::Result<Option<Frame>> {
+            if let Some(doc) = document.as_mut() {
+                if doc.changed(path, timed) {
+                    if !follow {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    document = None;
+                } else {
+                    let progress = doc.advance()?;
+                    if !manual && (!progress || probe) {
+                        return Ok(None);
+                    }
+                }
+            }
+            if document.is_none() {
+                document = Some(Document::open(path, req.encoding.as_deref(), wake.clone())?);
+            }
+            let doc = document.as_mut().unwrap();
+            doc.frame(req.view, req.seek, follow, req.paused, &req.cancel)
+                .map(Some)
         };
-        // The window may have closed while open was blocked.
-        if requests.lock().expect("request mutex").closed {
-            break;
-        }
-        let result = opened.and_then(|src| read(src, &mut position, req));
+        let result = match read() {
+            Ok(None) => continue,
+            Ok(Some(frame)) => Ok(frame),
+            Err(_) if req.cancel.load(Ordering::Relaxed) => continue,
+            Err(e) => Err(e),
+        };
         let finished = Instant::now();
-        // A single pending callback takes the newest completed viewport.
-        let frame = (req, started, finished, result, position);
+        let frame = (req, started, finished, result, manual);
         if mailbox
             .lock()
             .expect("frame mutex")
@@ -128,71 +192,60 @@ fn worker<T>(
         let latest = requests.clone();
         let deliver = move |ui: Pad| {
             let arrived = Instant::now();
-            let (req, started, finished, result, position) = queued
+            let (req, started, finished, result, manual) = queued
                 .lock()
                 .expect("frame mutex")
                 .take()
                 .expect("queued viewport");
-            let pending = latest.lock().expect("request mutex");
+            let mut pending = latest.lock().expect("request mutex");
             if pending.closed || pending.revision != req.revision {
                 return;
             }
-            drop(pending);
-            let long = req.fixture == Fixture::Long;
-            ui.set_horizontal(long);
             match result {
-                Ok((bytes, lines, fraction)) => {
-                    if !ui.get_read_error().is_empty() {
-                        ui.set_read_error(SharedString::default());
+                Ok(frame) => {
+                    pending.view.top = frame.top;
+                    pending.view.left = frame.left;
+                    pending.extent = frame.page.columns.saturating_sub(req.view.width);
+                    pending.total = frame.total;
+                    if frame.total.is_some() {
+                        pending.seek = None;
                     }
-                    ui.set_fraction(fraction);
-                    let mode = if long {
-                        "長行  ·  水平捲動"
-                    } else {
-                        "唯讀  ·  滾輪或 Page Up / Down 捲動"
-                    };
-                    if header_changed(req.reset, &ui.get_label(), req.fixture) {
-                        let size = if bytes < 1048576 {
-                            format!("{:.1} KiB", bytes as f64 / 1024.)
-                        } else {
-                            format!("{:.1} MiB", bytes as f64 / 1048576.)
-                        };
-                        ui.set_label(format!("{}    {size}", req.fixture.name()).into());
+                    drop(pending);
+                    display(&ui, &req, frame);
+                    if manual {
+                        measure::update([
+                            req.entered,
+                            req.sent,
+                            started,
+                            finished,
+                            arrived,
+                            Instant::now(),
+                        ]);
                     }
-                    ui.set_status(format!("{mode}      |      UTF-8      |      位移 {position} bytes      |      受控測試檔").into());
-                    let mut model = ui.get_lines();
-                    let mut first = ui.get_first() as usize;
-                    let replace = model.row_count() != lines.len();
-                    refresh(&mut model, &mut first, &lines, req.delta);
-                    if replace {
-                        ui.set_lines(model);
-                    }
-                    ui.set_first(first as i32);
-                    // The worker has finished. Queue a native redraw now instead
-                    // of waiting another display tick to start drawing.
-                    if !req.reset {
-                        ui.window().with_winit_window(|win| win.request_redraw());
-                    }
-
-                    measure::update([
-                        req.entered,
-                        req.sent,
-                        started,
-                        finished,
-                        arrived,
-                        Instant::now(),
-                    ]);
                 }
                 Err(e) => {
-                    if ui.get_measuring() {
-                        measure::benchmark_line(format_args!("fixture read failed: {e}"));
+                    drop(pending);
+                    if probe {
+                        measure::benchmark_line(format_args!("viewer failed: {e}"));
                         ui.invoke_close_window();
                         return;
                     }
-                    ui.set_fraction(0.);
-                    ui.set_lines(ModelRc::default());
-                    ui.set_label("無法讀取測試檔".into());
-                    ui.set_read_error(e.to_string().into());
+                    let reason = match e.kind() {
+                        io::ErrorKind::NotFound => "找不到檔案。請檢查路徑，或重新開啟。",
+                        io::ErrorKind::PermissionDenied => {
+                            "沒有讀取權限。請確認檔案權限後重新載入。"
+                        }
+                        io::ErrorKind::InvalidInput => {
+                            "請檢查行號、檔案類型或編碼與 BOM 是否一致。"
+                        }
+                        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {
+                            "檔案已在外部變更。請重新載入以查看最新內容。"
+                        }
+                        _ => "讀取失敗。請檢查磁碟和連線，再重新載入。",
+                    };
+                    ui.set_read_error(reason.into());
+                    ui.set_progress("畫面未更新".into());
+                    ui.set_indexing(false);
                 }
             }
         };
@@ -202,9 +255,73 @@ fn worker<T>(
     }
 }
 
+fn display(ui: &Pad, req: &Request, frame: Frame) {
+    let path = req.path.as_ref().unwrap();
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    ui.set_label(name.as_ref().into());
+    ui.set_read_error(SharedString::default());
+    ui.set_indexing(frame.indexing);
+    ui.set_paused(req.paused && frame.total.is_none() && !req.follow);
+    ui.set_following(req.follow);
+    ui.set_log(frame.log);
+    ui.set_fraction(frame.fraction);
+    let extent = frame.page.columns.saturating_sub(req.view.width);
+    ui.set_horizontal(extent > 0);
+    ui.set_across(frame.left as f32 / extent.max(1) as f32);
+    ui.set_status(
+        format!(
+            "唯讀   ·   {}     {}     {}     {}",
+            frame.mode, frame.size, frame.encoding, frame.eol
+        )
+        .into(),
+    );
+    ui.set_progress(frame.progress.into());
+    ui.set_position(if req.follow {
+        "檔尾".into()
+    } else {
+        format!(
+            "行 {}   欄 {}    {:.1}%",
+            frame.top,
+            frame.left + 1,
+            frame.fraction * 100.
+        )
+        .into()
+    });
+    let numbers: Vec<_> = (0..frame.page.rows.len())
+        .map(|i| {
+            if req.follow {
+                String::new()
+            } else {
+                (frame.top + i as u64).to_string()
+            }
+        })
+        .collect();
+    let mut first = ui.get_first() as usize;
+    for (mut model, rows, number) in [
+        (ui.get_numbers(), &numbers, true),
+        (ui.get_lines(), &frame.page.rows, false),
+    ] {
+        let replace = model.row_count() != rows.len();
+        let mut start = first;
+        refresh(&mut model, &mut start, rows, req.delta);
+        if replace {
+            if number {
+                ui.set_numbers(model);
+            } else {
+                ui.set_lines(model);
+            }
+        }
+        if !number {
+            first = start;
+        }
+    }
+    ui.set_first(first as i32);
+    ui.window().with_winit_window(|win| win.request_redraw());
+}
+
 fn arm_exit_deadline(limit: std::time::Duration) {
     // A stalled device can outlive the event loop and block the worker join.
-    // The M0 process owns only read-only fixtures, never unsaved documents.
+    // The read-only viewer never owns unsaved changes.
     std::thread::spawn(move || {
         std::thread::sleep(limit);
         // Even stderr may be blocked. The exit code is the timeout signal.
@@ -249,23 +366,51 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
     let mut ci = false;
     let mut probe = false;
+    let mut path = None;
     for arg in std::env::args_os().skip(1) {
         if arg == "--ci" {
             ci = true;
         } else if arg == "--bench" {
             probe = true;
+        } else if path.is_none() && !arg.to_string_lossy().starts_with("--") {
+            path = Some(PathBuf::from(arg));
         } else {
-            return Err("Usage: stratapad [--ci] [--bench]".into());
+            return Err("Usage: stratapad [file | --ci] [--bench]".into());
         }
+    }
+    if path.is_none() && (ci || probe) {
+        let dir = PathBuf::from(if ci { "testdata/ci" } else { "testdata/local" });
+        path = Some(
+            if dir.join("fixtures").is_dir() {
+                dir.join("fixtures")
+            } else {
+                dir
+            }
+            .join("big.log"),
+        );
     }
     if probe {
         arm_exit_deadline(std::time::Duration::from_secs(30));
     }
     let ui = Pad::new()?;
     ui.set_measuring(probe);
+    ui.set_mac(platform::is_mac());
+    ui.set_cjk(platform::cjk().into());
     ui.set_mono(platform::mono().into());
     ui.on_count_cells(|s| columns(s.as_str()) as i32);
     ui.on_input_preview(input_preview);
+    ui.on_runs(|s| {
+        ModelRc::new(VecModel::from(
+            stratapad_core::display_runs(&s)
+                .into_iter()
+                .map(|(column, wide, content)| ui::Run {
+                    column: column as i32,
+                    wide,
+                    content: content.into(),
+                })
+                .collect::<Vec<_>>(),
+        ))
+    });
     let report = measure::reporter(probe);
     measure::attach(&ui, start, probe, report.clone())?;
     let (tx, rx) = mpsc::sync_channel(1);
@@ -289,99 +434,179 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         slint::CloseRequestResponse::HideWindow
     });
     let handle = ui.as_weak();
-    let open = move |fixture: Fixture| {
-        let before = Instant::now();
-        let file = if probe {
-            FixtureSource::open_benchmark(fixture, ci)?
-        } else {
-            FixtureSource::open(fixture, ci)?
-        };
-        report(
-            "open",
-            format!(
-                "{} open_sample_us={}",
-                fixture.name(),
-                before.elapsed().as_micros()
-            ),
-        );
-        Ok(file)
-    };
-    let thread = std::thread::spawn(move || {
-        worker(handle, inbox, rx, open, |src, position, req| {
-            let (lines, fraction) =
-                src.viewport(position, req.seek, req.delta, req.rows, req.width)?;
-            Ok((src.bytes(), lines, fraction))
-        })
-    });
-    let handle = ui.as_weak();
-    let submit = move |fixture: Option<Fixture>, seek: Option<f32>, delta: i32| {
+    enum Action {
+        Open(PathBuf),
+        Reload(String),
+        Move(i32),
+        Pan(i32),
+        Seek(f32),
+        Across(f32),
+        Jump(u64),
+        Follow,
+        Pause,
+    }
+    let send = tx.clone();
+    let thread = std::thread::spawn(move || worker(handle, inbox, rx, send, probe));
+    let weak = ui.as_weak();
+    let submit = move |action: Action| {
         let entered = Instant::now();
-        let Some(ui) = handle.upgrade() else { return };
+        let Some(ui) = weak.upgrade() else {
+            return false;
+        };
         let mut req = pending.lock().expect("request mutex");
-        if req.closed {
-            return;
+        if req.closed || (req.path.is_none() && !matches!(action, Action::Open(_))) {
+            return false;
         }
-        if let Some(f) = fixture {
-            req.reset = true;
-            req.fixture = f;
+        req.view.rows = ui.get_rows().clamp(1, 512) as usize;
+        req.view.width = ui.get_cols().clamp(1, 2048) as usize;
+        match action {
+            Action::Open(path) => {
+                req.path = Some(std::path::absolute(&path).unwrap_or(path));
+                req.encoding = None;
+                req.reopen();
+            }
+            Action::Reload(label) => {
+                if !label.is_empty() {
+                    req.encoding = (label != "auto").then_some(label);
+                }
+                req.reopen();
+            }
+            Action::Move(delta) if delta != 0 => {
+                if req.follow {
+                    return false;
+                }
+                req.seek = None;
+                req.delta = req.delta.saturating_add(delta);
+                req.view.top = req.view.top.saturating_add_signed(i64::from(delta)).max(1);
+            }
+            Action::Move(_) => {}
+            Action::Pan(delta) => {
+                req.view.left = req
+                    .view
+                    .left
+                    .saturating_add_signed(delta as isize)
+                    .min(req.extent)
+            }
+            Action::Seek(p) => {
+                req.follow = false;
+                req.paused = false;
+                req.seek = Some(p);
+                req.view.top = req
+                    .total
+                    .map_or(1, |total| viewer::seek(p, total, req.view.rows));
+            }
+            Action::Across(p) => {
+                req.view.left = (req.extent as f64 * f64::from(p.clamp(0., 1.))).round() as usize
+            }
+            Action::Jump(line) => {
+                if line == 0 || req.total.is_some_and(|max| line > max) {
+                    drop(req);
+                    ui.set_read_error("請輸入檔案範圍內的正整數行號。".into());
+                    return false;
+                }
+                req.follow = false;
+                req.view.top = line;
+                req.seek = None;
+            }
+            Action::Follow => {
+                req.follow = !req.follow;
+                req.paused = false;
+                req.seek = (!req.follow).then_some(1.);
+                req.view.left = 0;
+            }
+            Action::Pause => {
+                req.paused = !req.paused;
+                if !req.paused {
+                    req.generation += 1;
+                }
+            }
         }
-        if seek.is_some() {
-            req.seek = seek;
-            req.delta = 0;
-        }
-        if req.revision == 0 && fixture.is_none() {
-            return;
-        }
-        req.entered = entered;
-        req.delta = req.delta.saturating_add(delta);
-        req.rows = ui.get_rows().max(1) as usize;
-        req.width = ui.get_cols().max(1) as usize;
+        req.cancel.store(true, Ordering::Relaxed);
+        req.cancel = Arc::default();
         req.revision = req.revision.wrapping_add(1);
-        // A queued wake-up will also pick up a newer pending request.
+        req.entered = entered;
         let wake = tx.try_send(());
         req.sent = Instant::now();
         drop(req);
         if let Err(mpsc::TrySendError::Disconnected(_)) = wake {
-            ui.set_read_error("讀取程序已結束".into());
+            ui.set_read_error("讀取程序已結束，請重新開啟程式。".into());
+            return false;
         }
+        true
     };
-    let scroll = submit.clone();
-    ui.on_scroll(move |delta| {
-        if !probe {
-            scroll(None, None, delta);
+    let open = submit.clone();
+    let choose = ui.as_weak();
+    ui.on_open_file(move || {
+        let Some(ui) = choose.upgrade() else {
+            return;
+        };
+        if probe || ui.get_composing() {
+            return;
+        }
+        match platform::pick(ui.window()) {
+            Ok(Some(path)) => {
+                open(Action::Open(path));
+                ui.invoke_focus_document();
+            }
+            Ok(None) => {}
+            Err(()) => ui.set_read_error("無法開啟選檔視窗，請將檔案拖到閱讀區。".into()),
         }
     });
-    let step = submit.clone();
-    ui.on_benchmark_step(move |delta| step(None, None, delta));
+    let reload = submit.clone();
+    ui.on_reload(move |s| {
+        if !probe {
+            reload(Action::Reload(s.to_string()));
+        }
+    });
+    let jump = submit.clone();
+    ui.on_jump(move |s| !probe && jump(Action::Jump(s.trim().parse().unwrap_or(0))));
+    let scroll = submit.clone();
+    ui.on_scroll(move |d| {
+        if !probe {
+            scroll(Action::Move(d));
+        }
+    });
+    let scroll = submit.clone();
+    ui.on_benchmark_step(move |d| {
+        scroll(Action::Move(d));
+    });
+    let pan = submit.clone();
+    ui.on_pan(move |d| {
+        if !probe {
+            pan(Action::Pan(d));
+        }
+    });
     let seek = submit.clone();
     ui.on_seek(move |p| {
         if !probe {
-            seek(None, Some(p), 0)
+            seek(Action::Seek(p));
         }
     });
-    let reset = submit.clone();
-    ui.on_reset_view(move || {
+    let across = submit.clone();
+    ui.on_seek_across(move |p| {
         if !probe {
-            reset(None, Some(0.), 0)
+            across(Action::Across(p));
         }
     });
-    let initial = submit.clone();
-    ui.on_picked(move |index| {
-        if probe {
-            return;
+    let follow = submit.clone();
+    ui.on_follow(move || {
+        if !probe {
+            follow(Action::Follow);
         }
-        submit(
-            Some(match index {
-                1 => Fixture::Mixed,
-                2 => Fixture::Long,
-                _ => Fixture::Big,
-            }),
-            Some(0.),
-            0,
-        )
+    });
+    let pause = submit.clone();
+    ui.on_pause(move || {
+        if !probe {
+            pause(Action::Pause);
+        }
     });
     ui.show()?;
-    platform::protect_ime_shortcuts(&ui);
+    let dropped = submit.clone();
+    platform::protect_ime_shortcuts(&ui, move |path| {
+        if !probe {
+            dropped(Action::Open(path));
+        }
+    });
     let weak = ui.as_weak();
     slint::invoke_from_event_loop(move || {
         let Some(ui) = weak.upgrade() else {
@@ -391,7 +616,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             measure::select_monitor(&ui);
         }
         platform::fit_window(ui.window());
-        initial(Some(Fixture::Big), Some(0.), 0);
+        if let Some(path) = path {
+            submit(Action::Open(path));
+        }
     })?;
     let result = slint::run_event_loop();
     // Also handle an event loop error or benchmark-initiated exit.
@@ -443,23 +670,12 @@ mod tests {
 
     #[test]
     fn closing_during_open_skips_the_viewport_read() {
-        let requests = Arc::new(Mutex::new(Request::initial(Instant::now())));
-        requests.lock().unwrap().revision = 1;
-        let (tx, rx) = mpsc::sync_channel(1);
-        tx.send(()).unwrap();
-        let opened = std::cell::Cell::new(false);
-        worker(
-            slint::Weak::default(),
-            requests.clone(),
-            rx,
-            |_| {
-                opened.set(true);
-                request_close(&requests, &tx, || {});
-                Ok(())
-            },
-            |_, _, _| panic!("unexpected viewport read after close"),
-        );
-        assert!(opened.get());
+        let mut request = Request::initial(Instant::now());
+        let active = request.take_pending().unwrap();
+        let requests = Mutex::new(request);
+        let (tx, _) = mpsc::sync_channel(1);
+        stop_reads(&requests, &tx);
+        assert!(active.cancel.load(Ordering::Relaxed));
     }
 
     #[test]
@@ -575,17 +791,17 @@ mod tests {
     }
 
     #[test]
-    fn scroll_after_discarded_switch_updates_the_file_header() {
-        assert!(header_changed(
-            false,
-            "big.log    1024.0 MiB",
-            Fixture::Mixed
-        ));
-        assert!(!header_changed(
-            false,
-            "mixed.log    6.7 KiB",
-            Fixture::Mixed
-        ));
+    fn a_new_open_does_not_inherit_the_previous_position_or_mode() {
+        let mut req = Request::initial(Instant::now());
+        req.follow = true;
+        req.seek = Some(1.);
+        req.view.top = 501;
+        req.view.left = 42;
+        req.reopen();
+        assert_eq!(
+            (req.follow, req.seek, req.view.top, req.view.left),
+            (false, None, 1, 0)
+        );
     }
 
     #[test]
