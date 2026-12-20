@@ -349,9 +349,11 @@ mod tests {
         let reader = File::open(&path).unwrap();
         owner.try_lock().unwrap();
         let error = lock_fixture(&reader, &path).unwrap_err();
-        drop(owner);
+        owner.unlock().unwrap();
         lock_fixture(&reader, &path).unwrap();
+        reader.unlock().unwrap();
         drop(reader);
+        drop(owner);
         std::fs::remove_file(&path).unwrap();
         assert!(
             error.to_string().contains("conflicting file lock"),
