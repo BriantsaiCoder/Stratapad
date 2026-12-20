@@ -12,6 +12,9 @@ use std::{
     thread,
 };
 
+mod page;
+pub use page::{Page, Viewport};
+
 const SAMPLE: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +71,7 @@ pub struct LineIndex {
     gaps: Vec<(u64, u64)>,
     pub encoding: &'static Encoding,
     pub long_line: bool,
+    spans: Vec<page::Span>,
     lines: u64,
     pub eol: Option<Eol>,
 }
@@ -164,6 +168,9 @@ impl LineIndex {
 
     /// One-based logical line to absolute byte position, excluding the BOM.
     pub fn offset(&self, line: u64) -> io::Result<u64> {
+        self.locate(line, &AtomicBool::new(false))
+    }
+    fn locate(&self, line: u64, cancel: &AtomicBool) -> io::Result<u64> {
         if line == 0 || line > self.lines {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -179,15 +186,21 @@ impl LineIndex {
             start = pos;
             remaining = line - number;
         }
+        self.source.advance(start, remaining, cancel)
+    }
+}
+
+impl FileSource {
+    fn advance(&self, start: u64, mut remaining: u64, cancel: &AtomicBool) -> io::Result<u64> {
         if remaining == 0 {
-            self.source.check()?;
+            self.check()?;
             return Ok(start);
         }
         let mut found = None;
-        self.source.scan(
+        self.scan(
             start,
             SAMPLE,
-            &AtomicBool::new(false),
+            cancel,
             |_, data| Ok(data.len()),
             |pos, _| {
                 remaining -= 1;
@@ -197,8 +210,8 @@ impl LineIndex {
                 remaining != 0
             },
         )?;
-        self.source.check()?;
-        found.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "line no longer present"))
+        self.check()?;
+        found.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "line outside document"))
     }
 }
 
@@ -340,7 +353,7 @@ impl FileSource {
         let mut counts = [0u64; 3];
         let mut encoding = self.encoding;
         let mut last = start;
-        let mut long_line = false;
+        let mut spans = Vec::new();
         let unit = if self.wide() { 2 } else { 1 };
         self.scan(
             start,
@@ -371,7 +384,9 @@ impl FileSource {
             },
             |offset, eol| {
                 let ending = if eol == Eol::CrLf { 2 * unit } else { unit };
-                long_line |= offset - last - ending >= SAMPLE as u64;
+                if offset - last - ending >= SAMPLE as u64 {
+                    spans.push(page::Span::new(lines, last, offset - ending, offset));
+                }
                 last = offset;
                 counts[eol as usize] += 1;
                 if lines.is_multiple_of(STEP) {
@@ -390,12 +405,19 @@ impl FileSource {
             .into_iter()
             .filter(|kind| counts[*kind as usize] > 0)
             .max_by_key(|kind| counts[*kind as usize]);
+        if self.bytes - last >= SAMPLE as u64 {
+            spans.push(page::Span::new(lines, last, self.bytes, self.bytes));
+        }
+        for span in &mut spans {
+            span.measure(self, encoding, cancel)?;
+        }
         Ok(LineIndex {
             source: self.clone(),
             checkpoints,
             gaps,
             encoding,
-            long_line: long_line || self.bytes - last >= SAMPLE as u64,
+            long_line: !spans.is_empty(),
+            spans,
             lines,
             eol,
         })
@@ -444,7 +466,7 @@ impl FileSource {
                     } else {
                         u16::from_be_bytes(*pair)
                     };
-                    if unit == 0 {
+                    if unit == 0 && !self.binary() {
                         return Err(binary_error());
                     }
                     if matches!(unit, 10 | 13) && !hit(start + i as u64 * 2, unit == 13) {
@@ -675,6 +697,100 @@ mod tests {
                 8
             );
         });
+    }
+
+    #[test]
+    fn viewport_clips_cells_and_crosses_long_rows() {
+        let mut bytes = "A中B\te\u{301}👩‍💻\r\n".as_bytes().to_vec();
+        bytes.extend(std::iter::repeat_n(b'x', 2 * BLOCK));
+        bytes.extend_from_slice(b"\rabc\n");
+        sample(&bytes, |path| {
+            let doc = FileSource::open(path).unwrap();
+            let idx = doc.start_index().unwrap().finish(&doc).unwrap();
+            let view = Viewport {
+                top: 1,
+                left: 2,
+                rows: 5,
+                width: 9,
+            };
+            let flag = AtomicBool::new(false);
+            let page = doc.page(Some(&idx), view, &flag).unwrap();
+            assert_eq!(page.rows, [" B    e\u{301}👩‍💻", "xxxxxxxxx", "c", ""]);
+            assert_eq!(page.columns, 2 * BLOCK);
+            assert_eq!(
+                doc.page(None, Viewport { rows: 1, ..view }, &flag)
+                    .unwrap()
+                    .rows,
+                &page.rows[..1]
+            );
+            let end = Viewport {
+                left: 2 * BLOCK - 2,
+                top: 2,
+                ..view
+            };
+            assert_eq!(
+                doc.page(Some(&idx), end, &flag).unwrap().rows,
+                ["xx", "", ""]
+            );
+            flag.store(true, Ordering::Relaxed);
+            assert!(doc.page(Some(&idx), view, &flag).is_err());
+        });
+    }
+
+    #[test]
+    fn viewport_seeks_wide_long_lines_by_cells_and_not_bytes() {
+        let text = format!("{}中\t👩‍💻e\u{301}終", "A".repeat(65535));
+        let wide = [0xfeffu16]
+            .into_iter()
+            .chain(text.encode_utf16())
+            .flat_map(u16::to_be_bytes)
+            .collect::<Vec<_>>();
+        for data in [&wide[..], text.as_bytes()] {
+            sample(data, |p| {
+                let doc = FileSource::open(p).unwrap();
+                let idx = doc.start_index().unwrap().finish(&doc).unwrap();
+                let view = Viewport {
+                    top: 1,
+                    left: 65535,
+                    rows: 2,
+                    width: 10,
+                };
+                let flag = AtomicBool::new(false);
+                let page = doc.page(Some(&idx), view, &flag).unwrap();
+                assert_eq!(page.rows, ["中   👩‍💻e\u{301}終"]);
+                assert_eq!(page.columns, 65545);
+                assert!(
+                    FileSource::open(p)
+                        .unwrap()
+                        .page(Some(&idx), view, &flag)
+                        .is_err()
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn viewport_handles_unindexed_controls_and_wide_endings() {
+        for data in [
+            b"a\0b\r\nc\rd\n".as_slice(),
+            &[
+                255, 254, 97, 0, 0, 0, 98, 0, 13, 0, 10, 0, 99, 0, 13, 0, 100, 0, 10, 0,
+            ],
+        ] {
+            sample(data, |p| {
+                let doc = FileSource::open(p).unwrap();
+                let view = Viewport {
+                    top: 1,
+                    left: 0,
+                    rows: 20,
+                    width: 40,
+                };
+                assert_eq!(
+                    doc.page(None, view, &AtomicBool::new(false)).unwrap().rows,
+                    ["a␀b", "c", "d", ""]
+                );
+            });
+        }
     }
 
     #[test]

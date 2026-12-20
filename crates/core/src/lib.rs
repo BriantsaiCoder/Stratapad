@@ -40,4 +40,4 @@ mod tests {
 }
 
 mod document;
-pub use document::{Drive, Eol, FileSource, IndexJob, LineIndex};
+pub use document::{Drive, Eol, FileSource, IndexJob, LineIndex, Page, Viewport};

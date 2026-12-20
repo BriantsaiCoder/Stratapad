@@ -1,0 +1,271 @@
+use super::*;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+#[derive(Clone, Copy)]
+pub struct Viewport {
+    pub top: u64,
+    pub left: usize,
+    pub rows: usize,
+    pub width: usize,
+}
+
+#[derive(Default)]
+pub struct Page {
+    pub rows: Vec<String>,
+    pub columns: usize,
+}
+
+// Only rows at least SAMPLE bytes long need a horizontal index.
+pub(super) struct Span {
+    line: u64,
+    end: u64,
+    next: u64,
+    // (column, absolute file position), including the end sentinel.
+    cells: Vec<(usize, u64)>,
+}
+
+impl Span {
+    pub(super) fn new(line: u64, start: u64, end: u64, next: u64) -> Self {
+        Self {
+            line,
+            end,
+            next,
+            cells: vec![(0, start)],
+        }
+    }
+
+    pub(super) fn measure(
+        &mut self,
+        file: &FileSource,
+        enc: &'static Encoding,
+        cancel: &AtomicBool,
+    ) -> io::Result<()> {
+        let mut at = self.cells[0].1;
+        let mut column = 0;
+        let mut buf = [0; 16 * 1024];
+        while at < self.end {
+            let len = buf.len().min((self.end - at) as usize);
+            file.read_block(at, &mut buf[..len], cancel)?;
+            let mut size = len;
+            let mut text = enc.decode_without_bom_handling(&buf[..size]);
+            if at + len as u64 != self.end {
+                // Avoid cutting a multibyte character at a checkpoint.
+                for trim in 1..=4 {
+                    if !text.1 {
+                        break;
+                    }
+                    let candidate = enc.decode_without_bom_handling(&buf[..len - trim]);
+                    if !candidate.1 {
+                        size = len - trim;
+                        text = candidate;
+                    }
+                }
+                // Keep a complete grapheme for the next chunk, including any
+                // combining marks or joiners that haven't been read yet.
+                if !text.1
+                    && (enc == UTF_8 || file.wide())
+                    && let Some((split, last)) = text.0.grapheme_indices(true).next_back()
+                    && split > 0
+                {
+                    size -= if file.wide() {
+                        last.encode_utf16().count() * 2
+                    } else {
+                        last.len()
+                    };
+                    text.0 = enc.decode_without_bom_handling(&buf[..size]).0;
+                }
+            }
+            if text.0.is_ascii() && !text.0.contains('\t') {
+                column += text.0.len();
+            } else {
+                for g in text.0.graphemes(true) {
+                    column += cell_width(g, column);
+                }
+            }
+            at += size as u64;
+            self.cells.push((column, at));
+        }
+        Ok(())
+    }
+}
+
+fn cell_width(g: &str, col: usize) -> usize {
+    if g == "\t" {
+        4 - col % 4
+    } else if g.chars().next().is_some_and(char::is_control) {
+        1
+    } else {
+        g.width()
+    }
+}
+
+impl Page {
+    fn append(&mut self, text: &str, col: &mut usize, view: Viewport) {
+        let row = self.rows.last_mut().unwrap();
+        let right = view.left.saturating_add(view.width);
+        if text.is_ascii() && !text.as_bytes().iter().any(u8::is_ascii_control) {
+            let start = view.left.saturating_sub(*col).min(text.len());
+            let end = right.saturating_sub(*col).min(text.len());
+            row.push_str(&text[start..end]);
+            *col += text.len();
+        } else {
+            for g in text.graphemes(true) {
+                let tab = g == "\t";
+                let control = g.chars().next().is_some_and(char::is_control);
+                let width = cell_width(g, *col);
+                let end = *col + width;
+                if end > view.left && *col < right {
+                    if tab || *col < view.left || end > right {
+                        row.extend(std::iter::repeat_n(
+                            ' ',
+                            end.min(right) - (*col).max(view.left),
+                        ));
+                    } else if control {
+                        let code = g.chars().next().unwrap() as u32;
+                        row.push(match code {
+                            0..=31 => char::from_u32(0x2400 + code).unwrap(),
+                            127 => '␡',
+                            _ => '�',
+                        });
+                    } else if row.len() < SAMPLE {
+                        row.push_str(g);
+                    }
+                }
+                *col = end;
+            }
+        }
+        self.columns = self.columns.max(*col);
+    }
+}
+
+impl FileSource {
+    /// Read just the visible rows. Use the same path before and after indexing.
+    pub fn page(
+        &self,
+        index: Option<&LineIndex>,
+        view: Viewport,
+        cancel: &AtomicBool,
+    ) -> io::Result<Page> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(cancelled());
+        }
+        if view.top == 0
+            || view.rows > 512
+            || view.width > 2048
+            || index.is_some_and(|i| !std::ptr::eq(self, i.source.as_ref()))
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut at = match index {
+            Some(i) => i.locate(view.top, cancel)?,
+            None => self.advance(self.bom as u64, view.top - 1, cancel)?,
+        };
+        let mut page = Page::default();
+        let encoding = index.map_or(self.encoding, |i| i.encoding);
+        let mut buf = vec![0; (self.bytes - at).min((SAMPLE + 4) as u64) as usize];
+        let mut text = String::new();
+        let mut base = at;
+        let mut filled = 0;
+        let unit = if self.wide() { 2 } else { 1 };
+        for row in 0..view.rows {
+            let number = view.top + row as u64;
+            let span = index.and_then(|i| {
+                i.spans
+                    .binary_search_by_key(&number, |s| s.line)
+                    .ok()
+                    .map(|n| &i.spans[n])
+            });
+            let mut col = 0;
+            page.rows.push(String::new());
+            if let Some(s) = span {
+                page.columns = page.columns.max(s.cells.last().unwrap().0);
+                let first = s.cells.partition_point(|&(c, _)| c <= view.left) - 1;
+                col = s.cells[first].0;
+                for pair in s.cells[first..].windows(2) {
+                    if col >= view.left.saturating_add(view.width) {
+                        break;
+                    }
+                    let mut bytes = vec![0; (pair[1].1 - pair[0].1) as usize]; // One horizontal block.
+                    self.read_block(pair[0].1, &mut bytes, cancel)?;
+                    page.append(
+                        &encoding.decode_without_bom_handling(&bytes).0,
+                        &mut col,
+                        view,
+                    );
+                }
+                if s.end == s.next {
+                    return Ok(page);
+                }
+                at = s.next;
+                continue;
+            }
+            let mut decoder = encoding.new_decoder_without_bom_handling();
+            text.clear();
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(cancelled());
+                }
+                let offset = (at - base) as usize;
+                if offset >= filled || (filled - offset <= 4 && base + (filled as u64) < self.bytes)
+                {
+                    base = at;
+                    filled = (self.bytes - at).min(buf.len() as u64) as usize;
+                    self.read_block(at, &mut buf[..filled], cancel)?;
+                }
+                let data = &buf[(at - base) as usize..filled];
+                let eof = at + data.len() as u64 == self.bytes;
+                let limit = if eof {
+                    data.len()
+                } else {
+                    data.len().saturating_sub(4)
+                };
+                let ending = if self.wide() {
+                    data[..limit]
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .position(|pair| {
+                            if encoding == encoding_rs::UTF_16LE {
+                                matches!(pair, [10 | 13, 0])
+                            } else {
+                                matches!(pair, [0, 10 | 13])
+                            }
+                        })
+                        .map(|n| n * 2)
+                } else {
+                    memchr::memchr2(b'\r', b'\n', &data[..limit])
+                };
+                let n = ending.unwrap_or(limit);
+                text.reserve(decoder.max_utf8_buffer_length(n).unwrap());
+                let (status, _, _) =
+                    decoder.decode_to_string(&data[..n], &mut text, ending.is_some() || eof);
+                debug_assert_eq!(status, encoding_rs::CoderResult::InputEmpty);
+                at += n as u64;
+                if ending.is_none() && !eof && text.len() < SAMPLE {
+                    continue;
+                }
+                page.append(&text, &mut col, view);
+                text.clear();
+                if ending.is_some() {
+                    let pair = &data[n..data.len().min(n + 2 * unit)];
+                    at += if encoding.decode_without_bom_handling(pair).0 == "\r\n" {
+                        2 * unit
+                    } else {
+                        unit
+                    } as u64;
+                    break;
+                }
+                if eof {
+                    return Ok(page);
+                }
+                // Limit unindexed preview reads on a single enormous line.
+                if col >= view.left.saturating_add(view.width) && index.is_none() && !self.binary()
+                {
+                    return Ok(page);
+                }
+            }
+        }
+        Ok(page)
+    }
+}
