@@ -529,7 +529,8 @@ impl FileSource {
                 Some("syslog" | "messages")
             )
             || preview
-                .lines()
+                .lines() // Removes LF and CRLF, leaving standalone CRs.
+                .flat_map(|line| line.split('\r'))
                 .take(8)
                 .filter(|s| {
                     s.split_ascii_whitespace()
@@ -585,12 +586,12 @@ mod tests {
         // thread count. Individual cases still run real concurrent jobs.
         static CASE: Mutex<()> = Mutex::new(());
         let _case = CASE.lock().unwrap_or_else(|e| e.into_inner());
-        with_file(data, check);
+        with_file(data, "LOG", check);
     }
-    fn with_file(data: &[u8], check: impl FnOnce(&Path)) {
+    fn with_file(data: &[u8], ext: &str, check: impl FnOnce(&Path)) {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(
-            "stratapad-{}-{}-{}.LOG",
+            "stratapad-{}-{}-{}.{ext}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -965,7 +966,7 @@ mod tests {
                 docs[8].start_index().err().unwrap().kind(),
                 io::ErrorKind::WouldBlock
             );
-            with_file(b"x\0y", |path| {
+            with_file(b"x\0y", "txt", |path| {
                 let binary = FileSource::open(path).unwrap();
                 assert_eq!(
                     binary.start_index().err().unwrap().kind(),
@@ -1001,5 +1002,24 @@ mod tests {
             assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
             assert!(err.to_string().contains("byte 0"));
         });
+    }
+
+    #[test]
+    fn log_content_counts_the_first_eight_logical_lines() {
+        for eol in ["\r", "\n", "\r\n"] {
+            for (padding, want) in [(0, true), (6, true), (7, false)] {
+                let text = format!(
+                    "INFO started{eol}{}WARN retry{eol}",
+                    format!("plain{eol}").repeat(padding)
+                );
+                with_file(text.as_bytes(), "txt", |p| {
+                    assert_eq!(
+                        FileSource::open(p).unwrap().is_log(),
+                        want,
+                        "{eol:?} padding={padding}"
+                    )
+                });
+            }
+        }
     }
 }
