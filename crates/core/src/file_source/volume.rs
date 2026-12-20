@@ -147,17 +147,21 @@ fn config(status: u32, operation: &str) -> io::Result<()> {
     }
 }
 
+fn interface_list_result(number: u32, status: u32) -> io::Result<()> {
+    config(status, &format!("list interfaces for disk {number}"))
+}
+
 fn check_disk(number: u32) -> Result<(), FixtureError> {
     // GUID_DEVINTERFACE_DISK, little-endian Windows GUID layout.
     const DISK: [u32; 4] = [0x53f56307, 0x11d0b6bf, 0xa000f294, 0x8bfb1ec9];
     let mut paths = vec![0u16; 32768];
-    config(
+    interface_list_result(
+        number,
         // SAFETY: DISK is a 16-byte GUID. The OS writes at most paths.len()
         // UTF-16 units into the caller-owned buffer. Zero flags means present only.
         unsafe {
             CM_Get_Device_Interface_ListW(&DISK, null(), paths.as_mut_ptr(), paths.len() as u32, 0)
         },
-        "list disk interfaces",
     )?;
     let candidates = paths
         .split_inclusive(|&c| c == 0)
@@ -331,6 +335,14 @@ fn validate_policy(policy: u32, default: u32, capabilities: u32) -> Result<(), F
 }
 
 #[test]
+fn enumeration_failure_reports_target_and_configret() {
+    let message = interface_list_result(8, 26).unwrap_err().to_string();
+    assert!(message.contains("disk 8"), "{message}");
+    assert!(message.contains("CONFIGRET 26"), "{message}");
+    assert!(interface_list_result(8, 0).is_ok());
+}
+
+#[test]
 fn missing_unrelated_device_does_not_veto_the_target() {
     let absent = [65u16, 0];
     let fixed = [66u16, 0];
@@ -352,6 +364,10 @@ fn missing_unrelated_device_does_not_veto_the_target() {
     let message = e.to_string();
     assert!(message.contains("disk 8"), "{message}");
     assert!(message.contains("detached A"), "{message}");
+    assert_eq!(
+        std::error::Error::source(&e).unwrap().to_string(),
+        "detached A"
+    );
     let e = find_disk(
         [fixed.as_slice()].into_iter(),
         8,
