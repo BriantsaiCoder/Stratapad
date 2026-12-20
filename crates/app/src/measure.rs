@@ -134,13 +134,39 @@ pub fn attach(
             if !matches!(state, RenderingState::AfterRendering) {
                 return;
             }
-            let Some(times) = TIMING.take() else {
+            let Some(w) = handle.upgrade() else {
+                return;
+            };
+            let times = TIMING.take();
+            if probe && (last.is_some() || times.is_some()) {
+                let current = w
+                    .window()
+                    .with_winit_window(|win| {
+                        if last.is_none() {
+                            let size = win.inner_size();
+                            benchmark_line(format_args!(
+                                "native_scale={} viewport_px={}x{}",
+                                win.scale_factor(),
+                                size.width,
+                                size.height
+                            ));
+                        }
+                        win.current_monitor()
+                            .and_then(|m| m.refresh_rate_millihertz())
+                    })
+                    .flatten()
+                    .filter(|hz| *hz != 0);
+                if last.is_none() {
+                    rate = current;
+                    benchmark_line(format_args!("current_mHz={rate:?}"));
+                } else {
+                    rate = stable_rate(rate, current);
+                }
+            }
+            let Some(times) = times else {
                 if probe && last.is_some() {
                     extra_draws += 1;
                 }
-                return;
-            };
-            let Some(w) = handle.upgrade() else {
                 return;
             };
             if last.is_none() {
@@ -171,22 +197,6 @@ pub fn attach(
                 ]);
             } else {
                 samples.reserve(COUNT);
-                rate = w
-                    .window()
-                    .with_winit_window(|win| {
-                        let size = win.inner_size();
-                        benchmark_line(format_args!(
-                            "native_scale={} viewport_px={}x{}",
-                            win.scale_factor(),
-                            size.width,
-                            size.height
-                        ));
-                        win.current_monitor()
-                            .and_then(|m| m.refresh_rate_millihertz())
-                    })
-                    .flatten()
-                    .filter(|r| *r != 0);
-                benchmark_line(format_args!("current_mHz={rate:?}"));
             }
             last = Some(now);
             let expected = 1 + samples.len() * STEP as usize;
@@ -217,6 +227,10 @@ pub fn attach(
                     let missed = gaps.sum::<u64>();
                     benchmark_line(format_args!(
                         "long_intervals={long} estimated_missed_cycles={missed}"
+                    ));
+                } else {
+                    benchmark_line(format_args!(
+                        "cycle_estimate=unavailable reason=unknown_or_changed_refresh_rate"
                     ));
                 }
                 for (i, name) in [
@@ -269,6 +283,21 @@ pub fn attach(
             }
         })
         .map_err(|e| format!("render notifier: {e:?}"))
+}
+
+fn stable_rate(previous: Option<u32>, current: Option<u32>) -> Option<u32> {
+    previous.filter(|&rate| current == Some(rate))
+}
+
+#[test]
+fn a_rate_change_or_unknown_sample_invalidates_the_whole_run() {
+    let rate = Some(60_000);
+    assert_eq!(stable_rate(rate, rate), rate);
+    for other in [None, Some(120_000)] {
+        let invalid = stable_rate(rate, other);
+        assert_eq!(invalid, None);
+        assert_eq!(stable_rate(invalid, rate), None);
+    }
 }
 
 // Nearest refresh cycle, with half-cycle tolerance for callback jitter.
