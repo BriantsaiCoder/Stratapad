@@ -137,12 +137,14 @@ impl IndexJob {
         if self.cancel.load(Ordering::Relaxed) {
             return Err(cancelled());
         }
-        current.check()?;
         let result = result.map_err(|_| io::Error::other("index worker failed"))?;
         if let Err(error) = &result
             && error.get_ref().is_some_and(|e| e.is::<BinaryContent>())
         {
+            current.check()?;
             current.binary.store(true, Ordering::Release);
+        } else if result.is_ok() {
+            current.check()?;
         }
         result
     }
@@ -214,6 +216,22 @@ struct ReadError {
     source: io::Error,
 }
 
+// read_exact retries Interrupted internally without observing cancellation.
+fn read_cancel(mut reader: impl Read, mut buf: &mut [u8], cancel: &AtomicBool) -> io::Result<()> {
+    while !buf.is_empty() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(cancelled());
+        }
+        match reader.read(buf) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => buf = &mut buf[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 impl FileSource {
     pub fn bytes(&self) -> u64 {
         self.bytes
@@ -254,6 +272,9 @@ impl FileSource {
                 "range outside document or block limit",
             ));
         }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(cancelled());
+        }
         let mut file = self
             .file
             .lock()
@@ -266,12 +287,7 @@ impl FileSource {
             return Err(cancelled());
         }
         file.seek(SeekFrom::Start(start))
-            .and_then(|_| {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err(cancelled());
-                }
-                file.read_exact(data)
-            })
+            .and_then(|_| read_cancel(&mut *file, data, cancel))
             .map_err(|source| {
                 io::Error::new(
                     source.kind(),
@@ -282,16 +298,19 @@ impl FileSource {
                     },
                 )
             })?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(cancelled());
+        }
         self.validate(&file)
     }
     pub fn start_index(self: &Arc<Self>) -> io::Result<IndexJob> {
+        let slot = Reservation::acquire(self)?;
         if self.binary() {
             return Err(binary_error());
         }
         let (tx, progress) = sync_channel(1);
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
-        let slot = Reservation::acquire(self)?;
         let worker_slot = slot.clone();
         let worker = thread::Builder::new().spawn(move || worker_slot.0.index(&flag, &tx))?;
         Ok(IndexJob {
@@ -359,7 +378,7 @@ impl FileSource {
                 true
             },
         )?;
-        self.check()?;
+        // finish validates the active snapshot once, before publication.
         let eol = [Eol::Cr, Eol::Lf, Eol::CrLf]
             .into_iter()
             .filter(|kind| counts[*kind as usize] > 0)
@@ -556,6 +575,10 @@ mod tests {
     };
 
     fn sample(data: &[u8], check: impl FnOnce(&Path)) {
+        // Keep process-wide admission tests independent of the test runner's
+        // thread count. Individual cases still run real concurrent jobs.
+        static CASE: Mutex<()> = Mutex::new(());
+        let _case = CASE.lock().unwrap_or_else(|e| e.into_inner());
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(
             "stratapad-{}-{}-{}.LOG",
@@ -888,6 +911,79 @@ mod tests {
                 thread::yield_now();
             }
             assert!(weak.upgrade().is_none());
+        });
+    }
+
+    #[test]
+    fn short_reads_and_interruptions_do_not_retry_after_cancellation() {
+        struct Short<'a> {
+            cancel: &'a AtomicBool,
+            interrupted: bool,
+        }
+        impl Read for Short<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                assert!(
+                    !self.cancel.swap(true, Ordering::Relaxed),
+                    "unexpected retry"
+                );
+                if self.interrupted {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                buf[0] = b'x';
+                Ok(1)
+            }
+        }
+        for interrupted in [true, false] {
+            let cancel = AtomicBool::new(false);
+            let reader = Short {
+                cancel: &cancel,
+                interrupted,
+            };
+            assert_eq!(
+                read_cancel(reader, &mut [0; 2], &cancel)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::Interrupted
+            );
+        }
+    }
+    #[test]
+    fn job_limit_is_shared_and_released() {
+        sample(b"x", |p| {
+            let docs: Vec<_> = (0..=8).map(|_| FileSource::open(p).unwrap()).collect();
+            let mut jobs: Vec<_> = docs[..8].iter().map(|d| d.start_index().unwrap()).collect();
+            assert_eq!(
+                docs[8].start_index().err().unwrap().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            jobs.pop().unwrap().finish(&docs[7]).unwrap();
+            docs[8].start_index().unwrap().finish(&docs[8]).unwrap();
+            for (job, doc) in jobs.into_iter().zip(&docs) {
+                job.finish(doc).unwrap();
+            }
+        });
+    }
+    #[test]
+    fn later_resize_does_not_hide_a_worker_read_error() {
+        sample(b"x", |p| {
+            let doc = FileSource::open(p).unwrap();
+            let mut job = doc.start_index().unwrap();
+            job.worker.take().unwrap().join().unwrap().unwrap();
+            job.worker = Some(thread::spawn(|| {
+                Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "read at byte 0",
+                ))
+            }));
+            fs::File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_len(0)
+                .unwrap();
+            let err = job.finish(&doc).err().unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+            assert!(err.to_string().contains("byte 0"));
         });
     }
 }
