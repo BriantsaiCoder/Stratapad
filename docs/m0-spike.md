@@ -4,6 +4,14 @@
 
 ## 合併前複驗
 
+程式碼 `f1dbd22`。Windows 11 ARM64 VM 執行預設 CI 合成語料與 28 項測試，全部通過。[本輪數據](bench.md#m0-量測輸出錯誤複驗)仍有 GUI 缺口。
+
+- 量測輸出管線提早關閉的子程序測試，原先 exit 101。現在寫入失敗會保留失敗狀態、請求離開事件迴圈，避免把輸出失敗當成量測成功或逾時。一般模式發生錯誤時另以有界時間等候診斷輸出並回傳失敗。
+- 僅在唯讀原型達到硬期限時，Windows 透過 [TerminateProcess](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-terminateprocess) 終止自身，避開 [ExitProcess 的 DLL 卸載鎖風險](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-exitprocess)。普通與量測兩個阻塞測試均回傳 124。未刻意使系統 DLL 死結，也不保證驅動程式能在期限內完成取消。正常關窗仍回收 worker。
+- 產生器的寫入、flush 失敗保留操作、路徑和原始 I/O 錯誤。已完成的資料發布不因摘要管線中斷轉為失敗。另驗證父節點的 CONFIGRET 26 及拒絕分類。依賴檢查加入 `-D index-failure`，無法確認撤回狀態會阻擋。
+
+### 普通模式診斷與關窗順序
+
 程式碼 `e0dad21`，Windows 11 ARM64 VM 25 項測試通過。[新版量測](bench.md#m0-輸出與關窗順序複驗)保留首屏和繪製缺口。三項回歸測試修正前均失敗，兩個受影響測試程式皆 exit 101。
 
 - 普通模式開檔與首屏診斷交給容量 4 的背景佇列，滿載時捨棄診斷，退出時不等待輸出。鎖住 stderr 後連送 8 筆，原程式超過 2 秒，新版可返回。量測模式仍保留完整輸出和 30 秒期限。
