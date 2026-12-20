@@ -1,6 +1,6 @@
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const WORDS: [&str; 11] = [
     "INFO",
@@ -86,11 +86,47 @@ fn generate(
     Ok(stats)
 }
 
-fn output(dir: &Path, name: &str) -> io::Result<BufWriter<File>> {
+fn file_error(operation: &str, path: &Path, source: io::Error) -> io::Error {
+    io::Error::new(
+        source.kind(),
+        stratapad_core::FixtureError::Access {
+            operation: operation.to_owned(),
+            path: path.to_owned(),
+            source: Box::new(source.into()),
+        },
+    )
+}
+
+struct Output<W> {
+    path: PathBuf,
+    writer: W,
+}
+
+impl<W: Write> Write for Output<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.writer
+            .write(bytes)
+            .map_err(|e| file_error("write", &self.path, e))
+    }
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.writer
+            .write_all(bytes)
+            .map_err(|e| file_error("write", &self.path, e))
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer
+            .flush()
+            .map_err(|e| file_error("flush", &self.path, e))
+    }
+}
+
+fn output(dir: &Path, name: &str) -> io::Result<Output<BufWriter<File>>> {
     let path = dir.join(name);
-    File::create_new(&path)
-        .map(BufWriter::new)
-        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+    let file = File::create_new(&path).map_err(|e| file_error("create", &path, e))?;
+    Ok(Output {
+        path,
+        writer: BufWriter::new(file),
+    })
 }
 
 fn main() -> io::Result<()> {
@@ -110,26 +146,30 @@ fn main() -> io::Result<()> {
         "\n"
     };
     let dir = Path::new(if ci { "testdata/ci" } else { "testdata/local" });
-    publish(dir, |staging| write_fixtures(staging, ci, eol)).and_then(|stats| {
-        writeln!(
-            io::stdout().lock(),
-            "{}  {stats:?}  changed_rows={}",
-            dir.display(),
-            stats.rows - stats.removed + stats.inserted
-        )
-    })
+    let stats = publish(dir, |staging| write_fixtures(staging, ci, eol))?;
+    report_published(dir, &stats, io::stdout().lock());
+    Ok(())
+}
+
+fn report_published(dir: &Path, stats: &Stats, mut out: impl Write) {
+    // Publication is complete. A closed pipe must not prompt an unsafe retry.
+    let _ = writeln!(
+        out,
+        "{}  {stats:?}  changed_rows={}",
+        dir.display(),
+        stats.rows - stats.removed + stats.inserted
+    );
 }
 
 fn publish(dir: &Path, write: impl FnOnce(&Path) -> io::Result<Stats>) -> io::Result<Stats> {
-    if dir.try_exists()? {
+    if dir.try_exists().map_err(|e| file_error("check", dir, e))? {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             dir.display().to_string(),
         ));
     }
     let parent = dir.parent().expect("fixture directory has a parent");
-    fs::create_dir_all(parent)
-        .map_err(|e| io::Error::new(e.kind(), format!("create {}: {e}", parent.display())))?;
+    fs::create_dir_all(parent).map_err(|e| file_error("create", parent, e))?;
     // Never reuse or remove a staging directory left by a previous process.
     let mut staging = dir.with_extension(format!("staging-{}", std::process::id()));
     for attempt in 1.. {
@@ -139,26 +179,19 @@ fn publish(dir: &Path, write: impl FnOnce(&Path) -> io::Result<Stats>) -> io::Re
                 staging = dir.with_extension(format!("staging-{}-{attempt}", std::process::id()));
             }
             Err(e) => {
-                return Err(io::Error::new(
-                    e.kind(),
-                    format!("create staging {}: {e}", staging.display()),
-                ));
+                return Err(file_error("create staging", &staging, e));
             }
         }
     }
     let result = write(&staging).and_then(|stats| {
-        stratapad_core::publish_fixture_dir(&staging, dir).map_err(|e| {
-            io::Error::new(
-                e.kind(),
-                format!("publish {} to {}: {e}", staging.display(), dir.display()),
-            )
-        })?;
+        stratapad_core::publish_fixture_dir(&staging, dir)
+            .map_err(|e| file_error(&format!("publish {} to", staging.display()), dir, e))?;
         Ok(stats)
     });
     if result.is_err()
         && let Err(e) = fs::remove_dir_all(&staging)
     {
-        eprintln!("cleanup {}: {e}", staging.display());
+        let _ = writeln!(io::stderr(), "cleanup {}: {e}", staging.display());
     }
     result
 }
@@ -185,12 +218,23 @@ fn write_fixtures(dir: &Path, ci: bool, eol: &str) -> io::Result<Stats> {
         )?;
     }
     mixed.flush()?;
-    if dir.join("big.log").metadata()?.len() != stats.bytes as u64
-        || long.get_ref().metadata()?.len() != (100 * MIB) as u64
-        || dir.join("changed.log").metadata()?.len() == 0
-        || mixed.get_ref().metadata()?.len() == 0
-    {
-        return Err(io::Error::other("incomplete fixture set"));
+    for (name, expected) in [
+        ("big.log", Some(stats.bytes as u64)),
+        ("changed.log", None),
+        ("long.log", Some((100 * MIB) as u64)),
+        ("mixed.log", None),
+    ] {
+        let path = dir.join(name);
+        let len = path
+            .metadata()
+            .map_err(|e| file_error("verify", &path, e))?
+            .len();
+        if len == 0 || expected.is_some_and(|size| len != size) {
+            return Err(io::Error::other(format!(
+                "verify {}: incomplete fixture ({len} bytes)",
+                path.display()
+            )));
+        }
     }
     Ok(stats)
 }
@@ -248,12 +292,45 @@ mod tests {
     #[test]
     fn failed_generation_never_publishes_partial_files() {
         let dir = std::env::temp_dir().join(format!("stratapad-fixtures-{}", std::process::id()));
-        let failure = publish(&dir, |tmp| {
-            output(tmp, "big.log")?.write_all(b"incomplete")?;
-            Err(io::Error::other("write failed"))
-        });
-        assert_eq!(failure.unwrap_err().to_string(), "write failed");
-        assert!(!dir.exists());
+        struct Full;
+        impl Write for Full {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::from_raw_os_error(112))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::from_raw_os_error(112))
+            }
+        }
+        for op in ["write", "flush"] {
+            let failure = publish(&dir, |tmp| {
+                output(tmp, "big.log")?.write_all(b"incomplete")?;
+                let mut changed = Output {
+                    path: tmp.join("changed.log"),
+                    writer: Full,
+                };
+                if op == "flush" {
+                    changed.flush()?;
+                } else {
+                    changed.write_all(b"edit")?;
+                }
+                Ok(Stats::default())
+            })
+            .unwrap_err();
+            let message = failure.to_string();
+            assert!(
+                message.contains(op) && message.contains("changed.log"),
+                "{message}"
+            );
+            let mut cause = failure.get_ref().unwrap() as &dyn std::error::Error;
+            while let Some(source) = cause.source() {
+                cause = source;
+            }
+            assert_eq!(
+                cause.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+                Some(112)
+            );
+            assert!(!dir.exists());
+        }
         publish(&dir, |_| Ok(Stats::default())).unwrap();
         assert_eq!(
             publish(&dir, |_| unreachable!()).unwrap_err().kind(),
@@ -261,6 +338,17 @@ mod tests {
         );
         fs::remove_dir(&dir).unwrap();
     }
+    #[test]
+    fn a_closed_summary_pipe_does_not_undo_publication() {
+        let dir = std::env::temp_dir().join(format!("stratapad-summary-{}", std::process::id()));
+        let stats = publish(&dir, |_| Ok(Stats::default())).unwrap();
+        let (reader, writer) = io::pipe().unwrap();
+        drop(reader);
+        report_published(&dir, &stats, writer);
+        assert!(dir.is_dir());
+        fs::remove_dir(dir).unwrap();
+    }
+
     #[test]
     fn deterministic_crlf_and_real_edits() {
         let mut a = Vec::new();
