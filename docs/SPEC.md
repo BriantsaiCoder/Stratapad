@@ -24,7 +24,7 @@
 | --- | --- |
 | D01 | Stratapad 自有原始碼採 MIT License 開源。Slint 桌面版採 Royalty-free，主選單「關於」保留 AboutSlint。第三方元件與資產各依原授權。 |
 | D02 | M0 獲准後初始化本機 Git，建立基準版本與工作分支，暫不建立遠端。 |
-| D03 | Apple Silicon Mac 開發，搭配 Windows 11 實機驗收。兩平台都要有證據。 |
+| D03 | 全專案各里程碑只以 Windows 11 驗收，可使用 Windows 虛擬機並註明環境限制。保留 macOS 支援與開發用途，不執行 macOS 驗證。 |
 | D04 | 介面採繁體中文，保留必要的英文技術術語。 |
 | D05 | 支援淺色、深色及跟隨系統。 |
 | D06 | 只對能確保穩定的本機檔案使用 mmap。其餘採有界分段讀取。 |
@@ -35,7 +35,7 @@
 | D11 | Local History 預設保留 30 天，每檔最多 50 版，單檔上限 10MB，總容量 1GB。 |
 | D12 | Diff 首次顯示全部，差異前後各保留 3 行，可設為 0，記住上次設定。 |
 | D13 | LSP 按需啟動。服務未安裝或不可用時，適用文件保留 F14 輕量提示。 |
-| D14 | Windows 免安裝單一 `stratapad.exe`，macOS 單一 `Stratapad.app`，各自的發行大小目標 < 15 MB。M0 先量測，M12 驗收。 |
+| D14 | Windows 免安裝單一 `stratapad.exe`，macOS 單一 `Stratapad.app`，各自的發行大小目標 < 15 MB。Windows 版 M0 先量測，M12 驗收。 |
 | D15 | Code Explorer 在原範圍之外也要支援 C、C++、React JSX／TSX。 |
 
 ## 開源合規規範 OSS01–OSS15
@@ -148,7 +148,7 @@ D01 決定授權方式，D02 維持本機開發。公開原始碼、建立遠端
 
 ## 效能目標
 
-下表是設計目標，尚未實測。里程碑 M1 完成後用基準測試校正。以 release build 在 Windows 11（NVMe SSD、16GB RAM）與 Apple Silicon Mac 上用同一組目標驗收。「記憶體」指程式自己的 private bytes，不含 mmap 映射進來、屬於系統檔案快取的頁面。
+下表是設計目標，實測另見 [量測紀錄](bench.md)。里程碑 M1 完成後用基準測試校正。以 release build 在 Windows 11（NVMe SSD、16GB RAM）上驗收。虛擬機須註明客體架構、顯示與儲存環境，數據僅代表受測環境。「記憶體」指程式自己的 private bytes，不含 mmap 映射進來、屬於系統檔案快取的頁面。
 
 | 項目 | 情境 | 目標 |
 | --- | --- | --- |
@@ -156,7 +156,9 @@ D01 決定授權方式，D02 維持本機開發。公開原始碼、建立遠端
 | 開檔首屏 | 1GB UTF-8 文字檔，顯示第一頁並可捲動 | < 300 ms |
 | 行索引完成 | 1GB、約 1,600 萬行，檔案已在系統快取 | < 2 s（冷快取 < 4 s），期間 UI 不卡 |
 | 跳行 | 索引完成後跳到任意行號 | < 50 ms |
-| 捲動 | 拖曳捲軸或連續滾輪 | 每幀 < 16 ms（60 fps） |
+| 捲動程式處理 | 拖曳捲軸或連續滾輪 | 每幀程式處理時間 < 16 ms |
+| UI 執行緒 | 捲動請求、套用結果等單次工作 | 預算約 2 ms，分項記錄超支 |
+| 捲動顯示流暢度 | 依視窗所在螢幕的更新率驗證 | 追蹤漏幀、長延遲及實際操作，與程式處理分開判讀 |
 | 輸入延遲 | 在 1GB 檔任意位置打字 | < 16 ms |
 | 閒置 CPU | 無輸入、無背景工作 10 秒後 | < 0.5% |
 | 記憶體 | 開一個 1GB 檔、索引完成 | < 80 MB |
@@ -164,7 +166,7 @@ D01 決定授權方式，D02 維持本機開發。公開原始碼、建立遠端
 | 兩檔比對 | 兩個 100MB 檔 | < 3 s |
 | 兩檔比對 | 兩個 1GB 檔 | < 30 s，額外峰值記憶體 < 600 MB，完成後釋放 |
 | 存檔 | 1GB 檔有少量修改 | < 5 s，寫暫存檔再取代原檔 |
-| 發行大小 | Windows 免安裝單一 `stratapad.exe`、macOS 單一 `Stratapad.app`，分別量測 release 成品 | 各 < 15 MB |
+| 發行大小 | Windows 免安裝單一 `stratapad.exe`，量測 release 成品 | < 15 MB |
 
 | 補充驗收 | 目標 |
 | --- | --- |
@@ -176,6 +178,12 @@ D01 決定授權方式，D02 維持本機開發。公開原始碼、建立遠端
 **新增量測目標，待固定環境校正**　一般專案 Explorer 首次顯示及 Local History 清單各 < 300 ms。Git Status 首批結果與 Git History 前 100 筆各 < 1 s。已載入的 Diff 切換模式及取消操作回饋各 < 100 ms。一般分頁切換與 F14 提示各 < 50 ms。已就緒的 LSP 完成提示 < 150 ms。記錄服務冷啟動與遠端延遲，分開報告。
 
 分別量測單檔、編輯及 Undo、完成快取、搜尋、Diff 暫時峰值與回落、Git 分頁、歷史磁碟容量、排序及多功能混合情境。LSP 與 Build 另列主程式、各子程序及合計成本。未使用的語言服務不啟動，閒置時不持續查 Git。
+
+### 捲動效能驗收（方案 A）
+
+1. 每個有效畫面分別加總請求準備、背景讀取與資料處理、UI 套用及繪製回呼耗時。逐幀檢查 < 16 ms。另列執行緒喚醒、佇列、等待重繪及相鄰畫面的完整間隔，保留過去間隔 ≥ 16 ms 的統計供對照。不得扣除已在工作區段內發生的停頓。
+2. UI 執行緒各次工作另對照約 2 ms 預算，列出超支次數、最慢值及所在階段。繪製亦單列。不可用背景讀取平均值或整幀平均值代替。
+3. 記錄更新率、縮放、操作方式與取樣位置。以 1,000 / Hz 毫秒為一個更新週期，60 Hz 約 16.67 ms，120 Hz 約 8.33 ms。分別報告長間隔、漏幀及其比例與最壞情況，註明估算方法。只有繪製回呼時只能估計，不能據此宣稱硬體漏幀或實際呈現通過。更新率未知或變動時列明限制。沒有核准的容許比例前，呈現結果交由使用者確認。
 
 ## V1 專業文字與程式碼編輯器
 
@@ -344,7 +352,7 @@ D01 決定授權方式，D02 維持本機開發。公開原始碼、建立遠端
 ### G4 LSP 語言服務整合
 
 - [ ] 偵測已安裝服務與能力，適用文件在受信任情境按需啟動，同一工作區適當共用。支援文件增量同步、取消、逾時、異常重啟、文件關閉及工作區程序回收。失敗時依 D13 降級。
-- [ ] 候選包含 C# Roslyn 系、Rust rust-analyzer、C／C++ clangd、JS／TS／React TypeScript Language Server、Vue Language Server、Python Pyright。SQL 待選。M16 逐項核對版本、授權、散布、安裝及雙平台能力，記錄實際支援表。
+- [ ] 候選包含 C# Roslyn 系、Rust rust-analyzer、C／C++ clangd、JS／TS／React TypeScript Language Server、Vue Language Server、Python Pyright。SQL 待選。M16 逐項核對版本、授權、散布、安裝及 Windows 能力，記錄實際支援表。
 
 ### G5 智慧提示與導覽
 
@@ -405,7 +413,7 @@ app 負責視窗、輸入、命令、Explorer、各檢視與平台整合。app �
 - `#[cfg(target_os)]` 只允許在 `core::file_source` 與 `crates/app/src/platform/`。mmap 相關 unsafe 僅限前者，必須附 SAFETY 註解說明穩定條件。macOS 每次讀前檢查長度，縮小時棄用舊映射並安全重開。檢查後仍可能截斷並觸發 SIGBUS，長度檢查不能單獨保證安全。依 D06 處理持續寫入、Tail Follow、輪替、SMB 及穩定性不明的檔案。
 - 所有路徑使用 Path／PathBuf。處理 Windows 磁碟代號、UNC、超過 260 字元的路徑與 macOS NFD 檔名，比對與篩選時正規化，保留原路徑。用 notify 監看，跟隨檔尾時額外檢查檔案大小以補強延遲或合併的事件。
 - 新檔預設 Windows CRLF、Mac LF，可設定。舊檔遵循 F2，同目錄暫存檔成功寫完才取代。設定與 Session 透過 directories 取得各平台的 Stratapad 目錄。
-- Windows 用 Consolas 搭配微軟正黑體，Mac 用 Menlo 搭配蘋方。用邏輯像素及正確縮放換算。欄寬用 unicode-width，游標按 unicode-segmentation 的字素移動。自繪編輯區在游標位置用隱藏 Slint TextInput 接收組字、確定與取消，僅將確定文字送入編輯。評估 FocusScope 原生 IME 前先驗證實際版本與雙平台行為。
+- Windows 用 Consolas 搭配微軟正黑體，Mac 用 Menlo 搭配蘋方。用邏輯像素及正確縮放換算。欄寬用 unicode-width，游標按 unicode-segmentation 的字素移動。自繪編輯區在游標位置用隱藏 Slint TextInput 接收組字、確定與取消，僅將確定文字送入編輯。評估 FocusScope 原生 IME 前先驗證實際版本與 Windows 行為。
 - M12 依 D14 產出 Windows 免安裝單一 `stratapad.exe` 及 macOS Apple Silicon／Intel Universal `Stratapad.app`。執行時不依賴旁置的 DLL、字型或資源包。依 OSS10、OSS12 保留關於畫面與必要授權聲明。確認公司 Windows 執行政策，若遭封鎖則記錄限制。Mac 對外提供前安排簽章及公證，另確認帳號與授權。
 
 ### 依賴與慣例
@@ -430,7 +438,7 @@ app 負責視窗、輸入、命令、Explorer、各檢視與平台整合。app �
 
 | 階段 | 交付內容 | Crate | 主要風險 | 完成證據 |
 | --- | --- | --- | --- | --- |
-| M0 | Workspace、CI、GUI 可行性 | app、core、xtask，其他 V1 原始 crate 僅空殼 | 中文輸入、捲動 | 見 M0 執行清單的五項實機結果 |
+| M0 | Workspace、CI、GUI 可行性 | app、core、xtask，其他 V1 原始 crate 僅空殼 | 中文輸入、捲動 | 見 M0 執行清單的五項 Windows 結果 |
 | M1 | F1 無 GUI 大檔核心、偵測、bench-open | core、xtask | 檔案截斷、索引邊界 | 空檔、BOM、EOL、取消、1GB 首屏資料、索引、跳行、私有記憶體 |
 | M2 | F1 唯讀檢視、PageUp／Down、跳行、狀態列、跟隨 | app、core | DPI、超長行、輪替 | 實際首屏、任意拖曳捲軸、閒置 CPU、外部修改 |
 | M3 | F2、F10 編輯、復原、安全存檔 | core、app | 資料與編碼損失 | 隨機編輯對照、1GB 中間編輯及存檔、失敗注入 |
@@ -456,7 +464,7 @@ app 負責視窗、輸入、命令、Explorer、各檢視與平台整合。app �
 | M11E | F12 Stage、Commit、Stash、Reset、Revert | git、app、diff | 修改遺失 | 含部分暫存的 HEAD／Index／Working Tree 對照及回復 |
 | M11F | F12 Branch、Tag、Remote、同步、Worktree、Submodule | git、app、session | 認證與外部副作用 | 隔離 remote、多 checkout、拒絕推送、授權環境 HTTPS／SSH |
 | M11G | F12 Merge、Rebase、Cherry-pick、Conflict Editor | git、diff、core、app | 錯誤覆寫 | 文字、刪除、重新命名衝突，Continue／Abort 與最終內容 |
-| M12 | 第一版 UX、設定、快捷鍵、授權、封裝 | 全部 V1 crate | 發行大小、執行環境與平台差異 | F1–F14、設計稿第 01–12 頁、完整基準、首次使用者、OSS12–OSS15、Windows 免安裝驗收及 macOS 乾淨環境啟動，記錄未達標數值與原因 |
+| M12 | 第一版 UX、設定、快捷鍵、授權、封裝 | 全部 V1 crate | 發行大小、執行環境與平台差異 | F1–F14、設計稿第 01–12 頁、完整基準、首次使用者、OSS12–OSS15、Windows 免安裝驗收，記錄未達標數值與原因 |
 
 ### V2 與 V3
 
@@ -476,35 +484,35 @@ app 負責視窗、輸入、命令、Explorer、各檢視與平台整合。app �
 
 僅在明確啟動 M0 後依序進行。使用受控穩定測試檔與最小定位／輸入原型，正式行索引留給 M1、編輯引擎留給 M3。
 
-1. 核對三份文件、基準、雙平台環境、Rust／Cargo／rustfmt／Clippy、建置工具與依賴。確認仍無 Git 後依 D02 建立本機基準及工作分支。
+1. 核對三份文件、基準、Windows 驗收環境、Rust／Cargo／rustfmt／Clippy、建置工具與依賴。確認仍無 Git 後依 D02 建立本機基準及工作分支。
 2. 建立 Cargo workspace、原始六個 crate（app、core、search、diff、syntax、session）、xtask 與 Cargo alias、最小依賴、格式及忽略規則。確認 library 無 Slint。暫不建立 git、language、tools。
-3. 配置 Windows、macOS 的 Build／fmt／Clippy／Test，Linux 僅 core 測試。依 OSS13 納入依賴授權檢查。以固定 seed 產生 D07 語料、中英文、Tab、特殊字元與 100MB 單行。無遠端時如實列出未執行的 CI。
+3. 配置 Windows 的 Build／fmt／Clippy／Test，Linux 僅 core 測試。依 OSS13 納入依賴授權檢查。以固定 seed 產生 D07 語料、中英文、Tab、特殊字元與 100MB 單行。無遠端時如實列出未執行的 CI。
 4. 參照設計稿第 02、12 頁建立最小 Slint 視窗、選單、編輯區、狀態列、平台快捷鍵及 DPI 換算。確認事件驅動重繪，依 D14 記錄冷啟動與 release 大小。在 Windows 以標準帳戶單獨複製 EXE 試開，記錄缺少的執行元件。完整免安裝驗收留在 M12。
 5. 驗證快速偵測成本、受控 mmap、SAFETY、視窗附近讀取、水平裁切、連續捲動及記憶體。超長行不整行解碼，無關服務不得初始化。
-6. 驗證隱藏 TextInput 的組字、確定、取消，捲動、視窗及游標移動後的候選框。測 Windows 新注音、Mac 注音，補測兩平台倉頡、拼音、混合字型、組合字元、Tab、不同 DPI 與快捷鍵衝突。
-7. 逐平台記錄下列五項，不以 CI 建置替代實機操作。
+6. 驗證隱藏 TextInput 的組字、確定、取消，捲動、視窗及游標移動後的候選框。測 Windows 新注音，補測倉頡、拼音、混合字型、組合字元、Tab、不同 DPI 與快捷鍵衝突。
+7. 在 Windows 記錄下列五項，不以 CI 建置替代實際操作。
 
-- [ ] 用 mmap 開 1GB 檔、只畫可視行，連續捲動每幀 < 16 ms（Windows 與 Mac 各測一次）
+- [ ] Windows 用 mmap 開 1GB 檔、只畫可視行，依「捲動效能驗收（方案 A）」驗證每幀程式處理 < 16 ms、UI 單次工作約 2 ms 及依更新率判讀的顯示流暢度。自動連續更新另以拖曳和滾輪實測核對
 - [ ] 閒置 10 秒後 CPU < 0.5%（確認沒有持續重繪）
-- [ ] Windows 新注音與 Mac 注音都能透過隱藏 TextInput 輸入中文，選字框出現在游標旁
+- [ ] Windows 新注音能透過隱藏 TextInput 輸入中文，選字框出現在游標旁
 - [ ] 英文等寬字型搭配中文能正確 fallback，全形字與游標欄位對齊
-- [ ] 選單快捷鍵在 Mac 自動對應 Cmd
+- [ ] Windows 選單與 Ctrl+O、Ctrl+W 行為一致，組字時不誤觸
 
-**報告與停點**　將環境、版本、方法、數據、UI 證據、已知限制及 Slint 結論寫入 `docs/m0-spike.md`、`docs/checklists/m0.md` 與 `docs/bench.md`。任一項失敗先停下回報，缺平台則標未完成。短期無解才提出 winit 管視窗／輸入與自繪文字的跨平台備援，等待決定。全部通過也須等待 M1 授權。
+**報告與停點**　將環境、版本、方法、數據、UI 證據、已知限制及 Slint 結論寫入 `docs/m0-spike.md`、`docs/checklists/m0.md` 與 `docs/bench.md`。任一項失敗先停下回報，缺 Windows 證據則標未完成。短期無解才提出 winit 管視窗／輸入與自繪文字的跨平台備援，等待決定。全部通過也須等待 M1 授權。
 
 ## 共同完成條件與驗收
 
 - 在當階段驗收清單記錄適用的 OSS 項目及證據。M0 核對 MIT 條文與依賴檢查，M7／M7B 查語法、主題及片段，M11B 查 Git，M16 查語言服務，M19 起查工具鏈。首次公開前確認權利、敏感資料及商標，每次發行重查實際封裝。
 
-- 每階段在 Windows 與 macOS 建置，通過 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`。Linux CI 僅測 core。未執行或缺平台的項目不得標為通過。
-- 將每一項功能及適用 UX 條件對應到自動測試或 `docs/checklists/<milestone>.md` 內可重現的手動步驟。記錄輸入、預期與實際結果、雙平台證據、未完成項目及限制。每個 GUI 階段檢查原生互動、IME、焦點及閒置 CPU。
-- 效能階段用固定機器、版本與語料重複跑 release，分冷暖快取。附加到 `docs/bench.md`，列 OS、硬體、檔案大小、首屏、索引、私有記憶體、閒置 CPU 與當階段指標。報告中位數、P95、P99、最大幀時間與掉幀比例。不得以平均值取代逐幀門檻。
+- 每階段建置 Windows 版，通過 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`。Linux CI 僅測 core。未執行或缺 Windows 證據的項目不得標為通過。
+- 將每一項功能及適用 UX 條件對應到自動測試或 `docs/checklists/<milestone>.md` 內可重現的手動步驟。記錄輸入、預期與實際結果、Windows 證據、未完成項目及限制。每個 GUI 階段檢查原生互動、IME、焦點及閒置 CPU。
+- 效能階段用固定機器、版本與語料重複跑 release，分冷暖快取。附加到 `docs/bench.md`，列 OS、硬體、檔案大小、首屏、索引、私有記憶體、閒置 CPU 與當階段指標。分別報告處理時間及畫面間隔的中位數、P95、P99、最大值，依方案 A 記錄超支與漏幀。不得以平均值取代逐幀門檻。
 - 另做整合及失敗測試，包含跨 crate 文件生命週期、外部截斷、權限不足、磁碟滿、文件消失、取消及過期結果。測量啟動至關閉的資源釋放。
 - Git 以隔離的本機 bare remote、測試 checkout、多分支、多 Commit、未提交、部分暫存及衝突驗證，避免寫入使用者的 Repository。語言及工具鏈測試涵蓋缺 SDK、不受信任、取消、異常退出與大量輸出。
 
 ### 設計稿與 Windows 免安裝驗收
 
-- 每個 GUI 階段在驗收清單註明對應頁次、操作步驟、兩平台截圖與差異原因。以操作流程、資訊層級及可辨識狀態為準。核對縮放、窄視窗、深淺主題、滑鼠與鍵盤操作，靜態設計稿不能替代實機證據。
+- 每個 GUI 階段在驗收清單註明對應頁次、操作步驟、Windows 截圖與設計差異原因。以操作流程、資訊層級及可辨識狀態為準。核對縮放、窄視窗、深淺主題、滑鼠與鍵盤操作，靜態設計稿不能替代 Windows 實際操作證據。
 - M12 在乾淨的 Windows 11 標準帳戶，僅複製 release EXE 到允許執行但不可寫入的目錄。離線雙擊，確認無安裝、提權或首次設定要求，不依賴開發機環境。缺少 Git、語言服務與 SDK 時，仍能開啟大型 log、搜尋、比對兩檔及在可寫目錄編輯與存檔。
 - 儲存偏好、書籤與符合 D11 的測試檔，重啟及移動 EXE 後核對同帳戶的設定、Session 和本機歷史。換帳戶確認資料隔離，檢查 EXE 旁與專案內未新增應用程式資料。另測使用者資料目錄無法寫入、清除最近開啟清單，以及移除 EXE 後原檔與帳戶資料仍保留。
 - 記錄測試環境、帳戶權限、成品大小、外部工具狀態、實際寫入位置及限制。V2、V3 發行時重驗 Windows 免安裝與缺少外部工具的降級行為。

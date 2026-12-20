@@ -20,7 +20,7 @@
 | --- | --- |
 | D01 | Stratapad 自有原始碼採 MIT License 開源。Slint 桌面版採 Royalty-free，主選單「關於」保留 AboutSlint。第三方元件與資產各依原授權。 |
 | D02 | M0 獲准後初始化本機 Git，建立基準版本與工作分支，暫不建立遠端。 |
-| D03 | Apple Silicon Mac 開發，搭配 Windows 11 實機驗收。兩平台都要有證據。 |
+| D03 | 全專案各里程碑只以 Windows 11 驗收，可使用 Windows 虛擬機並註明環境限制。保留 macOS 支援與開發用途，不執行 macOS 驗證。 |
 | D04 | 介面採繁體中文，保留必要的英文技術術語。 |
 | D05 | 支援淺色、深色及跟隨系統。 |
 | D06 | 只對能確保穩定的本機檔案使用 mmap。其餘採有界分段讀取。 |
@@ -31,7 +31,7 @@
 | D11 | Local History 預設保留 30 天，每檔最多 50 版，單檔上限 10MB，總容量 1GB。 |
 | D12 | Diff 首次顯示全部，差異前後各保留 3 行，可設為 0，記住上次設定。 |
 | D13 | LSP 按需啟動。服務未安裝或不可用時，適用文件保留 F14 輕量提示。 |
-| D14 | Windows 免安裝單一 `stratapad.exe`，macOS 單一 `Stratapad.app`，各自的發行大小目標 < 15 MB。M0 先量測，M12 驗收。 |
+| D14 | Windows 免安裝單一 `stratapad.exe`，macOS 單一 `Stratapad.app`，各自的發行大小目標 < 15 MB。Windows 版 M0 先量測，M12 驗收。 |
 | D15 | Code Explorer 在原範圍之外也要支援 C、C++、React JSX／TSX。 |
 
 ## 開源合規規範 OSS01–OSS15
@@ -84,10 +84,12 @@ D01 決定授權方式，D02 維持本機開發。公開原始碼、建立遠端
 
 ## 完成與停止條件
 
+依 SPEC「捲動效能驗收（方案 A）」分三項驗證。每幀程式處理時間 < 16 ms，計入請求準備、背景讀取與資料處理、UI 套用及繪製。UI 執行緒單次工作預算約 2 ms，分項記錄超支。另依螢幕更新率追蹤顯示流暢度、漏幀與長延遲，列出佇列、等待及完整畫面間隔。繪製回呼估算與實際呈現分開，間隔 ≥ 16 ms 只供歷史對照。自動量測需核對畫面確實前進，另實測拖曳與滾輪。未取得呈現證據或未確認容許比例時保留待驗。
+
 依規格「共同完成條件與驗收」逐階段記錄適用的 OSS 證據，包含 M0 的依賴授權檢查、首次公開前查核與每次正式發行的封裝複核。
 
-1. M0 按規格「M0 執行清單與停止條件」逐步進行。雙平台各驗 1GB 捲動、閒置 CPU、中文 IME 候選框、字型與欄位、平台快捷鍵。寫入 `docs/m0-spike.md`。任一失敗先停下回報，缺平台維持未完成。變更 GUI 方案須另行確認。
-2. 每階段 Windows、macOS 均須建置並通過 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`。Linux CI 僅測 core。
-3. 每項驗收對應自動測試或 `docs/checklists/<milestone>.md` 的手動步驟。GUI 記錄設計稿頁次、雙平台截圖及差異，核對 UX01–UX20、原生互動、CPU、DPI 及 IME。M12 規劃首次使用者測試。Git 及工具鏈在隔離測試環境驗證。
+1. M0 按規格「M0 執行清單與停止條件」逐步進行。在 Windows 11 驗證 1GB 捲動、閒置 CPU、中文 IME 候選框、字型與欄位、平台快捷鍵。寫入 `docs/m0-spike.md`。任一失敗先停下回報，缺 Windows 證據維持未完成。變更 GUI 方案須另行確認。
+2. 每階段須建置 Windows 版並通過 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`。Linux CI 僅測 core。
+3. 每項驗收對應自動測試或 `docs/checklists/<milestone>.md` 的手動步驟。GUI 記錄設計稿頁次、Windows 截圖及差異，核對 UX01–UX20、原生互動、CPU、DPI 及 IME。M12 規劃首次使用者測試。Git 及工具鏈在隔離測試環境驗證。
 4. 效能成果附加至 `docs/bench.md`，列 OS、硬體、檔案大小、首屏、索引、私有記憶體、閒置 CPU 與適用基準。外部程序另列總成本。依規格區分目標與實測，未驗證不得宣告通過。
 5. 依規格「設計稿與 Windows 免安裝驗收」，M0 試開單一 EXE 並量測大小，M4 核對資料位置與還原保護。M12 在乾淨 Windows 11 標準帳戶驗證離線執行、EXE 目錄唯讀、缺少外部工具、帳戶隔離、移動及移除 EXE。V2、V3 發行時重驗。
