@@ -7,7 +7,7 @@ use slint::{
 };
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
-use stratapad_core::{FileSource, Fixture, columns};
+use stratapad_core::{Fixture, FixtureSource, columns};
 use ui::Pad;
 
 fn input_preview(
@@ -292,9 +292,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let open = move |fixture: Fixture| {
         let before = Instant::now();
         let file = if probe {
-            FileSource::open_benchmark(fixture, ci)?
+            FixtureSource::open_benchmark(fixture, ci)?
         } else {
-            FileSource::open(fixture, ci)?
+            FixtureSource::open(fixture, ci)?
         };
         report(
             "open",
