@@ -177,9 +177,8 @@ fn benchmark_timeout(limit: std::time::Duration) {
     // A stalled device can outlive the event loop and block the worker join.
     // Only the read-only benchmark has a hard process deadline.
     std::thread::spawn(move || {
-        use std::io::Write;
         std::thread::sleep(limit);
-        let _ = writeln!(std::io::stderr(), "incomplete scroll run: timeout");
+        // Even stderr may be blocked. The exit code is the timeout signal.
         std::process::exit(124);
     });
 }
@@ -353,12 +352,14 @@ mod tests {
         use std::{process::Command, thread, time::Duration};
         const CHILD: &str = "STRATAPAD_TIMEOUT_TEST_CHILD";
         if std::env::var_os(CHILD).is_some() {
+            // A blocked reporter may hold stderr for the entire shutdown.
+            let _blocked = std::io::stderr().lock();
             benchmark_timeout(Duration::from_millis(100));
             // Model blocking I/O after the event loop has stopped.
             thread::spawn(|| thread::sleep(Duration::from_secs(2)))
                 .join()
                 .unwrap();
-            return;
+            std::process::exit(99);
         }
         let output = Command::new(std::env::current_exe().unwrap())
             .args([
@@ -370,7 +371,7 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(124));
-        assert!(String::from_utf8_lossy(&output.stderr).contains("incomplete scroll run: timeout"));
+        assert!(output.stderr.is_empty());
     }
 
     #[test]
