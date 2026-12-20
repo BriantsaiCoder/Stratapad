@@ -4,9 +4,17 @@
 
 ## 合併前複驗
 
+程式碼 `0b3a856`。Windows 11 ARM64 VM 以 64 MiB LF 和 CRLF 語料各通過 31 項測試。[本輪數據](bench.md#m0-儲存介面與鎖定複驗)保留首屏與繪製缺口。
+
+- 明確指定 `--bench` 前須確認語料在隔離、穩定的本機磁碟。Windows 在符合磁碟號碼的控制代碼上讀取 [STORAGE_DEVICE_DESCRIPTOR](https://learn.microsoft.com/windows/win32/api/winioctl/ns-winioctl-storage_device_descriptor)，僅允許 ATA、SATA、NVMe 繼續驗證移除原則。iSCSI、未知與其他類型一律不映射。分類測試使用合成代碼，實際映射測試使用 VMPal NVMe。客體無法識別主機端透明轉接的遠端儲存，不在此類環境使用基準。一般模式維持分段讀取。
+- 標準庫的鎖定衝突為 `WouldBlock`，不含 Win32 原始錯誤碼。兩個控制代碼實測衝突、錯誤種類、路徑及釋放後重試。其他 I/O 錯誤保留標準庫傳回的來源。
+- CI 在安裝 cargo-deny 後以獨立空白的 CARGO_HOME 執行阻擋檢查，後續停維掃描沿用相同索引。以隔離副本模擬舊快取顯示已撤回，先核對離線會失敗，再執行 workflow 的目錄建立步驟，由空白快取連官方索引驗證通過，停維警告仍為六項。相反方向的撤回旗標阻擋測試見下節。
+
+### 開檔錯誤
+
 程式碼 `9bb6ce5`。Windows 11 ARM64 VM 以新產生的 64 MiB LF 和先前的 CRLF 語料各通過 29 項測試。[本輪數據](bench.md#m0-開檔錯誤複驗)保留首屏與繪製缺口。
 
-- 開檔探測、磁碟區 GUID 查詢、鎖定和映射保留錯誤來源。開啟 Windows 的 NUL 裝置觸發 GUID 查詢失敗，斷言操作、路徑及來源鏈末端非零的 Win32 錯誤碼。
+- 開檔探測、磁碟區 GUID 查詢和映射保留錯誤來源。鎖定衝突由標準庫轉為 WouldBlock，未保留 Win32 原始碼值。開啟 Windows 的 NUL 裝置觸發 GUID 查詢失敗，斷言操作、路徑及來源鏈末端非零的 Win32 錯誤碼。
 - 在隔離副本中把本機稀疏索引內一個鎖定版本的 `yanked` 旗標改為 true，用 cargo-deny 0.22.3 離線檢查。原設定警告且 exit 0，加入 `yanked = "deny"` 後 exit 1。原索引與鎖檔未修改，實際授權、公告及來源檢查通過，另有六項已核准停維警告。
 
 ### 量測輸出錯誤
