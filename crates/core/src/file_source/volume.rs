@@ -1,0 +1,273 @@
+//! Only the explicit Windows benchmark uses device discovery.
+use super::{File, FixtureError, PathBuf, io};
+use std::os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle};
+use std::{
+    ffi::{OsString, c_void},
+    ptr::{null, null_mut},
+};
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetFinalPathNameByHandleW(
+        handle: *mut std::ffi::c_void,
+        path: *mut u16,
+        len: u32,
+        flags: u32,
+    ) -> u32;
+    fn GetDriveTypeW(root: *const u16) -> u32;
+    fn DeviceIoControl(
+        handle: *mut c_void,
+        code: u32,
+        input: *mut c_void,
+        input_size: u32,
+        output: *mut c_void,
+        output_size: u32,
+        returned: *mut u32,
+        overlapped: *mut c_void,
+    ) -> i32;
+}
+pub(super) fn require_fixed_volume(file: &File) -> Result<(), FixtureError> {
+    const VOLUME_NAME_GUID: u32 = 1;
+    const DRIVE_FIXED: u32 = 3;
+    let mut path = vec![0u16; 32768];
+    // SAFETY: File owns a live handle. The writable length is in UTF-16 units.
+    let n = unsafe {
+        GetFinalPathNameByHandleW(
+            file.as_raw_handle(),
+            path.as_mut_ptr(),
+            path.len() as u32,
+            VOLUME_NAME_GUID,
+        )
+    } as usize;
+    if n == 0 {
+        return Err(io::Error::other(format!(
+            "resolve volume GUID: {}",
+            io::Error::last_os_error()
+        ))
+        .into());
+    }
+    if n >= path.len() {
+        return Err(FixtureError::UnsupportedVolume);
+    }
+    let end = path[..n]
+        .windows(2)
+        .position(|pair| pair == [b'}' as u16, b'\\' as u16])
+        .ok_or(FixtureError::UnsupportedVolume)?
+        + 2;
+    path[end] = 0;
+    let root = PathBuf::from(OsString::from_wide(&path[..end - 1]));
+    // SAFETY: The volume GUID root ends with a backslash and a NUL in this buffer.
+    if unsafe { GetDriveTypeW(path.as_ptr()) } != DRIVE_FIXED {
+        return Err(FixtureError::UnsupportedVolume.at("check drive type", &root));
+    }
+    let volume = File::options()
+        .access_mode(0)
+        .open(&root)
+        .map_err(|e| FixtureError::Io(e).at("open volume", &root))?;
+    const IOCTL_STORAGE_GET_HOTPLUG_INFO: u32 = 2_952_212;
+    const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 5_636_096;
+    let hotplug = query::<2>(&volume, IOCTL_STORAGE_GET_HOTPLUG_INFO)
+        .map_err(|e| FixtureError::Io(e).at("query hotplug info", &root))?;
+    // Size and three media/device flags, excluding WriteCacheEnableOverride.
+    if hotplug[0] != 8 || hotplug[1] & 0x00ff_ffff != 0 {
+        return Err(FixtureError::UnsupportedVolume.at("check hotplug info", &root));
+    }
+    // VOLUME_DISK_EXTENTS has an eight-byte aligned DISK_EXTENT array.
+    // Multi-disk, unknown and incomplete results cannot establish stability.
+    let extents = query::<8>(&volume, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS)
+        .map_err(|e| FixtureError::Io(e).at("query volume disk extents", &root))?;
+    if extents[0] != 1 {
+        return Err(FixtureError::UnsupportedVolume.at("check single extent", &root));
+    }
+    check_disk(extents[2]).map_err(|e| e.at("verify backing disk", &root))
+}
+
+// These IOCTLs return only fixed-size integer records. No buffer escapes.
+fn query<const N: usize>(file: &File, code: u32) -> io::Result<[u32; N]> {
+    let mut info = [0u32; N];
+    let len = size_of_val(&info) as u32;
+    let mut returned = 0;
+    // SAFETY: The handle is synchronous, info owns len bytes and returned
+    // remains writable for the call. None of the control codes take input.
+    let ok = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            code,
+            null_mut(),
+            0,
+            info.as_mut_ptr().cast(),
+            len,
+            &mut returned,
+            null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if returned != len {
+        return Err(io::Error::other("unexpected device response length"));
+    }
+    Ok(info)
+}
+
+#[link(name = "cfgmgr32")]
+unsafe extern "system" {
+    fn CM_Get_Device_Interface_ListW(
+        class: *const [u32; 4],
+        id: *const u16,
+        buffer: *mut u16,
+        count: u32,
+        flags: u32,
+    ) -> u32;
+    fn CM_Get_Device_Interface_PropertyW(
+        path: *const u16,
+        key: *const [u32; 5],
+        kind: *mut u32,
+        buffer: *mut u8,
+        size: *mut u32,
+        flags: u32,
+    ) -> u32;
+    fn CM_Locate_DevNodeW(node: *mut u32, id: *const u16, flags: u32) -> u32;
+    fn CM_Get_DevNode_Registry_PropertyW(
+        node: u32,
+        property: u32,
+        kind: *mut u32,
+        buffer: *mut c_void,
+        size: *mut u32,
+        flags: u32,
+    ) -> u32;
+}
+
+fn config(status: u32, operation: &str) -> io::Result<()> {
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("{operation}: CONFIGRET {status}")))
+    }
+}
+
+fn check_disk(number: u32) -> Result<(), FixtureError> {
+    // GUID_DEVINTERFACE_DISK, little-endian Windows GUID layout.
+    const DISK: [u32; 4] = [0x53f56307, 0x11d0b6bf, 0xa000f294, 0x8bfb1ec9];
+    const IOCTL_STORAGE_GET_DEVICE_NUMBER: u32 = 2_953_344;
+    let mut paths = vec![0u16; 32768];
+    config(
+        // SAFETY: DISK is a 16-byte GUID. The OS writes at most paths.len()
+        // UTF-16 units into the caller-owned buffer. Zero flags means present only.
+        unsafe {
+            CM_Get_Device_Interface_ListW(&DISK, null(), paths.as_mut_ptr(), paths.len() as u32, 0)
+        },
+        "list disk interfaces",
+    )?;
+    for name in paths
+        .split_inclusive(|&c| c == 0)
+        .take_while(|s| s.len() > 1)
+    {
+        let Some(units) = name.strip_suffix(&[0]) else {
+            return Err(FixtureError::UnsupportedVolume);
+        };
+        let path = PathBuf::from(OsString::from_wide(units));
+        let device = File::options()
+            .access_mode(0)
+            .open(&path)
+            .map_err(|e| FixtureError::Io(e).at("open disk interface", &path))?;
+        let id = query::<3>(&device, IOCTL_STORAGE_GET_DEVICE_NUMBER)
+            .map_err(|e| FixtureError::Io(e).at("get disk number", &path))?;
+        const FILE_DEVICE_DISK: u32 = 7;
+        if id[0] == FILE_DEVICE_DISK && id[1] == number {
+            return check_policy(name).map_err(|e| e.at("query disk removal policy", &path));
+        }
+    }
+    Err(FixtureError::UnsupportedVolume)
+}
+
+fn check_policy(name: &[u16]) -> Result<(), FixtureError> {
+    // DEVPKEY_Device_InstanceId: GUID and property ID in Windows memory order.
+    const INSTANCE: [u32; 5] = [0x78c34fc8, 0x4aca104a, 0x4d52a49e, 0x576e9952, 256];
+    let mut id = [0u16; 201];
+    let mut size = size_of_val(&id) as u32;
+    let mut kind = 0;
+    if name.last() != Some(&0) {
+        return Err(FixtureError::UnsupportedVolume);
+    }
+    config(
+        // SAFETY: name ends in NUL. INSTANCE is a 20-byte DEVPROPKEY. The
+        // caller owns id and both writable metadata words throughout the call.
+        unsafe {
+            CM_Get_Device_Interface_PropertyW(
+                name.as_ptr(),
+                &INSTANCE,
+                &mut kind,
+                id.as_mut_ptr().cast(),
+                &mut size,
+                0,
+            )
+        },
+        "get disk instance ID",
+    )?;
+    if kind != 18
+        || size < 4
+        || size > size_of_val(&id) as u32
+        || !size.is_multiple_of(2)
+        || id[0] == 0
+        || id[size as usize / 2 - 1] != 0
+    {
+        return Err(FixtureError::UnsupportedVolume);
+    }
+    let mut node = 0;
+    config(
+        // SAFETY: id is a verified, nonempty NUL-terminated UTF-16 instance
+        // identifier. The returned DEVINST is an opaque value, not an owned handle.
+        unsafe { CM_Locate_DevNodeW(&mut node, id.as_ptr(), 0) },
+        "locate disk device",
+    )?;
+    let property = |key, label| -> io::Result<u32> {
+        let (mut value, mut len, mut kind) = (0u32, 4u32, 0u32);
+        config(
+            // SAFETY: value holds four bytes. The size and type outputs are live,
+            // and the configuration manager does not retain the supplied pointers.
+            unsafe {
+                CM_Get_DevNode_Registry_PropertyW(
+                    node,
+                    key,
+                    &mut kind,
+                    (&mut value as *mut u32).cast(),
+                    &mut len,
+                    0,
+                )
+            },
+            label,
+        )?;
+        if kind != 4 || len != 4 {
+            return Err(io::Error::other(format!("invalid DWORD for {label}")));
+        }
+        Ok(value)
+    };
+    // CM_DRP_REMOVAL_POLICY, CM_DRP_REMOVAL_POLICY_HW_DEFAULT and CM_DRP_CAPABILITIES.
+    validate_policy(
+        property(32, "removal policy")?,
+        property(33, "hardware removal default")?,
+        property(16, "capabilities")?,
+    )
+}
+
+fn validate_policy(policy: u32, default: u32, capabilities: u32) -> Result<(), FixtureError> {
+    // ExpectNoRemoval is the only accepted policy. Reject overrides as
+    // well as ejectable, removable or dock devices even on fixed media.
+    if policy != 1 || default != 1 || capabilities & (2 | 4 | 8) != 0 {
+        return Err(FixtureError::UnsupportedVolume);
+    }
+    Ok(())
+}
+
+#[test]
+fn requires_non_removable_policy_and_hardware() {
+    assert!(validate_policy(1, 1, 96).is_ok());
+    for policy in [0, 2, 3, 4] {
+        assert!(validate_policy(policy, 1, 96).is_err());
+        assert!(validate_policy(1, policy, 96).is_err());
+    }
+    for flag in [2, 4, 8] {
+        assert!(validate_policy(1, 1, flag).is_err());
+    }
+}

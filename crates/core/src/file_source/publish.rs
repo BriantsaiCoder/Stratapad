@@ -16,7 +16,25 @@ pub fn publish_fixture_dir(from: &Path, to: &Path) -> io::Result<()> {
         units.push(0);
         Ok(units)
     };
-    let (from, to) = (wide(from)?, wide(to)?);
+    // canonicalize returns a verbatim Windows path. Only the parent exists
+    // for the destination, and resolving the destination would follow links.
+    let parent = from
+        .parent()
+        .filter(|p| Some(*p) == to.parent())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "expected sibling paths"))?;
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    }
+    .canonicalize()?;
+    let child = |path: &Path| {
+        let name = path
+            .file_name()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing file name"))?;
+        wide(&parent.join(name))
+    };
+    let (from, to) = (child(from)?, child(to)?);
     // SAFETY: Both UTF-16 buffers are NUL terminated and live for the call.
     // Zero flags disallow replacement and cross-volume copying.
     if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {

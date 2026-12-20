@@ -46,96 +46,7 @@ impl FixtureError {
 }
 
 #[cfg(windows)]
-fn check_hotplug(info: [u8; 8], returned: u32) -> Result<(), FixtureError> {
-    // STORAGE_HOTPLUG_INFO: Size, MediaRemovable, MediaHotplug, DeviceHotplug,
-    // WriteCacheEnableOverride. Reject unknown versions and incomplete replies.
-    if returned != 8 || info[..7] != [8, 0, 0, 0, 0, 0, 0] {
-        return Err(FixtureError::UnsupportedVolume);
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn require_fixed_volume(file: &File) -> Result<(), FixtureError> {
-    use std::os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle};
-    use std::{
-        ffi::{OsString, c_void},
-        ptr::null_mut,
-    };
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetFinalPathNameByHandleW(
-            handle: *mut std::ffi::c_void,
-            path: *mut u16,
-            len: u32,
-            flags: u32,
-        ) -> u32;
-        fn GetDriveTypeW(root: *const u16) -> u32;
-        fn DeviceIoControl(
-            handle: *mut c_void,
-            code: u32,
-            input: *mut c_void,
-            input_size: u32,
-            output: *mut c_void,
-            output_size: u32,
-            returned: *mut u32,
-            overlapped: *mut c_void,
-        ) -> i32;
-    }
-    const VOLUME_NAME_GUID: u32 = 1;
-    const DRIVE_FIXED: u32 = 3;
-    let mut path = vec![0u16; 32768];
-    // SAFETY: File owns a live handle. The writable length is in UTF-16 units.
-    let n = unsafe {
-        GetFinalPathNameByHandleW(
-            file.as_raw_handle(),
-            path.as_mut_ptr(),
-            path.len() as u32,
-            VOLUME_NAME_GUID,
-        )
-    } as usize;
-    if n == 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    if n >= path.len() {
-        return Err(FixtureError::UnsupportedVolume);
-    }
-    let end = path[..n]
-        .windows(2)
-        .position(|pair| pair == [b'}' as u16, b'\\' as u16])
-        .ok_or(FixtureError::UnsupportedVolume)?
-        + 2;
-    path[end] = 0;
-    // SAFETY: The volume GUID root ends with a backslash and a NUL in this buffer.
-    if unsafe { GetDriveTypeW(path.as_ptr()) } != DRIVE_FIXED {
-        return Err(FixtureError::UnsupportedVolume);
-    }
-    // Query the same volume by GUID, without the final slash or data access.
-    let volume = File::options()
-        .access_mode(0)
-        .open(OsString::from_wide(&path[..end - 1]))?;
-    const IOCTL_STORAGE_GET_HOTPLUG_INFO: u32 = 2_952_212;
-    let mut info = [0u8; 8];
-    let mut returned = 0;
-    // SAFETY: The volume is open synchronously. Both output buffers are live,
-    // the byte count matches info, and this query has no input buffer.
-    let ok = unsafe {
-        DeviceIoControl(
-            volume.as_raw_handle(),
-            IOCTL_STORAGE_GET_HOTPLUG_INFO,
-            null_mut(),
-            0,
-            info.as_mut_ptr().cast(),
-            info.len() as u32,
-            &mut returned,
-            null_mut(),
-        )
-    };
-    if ok == 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    check_hotplug(info, returned)
-}
+mod volume;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Fixture {
@@ -203,7 +114,7 @@ impl FileSource {
             {
                 use std::os::windows::fs::OpenOptionsExt;
                 let file = options.share_mode(1).open(path)?; // FILE_SHARE_READ only
-                require_fixed_volume(&file)?;
+                volume::require_fixed_volume(&file)?;
                 file
             }
             #[cfg(not(windows))]
@@ -405,19 +316,6 @@ fn view(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(windows)]
-    #[test]
-    fn only_known_non_removable_devices_can_be_mapped() {
-        let fixed = [8, 0, 0, 0, 0, 0, 0, 1];
-        assert!(check_hotplug(fixed, 8).is_ok());
-        assert!(check_hotplug(fixed, 7).is_err());
-        for flag in [0, 4, 5, 6] {
-            let mut info = fixed;
-            info[flag] = 1;
-            assert!(check_hotplug(info, 8).is_err());
-        }
-    }
 
     #[test]
     fn errors_identify_the_file_and_bad_utf8_offset() {

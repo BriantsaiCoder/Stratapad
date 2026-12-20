@@ -199,6 +199,17 @@ fn write_fixtures(dir: &Path, ci: bool, eol: &str) -> io::Result<Stats> {
 mod tests {
     use super::*;
     #[test]
+    fn long_destination_is_published_without_overwriting() {
+        let base = std::env::temp_dir().join(format!("stratapad-long-{}", std::process::id()));
+        fs::create_dir(&base).unwrap();
+        let dir = base.join("a".repeat(140)).join("b".repeat(140)).join("ci");
+        let result = publish(&dir, |_| Ok(Stats::default()));
+        let published = dir.is_dir();
+        fs::remove_dir_all(base).unwrap();
+        result.unwrap();
+        assert!(published);
+    }
+    #[test]
     fn interrupted_staging_does_not_block_retry() {
         let dir = std::env::temp_dir().join(format!("stratapad-retry-{}", std::process::id()));
         let stale = dir.with_extension(format!("staging-{}", std::process::id()));
