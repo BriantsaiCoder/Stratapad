@@ -22,7 +22,7 @@ pub fn benchmark_line(line: std::fmt::Arguments<'_>) {
 
 // Install only on diagnostic threads. The UI and reader must not inherit a
 // synchronous stderr writer for third-party events.
-pub fn diagnostics() -> tracing::subscriber::DefaultGuard {
+fn diagnostics() -> tracing::subscriber::DefaultGuard {
     let level = std::env::var("STRATAPAD_LOG")
         .ok()
         .and_then(|value| value.parse().ok())
@@ -36,7 +36,7 @@ pub fn diagnostics() -> tracing::subscriber::DefaultGuard {
     tracing::subscriber::set_default(sink)
 }
 
-pub fn diagnostic(stage: &'static str, line: &str) {
+fn diagnostic(stage: &'static str, line: &str) {
     if stage == "error" {
         tracing::error!(stage, message = %line);
     } else {

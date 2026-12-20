@@ -236,8 +236,9 @@ fn report_failure(message: String) -> std::process::ExitCode {
     // stalled stderr consumer keep the process alive after the window closes.
     let (done, finished) = mpsc::channel();
     std::thread::spawn(move || {
-        let _guard = measure::diagnostics();
-        measure::diagnostic("error", &format!("Stratapad: {message}"));
+        // The final failure is part of the CLI result even when logging is off.
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "Stratapad: {message}");
         let _ = done.send(());
     });
     let _ = finished.recv_timeout(std::time::Duration::from_millis(100));
@@ -475,6 +476,33 @@ mod tests {
                 assert!(requests.lock().unwrap().take_pending().is_none());
             });
         }
+    }
+
+    #[test]
+    fn fatal_message_survives_disabled_diagnostics() {
+        const CHILD: &str = "STRATAPAD_FATAL_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert_eq!(
+                report_failure("incomplete scroll run".into()),
+                std::process::ExitCode::FAILURE
+            );
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::fatal_message_survives_disabled_diagnostics",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("STRATAPAD_LOG", "off")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr).trim(),
+            "Stratapad: incomplete scroll run"
+        );
     }
 
     #[test]
