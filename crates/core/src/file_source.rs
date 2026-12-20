@@ -2,11 +2,67 @@ use memmap2::Mmap;
 use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 const SAMPLE: usize = 64 * 1024;
 const ROW_BYTES: usize = 1024;
+
+#[derive(Debug, thiserror::Error)]
+pub enum FixtureError {
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error("benchmark requires a fixed local volume")]
+    UnsupportedVolume,
+    #[error("invalid M0 fixture: {0}")]
+    Format(&'static str),
+    #[error("fixture resized; close and reopen")]
+    Resized,
+}
+
+#[cfg(windows)]
+fn require_fixed_volume(file: &File) -> Result<(), FixtureError> {
+    use std::os::windows::io::AsRawHandle;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFinalPathNameByHandleW(
+            handle: *mut std::ffi::c_void,
+            path: *mut u16,
+            len: u32,
+            flags: u32,
+        ) -> u32;
+        fn GetDriveTypeW(root: *const u16) -> u32;
+    }
+    const VOLUME_NAME_GUID: u32 = 1;
+    const DRIVE_FIXED: u32 = 3;
+    let mut path = vec![0u16; 32768];
+    // SAFETY: File owns a live handle. The writable length is in UTF-16 units.
+    let n = unsafe {
+        GetFinalPathNameByHandleW(
+            file.as_raw_handle(),
+            path.as_mut_ptr(),
+            path.len() as u32,
+            VOLUME_NAME_GUID,
+        )
+    } as usize;
+    if n == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    if n >= path.len() {
+        return Err(FixtureError::UnsupportedVolume);
+    }
+    let end = path[..n]
+        .windows(2)
+        .position(|pair| pair == [b'}' as u16, b'\\' as u16])
+        .ok_or(FixtureError::UnsupportedVolume)?
+        + 2;
+    path[end] = 0;
+    // SAFETY: The volume GUID root ends with a backslash and a NUL in this buffer.
+    if unsafe { GetDriveTypeW(path.as_ptr()) } != DRIVE_FIXED {
+        return Err(FixtureError::UnsupportedVolume);
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Fixture {
@@ -33,31 +89,31 @@ pub struct FileSource {
 }
 
 impl FileSource {
-    pub fn open(fixture: Fixture, ci: bool) -> io::Result<Self> {
-        Self::open_fixture(fixture, ci, false)
+    pub fn open(fixture: Fixture, ci: bool) -> Result<Self, FixtureError> {
+        Self::load(&Self::fixture_path(fixture, ci)?, fixture, false)
     }
 
     /// Explicit M0 benchmark only, on isolated local fixtures created by xtask.
-    pub fn open_benchmark(fixture: Fixture, ci: bool) -> io::Result<Self> {
-        Self::open_fixture(fixture, ci, true)
+    pub fn open_benchmark(fixture: Fixture, ci: bool) -> Result<Self, FixtureError> {
+        Self::load(&Self::fixture_path(fixture, ci)?, fixture, true)
     }
 
-    fn open_fixture(fixture: Fixture, ci: bool, benchmark: bool) -> io::Result<Self> {
+    fn fixture_path(fixture: Fixture, ci: bool) -> io::Result<PathBuf> {
         let dir = if ci { "testdata/ci" } else { "testdata/local" };
         // Run standalone cross-compiled tests from crates/core, just like Cargo.
         let path = if cfg!(test) {
             Path::new("../..").join(dir)
         } else {
             Path::new(dir).to_owned()
-        }
-        .join(fixture.name());
-        Self::load(&path, fixture, benchmark)
-            .map_err(|e| io::Error::new(e.kind(), format!("open {}: {e}", path.display())))
+        };
+        // Keep the original M0 trial data readable without regenerating 1 GiB.
+        let batch = path.join("fixtures");
+        Ok(if batch.try_exists()? { batch } else { path }.join(fixture.name()))
     }
 
-    fn load(path: &Path, fixture: Fixture, benchmark: bool) -> io::Result<Self> {
+    fn load(path: &Path, fixture: Fixture, benchmark: bool) -> Result<Self, FixtureError> {
         if !path.symlink_metadata()?.is_file() {
-            return Err(io::Error::other("expected a regular fixture"));
+            return Err(FixtureError::Format("expected a regular file"));
         }
         let mut options = File::options();
         options.read(true);
@@ -65,13 +121,9 @@ impl FileSource {
             #[cfg(windows)]
             {
                 use std::os::windows::fs::OpenOptionsExt;
-                use std::path::{Component, Prefix};
-                let local = path.canonicalize()?;
-                if !matches!(local.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
-                {
-                    return Err(io::Error::other("benchmark requires a local drive"));
-                }
-                options.share_mode(1).open(local)? // FILE_SHARE_READ only
+                let file = options.share_mode(1).open(path)?; // FILE_SHARE_READ only
+                require_fixed_volume(&file)?;
+                file
             }
             #[cfg(not(windows))]
             options.open(path)?
@@ -96,7 +148,7 @@ impl FileSource {
         file.read_exact(&mut sample)?;
         let long = !sample.contains(&b'\n');
         if sample.is_empty() || long != (fixture == Fixture::Long) || sample.contains(&0) {
-            return Err(io::Error::other("unexpected M0 fixture format"));
+            return Err(FixtureError::Format("unexpected sample"));
         }
         Ok(Self {
             map,
@@ -117,9 +169,9 @@ impl FileSource {
         delta: i32,
         rows: usize,
         width: usize,
-    ) -> io::Result<(Vec<String>, f32)> {
+    ) -> Result<(Vec<String>, f32), FixtureError> {
         if self.file.metadata()?.len() != self.len as u64 {
-            return Err(io::Error::other("fixture resized; close and reopen"));
+            return Err(FixtureError::Resized);
         }
         let rows = rows.clamp(1, 120);
         let width = width.clamp(1, 512);
@@ -180,12 +232,12 @@ impl FileSource {
 }
 
 // Seeking can land inside a multi-byte character. Find LF before decoding.
-fn row_start(data: &[u8], byte: usize) -> io::Result<usize> {
+fn row_start(data: &[u8], byte: usize) -> Result<usize, FixtureError> {
     let start = byte.saturating_sub(ROW_BYTES);
     match data[start..byte].iter().rposition(|&b| b == b'\n') {
         Some(i) => Ok(start + i + 1),
         None if start == 0 => Ok(0),
-        None => Err(io::Error::other("unbounded fixture row")),
+        None => Err(FixtureError::Format("unbounded row")),
     }
 }
 
@@ -198,7 +250,7 @@ fn view(
     delta: i32,
     rows: usize,
     width: usize,
-) -> io::Result<Vec<String>> {
+) -> Result<Vec<String>, FixtureError> {
     if long {
         *offset = offset
             .saturating_add_signed(delta as isize)
@@ -208,12 +260,12 @@ fn view(
             String::from_utf8_lossy(&data[*offset..end]).into_owned(),
         ]);
     }
-    let next = |start: usize| -> io::Result<usize> {
+    let next = |start: usize| -> Result<usize, FixtureError> {
         let end = (start + ROW_BYTES).min(data.len());
         match data[start..end].iter().position(|&b| b == b'\n') {
             Some(i) => Ok(start + i + 1),
             None if end == data.len() => Ok(end),
-            None => Err(io::Error::other("unexpected overlong row")),
+            None => Err(FixtureError::Format("overlong row")),
         }
     };
     let mut pos = (*offset).min(data.len());
@@ -236,7 +288,7 @@ fn view(
     while pos < data.len() && result.len() < rows {
         let end = next(pos)?;
         let line = std::str::from_utf8(&data[pos..end])
-            .map_err(io::Error::other)?
+            .map_err(|_| FixtureError::Format("invalid UTF-8"))?
             .trim_end_matches(['\r', '\n']);
         result.push(if line.contains('\t') {
             super::expand_tabs(line)
@@ -284,10 +336,12 @@ mod tests {
     fn controlled_mapping() {
         let mut source = FileSource::open_benchmark(Fixture::Big, true).unwrap();
         #[cfg(windows)]
+        assert!(source.map.is_some());
+        #[cfg(windows)]
         assert!(
             File::options()
                 .write(true)
-                .open("../../testdata/ci/big.log")
+                .open(FileSource::fixture_path(Fixture::Big, true).unwrap())
                 .is_err()
         );
         let mut ordinary = FileSource::open(Fixture::Big, true).unwrap();

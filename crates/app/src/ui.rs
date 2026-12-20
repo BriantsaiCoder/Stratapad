@@ -123,7 +123,7 @@ slint::slint! {
                         if (root.typing) { proxy.focus(); }
                     }
                     scroll-event(event) => {
-                        if (event.delta-y == 0px && event.delta-x == 0px) { return reject; }
+                        if (event.delta-y == 0px && (!root.horizontal || event.delta-x == 0px)) { return reject; }
                         if (root.horizontal && event.delta-x != 0px) {
                             root.scroll(event.delta-x < 0px ? 16 : -16);
                         } else {

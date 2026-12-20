@@ -3809,6 +3809,7 @@ name = "stratapad-core"
 version = "0.1.0"
 dependencies = [
  "memmap2",
+ "thiserror 2.0.21",
  "unicode-segmentation",
  "unicode-width",
 ]

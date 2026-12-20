@@ -48,6 +48,7 @@ fn worker(
     let mut file = None;
     let mut position = 0;
     let mut revision = 0;
+    let mailbox = Arc::new(Mutex::new(None));
     while rx.recv().is_ok() {
         let received = Instant::now();
         let req = {
@@ -71,11 +72,12 @@ fn worker(
         let result = (|| {
             if file.is_none() {
                 let before = Instant::now();
-                file = Some(if probe {
-                    FileSource::open_benchmark(req.fixture, ci)?
+                let opened = if probe {
+                    FileSource::open_benchmark(req.fixture, ci)
                 } else {
-                    FileSource::open(req.fixture, ci)?
-                });
+                    FileSource::open(req.fixture, ci)
+                };
+                file = Some(opened.map_err(|e| format!("open {}: {e}", req.fixture.name()))?);
                 eprintln!(
                     "{} open_sample_us={}",
                     req.fixture.name(),
@@ -85,15 +87,29 @@ fn worker(
             let src = file.as_mut().expect("opened above");
             let (lines, fraction) = src
                 .viewport(&mut position, req.seek, req.delta, req.rows, req.width)
-                .map_err(|e| {
-                    std::io::Error::new(e.kind(), format!("read {}: {e}", req.fixture.name()))
-                })?;
-            Ok::<_, std::io::Error>((src.bytes(), lines, fraction))
+                .map_err(|e| format!("read {}: {e}", req.fixture.name()))?;
+            Ok::<_, String>((src.bytes(), lines, fraction))
         })();
         let finished = Instant::now();
+        // A single pending callback takes the newest completed viewport.
+        let frame = (req, started, finished, result, position);
+        if mailbox
+            .lock()
+            .expect("frame mutex")
+            .replace(frame)
+            .is_some()
+        {
+            continue;
+        }
+        let queued = mailbox.clone();
         let latest = requests.clone();
         let deliver = move |ui: Pad| {
             let arrived = Instant::now();
+            let (req, started, finished, result, position) = queued
+                .lock()
+                .expect("frame mutex")
+                .take()
+                .expect("queued viewport");
             if latest.lock().expect("request mutex").revision != req.revision {
                 return;
             }

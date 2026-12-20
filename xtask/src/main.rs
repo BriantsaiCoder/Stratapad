@@ -114,7 +114,7 @@ fn main() -> io::Result<()> {
         writeln!(
             io::stdout().lock(),
             "{}  {stats:?}  changed_rows={}",
-            dir.display(),
+            dir.join("fixtures").display(),
             stats.rows - stats.removed + stats.inserted
         )
     })
@@ -127,11 +127,30 @@ fn publish(dir: &Path, write: impl FnOnce(&Path) -> io::Result<Stats>) -> io::Re
             dir.display().to_string(),
         ));
     }
-    fs::create_dir_all(dir.parent().expect("fixture directory has a parent"))?;
+    let parent = dir.parent().expect("fixture directory has a parent");
+    fs::create_dir_all(parent)
+        .map_err(|e| io::Error::new(e.kind(), format!("create {}: {e}", parent.display())))?;
     let staging = dir.with_extension(format!("staging-{}", std::process::id()));
-    fs::create_dir(&staging)?;
+    fs::create_dir(&staging).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("create staging {}: {e}", staging.display()),
+        )
+    })?;
     let result = write(&staging).and_then(|stats| {
-        fs::rename(&staging, dir)?;
+        // rename alone can replace a concurrently created empty directory.
+        fs::create_dir(dir)
+            .map_err(|e| io::Error::new(e.kind(), format!("claim {}: {e}", dir.display())))?;
+        let dest = dir.join("fixtures");
+        if let Err(e) = fs::rename(&staging, &dest) {
+            if let Err(cleanup) = fs::remove_dir(dir) {
+                eprintln!("cleanup {}: {cleanup}", dir.display());
+            }
+            return Err(io::Error::new(
+                e.kind(),
+                format!("publish {} to {}: {e}", staging.display(), dest.display()),
+            ));
+        }
         Ok(stats)
     });
     if result.is_err()
@@ -178,6 +197,18 @@ fn write_fixtures(dir: &Path, ci: bool, eol: &str) -> io::Result<Stats> {
 mod tests {
     use super::*;
     #[test]
+    fn publish_fails_if_another_creator_claims_the_destination() {
+        let dir = std::env::temp_dir().join(format!("stratapad-race-{}", std::process::id()));
+        let result = publish(&dir, |_| {
+            fs::create_dir(&dir)?;
+            Ok(Stats::default())
+        });
+        fs::remove_dir(&dir).unwrap();
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert!(error.to_string().contains(&dir.display().to_string()));
+    }
+    #[test]
     fn failed_generation_never_publishes_partial_files() {
         let dir = std::env::temp_dir().join(format!("stratapad-fixtures-{}", std::process::id()));
         let failure = publish(&dir, |tmp| {
@@ -191,6 +222,7 @@ mod tests {
             publish(&dir, |_| unreachable!()).unwrap_err().kind(),
             io::ErrorKind::AlreadyExists
         );
+        fs::remove_dir(dir.join("fixtures")).unwrap();
         fs::remove_dir(&dir).unwrap();
     }
     #[test]
