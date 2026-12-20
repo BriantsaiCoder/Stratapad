@@ -2,13 +2,16 @@ use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
 use encoding_rs::{Encoding, UTF_8};
 use std::{
     fs::File,
-    io::{self, Read},
+    io::{self, Read, Seek, SeekFrom},
     path::Path,
+    sync::{Arc, Mutex},
 };
 
 const SAMPLE: usize = 64 * 1024;
 
 pub struct FileSource {
+    file: Mutex<File>,
+    modified: Option<std::time::SystemTime>,
     pub preview: String,
     pub encoding: &'static Encoding,
     pub bom: usize,
@@ -31,7 +34,171 @@ fn detect(bytes: &[u8], eof: bool) -> &'static Encoding {
     detector.guess(Some(b"tw"), Utf8Detection::Deny)
 }
 
+#[derive(Debug, PartialEq, Eq, Copy, Clone)]
+pub enum Eol {
+    Cr,
+    Lf,
+    CrLf,
+}
+
+const STEP: u64 = 1000;
+const BLOCK: usize = 256 * 1024;
+
+pub struct LineIndex {
+    source: Arc<FileSource>,
+    checkpoints: Vec<u64>,
+    pub lines: u64,
+    pub eol: Option<Eol>,
+}
+
+impl LineIndex {
+    /// One-based logical line to absolute byte position, excluding the BOM.
+    pub fn offset(&self, line: u64) -> io::Result<u64> {
+        if line == 0 || line > self.lines {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "line outside document",
+            ));
+        }
+        let start = self.checkpoints[((line - 1) / STEP) as usize];
+        let mut remaining = (line - 1) % STEP;
+        if remaining == 0 {
+            self.source.check()?;
+            return Ok(start);
+        }
+        let mut found = None;
+        self.source.scan(start, |pos, _| {
+            remaining -= 1;
+            if remaining == 0 {
+                found = Some(pos);
+            }
+            remaining != 0
+        })?;
+        self.source.check()?;
+        found.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "line no longer present"))
+    }
+}
+
 impl FileSource {
+    fn check(&self) -> io::Result<()> {
+        let file = self
+            .file
+            .lock()
+            .map_err(|_| io::Error::other("reader unavailable"))?;
+        self.validate(&file)
+    }
+    fn validate(&self, file: &File) -> io::Result<()> {
+        let meta = file.metadata()?;
+        if meta.len() != self.bytes || meta.modified().ok() != self.modified {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "file changed; reopen it",
+            ));
+        }
+        Ok(())
+    }
+    pub fn read_at(&self, start: u64, data: &mut [u8]) -> io::Result<()> {
+        if data.len() > BLOCK || start > self.bytes || data.len() as u64 > self.bytes - start {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "range outside document or block limit",
+            ));
+        }
+        let mut file = self
+            .file
+            .lock()
+            .map_err(|_| io::Error::other("reader unavailable"))?;
+        self.validate(&file)?;
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(data)?;
+        self.validate(&file)
+    }
+    pub fn index(self: &Arc<Self>) -> io::Result<LineIndex> {
+        let start = self.bom as u64;
+        let mut checkpoints = vec![start];
+        let mut lines = 1u64;
+        let mut counts = [0u64; 3];
+        self.scan(start, |offset, eol| {
+            counts[eol as usize] += 1;
+            if lines.is_multiple_of(STEP) {
+                checkpoints.push(offset);
+            }
+            lines += 1;
+            true
+        })?;
+        self.check()?;
+        let eol = [Eol::Cr, Eol::Lf, Eol::CrLf]
+            .into_iter()
+            .filter(|kind| counts[*kind as usize] > 0)
+            .max_by_key(|kind| counts[*kind as usize]);
+        Ok(LineIndex {
+            source: self.clone(),
+            checkpoints,
+            lines,
+            eol,
+        })
+    }
+
+    // A pending CR is paired only with an immediately adjacent LF, even
+    // across block boundaries. UTF-16 always starts on a code unit boundary.
+    fn scan(&self, mut start: u64, mut emit: impl FnMut(u64, Eol) -> bool) -> io::Result<()> {
+        let wide = self.encoding == encoding_rs::UTF_16LE || self.encoding == encoding_rs::UTF_16BE;
+        let step = if wide { 2 } else { 1 };
+        let mut pending = None;
+        let mut buf = vec![0; (self.bytes - start).min(BLOCK as u64) as usize];
+        while start < self.bytes {
+            let n = (self.bytes - start).min(buf.len() as u64) as usize;
+            let data = &mut buf[..n];
+            self.read_at(start, data)?;
+            let mut hit = |at: u64, cr: bool| {
+                if let Some(prev) = pending.take() {
+                    if !cr && prev == at {
+                        return emit(at + step, Eol::CrLf);
+                    }
+                    if !emit(prev, Eol::Cr) {
+                        return false;
+                    }
+                }
+                if cr {
+                    pending = Some(at + step);
+                    true
+                } else {
+                    emit(at + step, Eol::Lf)
+                }
+            };
+            if wide {
+                for (i, pair) in data.as_chunks::<2>().0.iter().enumerate() {
+                    let unit = if self.encoding == encoding_rs::UTF_16LE {
+                        u16::from_le_bytes(*pair)
+                    } else {
+                        u16::from_be_bytes(*pair)
+                    };
+                    if matches!(unit, 10 | 13) && !hit(start + i as u64 * 2, unit == 13) {
+                        return Ok(());
+                    }
+                }
+            } else {
+                for i in memchr::memchr2_iter(b'\r', b'\n', data) {
+                    if !hit(start + i as u64, data[i] == b'\r') {
+                        return Ok(());
+                    }
+                }
+            }
+            start += n as u64;
+            if let Some(at) = pending
+                && at < start
+            {
+                pending = None;
+                if !emit(at, Eol::Cr) {
+                    return Ok(());
+                }
+            }
+        }
+        if let Some(at) = pending {
+            emit(at, Eol::Cr);
+        }
+        Ok(())
+    }
     pub fn is_large(&self) -> bool {
         self.bytes >= 100 * 1024 * 1024
     }
@@ -47,7 +214,7 @@ impl FileSource {
     pub fn long_line(&self) -> bool {
         self.long
     }
-    pub fn open(path: &Path) -> io::Result<Self> {
+    pub fn open(path: &Path) -> io::Result<Arc<Self>> {
         if !path.metadata()?.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -92,7 +259,9 @@ impl FileSource {
         if binary {
             preview = preview.replace('\0', "␀");
         }
-        Ok(Self {
+        let doc = Arc::new(Self {
+            file: Mutex::new(file),
+            modified: metadata.modified().ok(),
             preview,
             encoding,
             bom,
@@ -101,7 +270,9 @@ impl FileSource {
             log,
             long,
             protected: metadata.permissions().readonly(),
-        })
+        });
+        doc.check()?;
+        Ok(doc)
     }
 }
 
@@ -182,5 +353,91 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn jump_matches_reference_across_blocks_and_sparse_checkpoints() {
+        for (bom, unit) in [
+            (b"".as_slice(), 1),
+            (b"\xef\xbb\xbf", 1),
+            (b"\xff\xfe", 2),
+            (b"\xfe\xff", 2),
+        ] {
+            let mut data = bom.to_vec();
+            let mut offsets = vec![bom.len() as u64];
+            for i in 0..2016 {
+                let text = if i == 0 {
+                    "x".repeat(262144 / unit - 1)
+                } else {
+                    format!("中😊\u{0a41}\u{410d}{i}")
+                };
+                let eol = match i % 4 {
+                    1 => "\r",
+                    2 => "\n",
+                    _ => "\r\n",
+                };
+                let row = text + eol;
+                if unit == 1 {
+                    data.extend_from_slice(row.as_bytes());
+                } else {
+                    data.extend(row.encode_utf16().flat_map(|u| {
+                        if bom[0] == 0xff {
+                            u.to_le_bytes()
+                        } else {
+                            u.to_be_bytes()
+                        }
+                    }));
+                }
+                offsets.push(data.len() as u64);
+            }
+            sample(&data, |p| {
+                let doc = FileSource::open(p).unwrap();
+                let idx = doc.index().unwrap();
+                assert_eq!(idx.lines, offsets.len() as u64);
+                assert_eq!(idx.eol, Some(Eol::CrLf));
+                for n in [1, 2, 3, 4, 999, 1000, 1001, 1002, 1999, 2000, 2001, 2017] {
+                    assert_eq!(idx.offset(n).unwrap(), offsets[n as usize - 1]);
+                }
+                assert!(idx.offset(0).is_err() && idx.offset(2018).is_err());
+            });
+        }
+    }
+
+    #[test]
+    fn truncation_invalidates_exact_checkpoints_and_new_scans() {
+        sample(&b"abc\r".repeat(1000), |path| {
+            let doc = FileSource::open(path).unwrap();
+            let idx = doc.index().unwrap();
+            assert_eq!(idx.offset(1001).unwrap(), 4000);
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_len(2)
+                .unwrap();
+            assert!(idx.offset(1001).is_err());
+            assert!(doc.index().is_err());
+            assert_eq!(FileSource::open(path).unwrap().preview, "ab");
+        });
+    }
+
+    #[test]
+    fn empty_bom_only_and_unterminated_rows() {
+        for (data, offsets) in [
+            (b"".as_slice(), vec![0]),
+            (b"\xff\xfe", vec![2]),
+            (b"\xef\xbb\xbf", vec![3]),
+            (b"a\r\nb\rc\nlast", vec![0, 3, 5, 7]),
+            (b"\r\r\n\n\r", vec![0, 1, 3, 4, 5]),
+        ] {
+            sample(data, |p| {
+                let doc = FileSource::open(p).unwrap();
+                let idx = doc.index().unwrap();
+                assert_eq!(idx.lines as usize, offsets.len());
+                for (i, want) in offsets.iter().enumerate() {
+                    assert_eq!(idx.offset(i as u64 + 1).unwrap(), *want);
+                }
+            });
+        }
     }
 }
