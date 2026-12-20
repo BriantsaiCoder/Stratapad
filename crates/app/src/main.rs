@@ -34,6 +34,43 @@ struct Request {
     revision: i32,
 }
 
+impl Request {
+    fn initial(start: Instant) -> Self {
+        Request {
+            closed: false,
+            fixture: Fixture::Big,
+            reset: true,
+            seek: None,
+            delta: 0,
+            entered: start,
+            sent: start,
+            rows: 1,
+            width: 1,
+            revision: 0,
+        }
+    }
+    fn take_pending(&mut self) -> Option<Self> {
+        if self.closed {
+            return None;
+        }
+        let r = *self;
+        self.delta = 0;
+        self.reset = false;
+        self.seek = None;
+        Some(r)
+    }
+}
+
+fn stop_reads(requests: &Mutex<Request>, wake: &mpsc::SyncSender<()>) {
+    requests.lock().expect("request mutex").closed = true;
+    let _ = wake.try_send(());
+}
+
+fn request_close(requests: &Mutex<Request>, wake: &mpsc::SyncSender<()>, quit: impl FnOnce()) {
+    stop_reads(requests, wake);
+    quit();
+}
+
 fn header_changed(reset: bool, current: &str, next: Fixture) -> bool {
     // A newer scroll can supersede the first result of a file switch.
     reset || !current.starts_with(next.name())
@@ -45,6 +82,7 @@ fn worker(
     rx: mpsc::Receiver<()>,
     ci: bool,
     probe: bool,
+    report: impl Fn(String),
 ) {
     let mut file = None;
     let mut position = 0;
@@ -52,16 +90,8 @@ fn worker(
     let mailbox = Arc::new(Mutex::new(None));
     while rx.recv().is_ok() {
         let received = Instant::now();
-        let req = {
-            let mut pending = requests.lock().expect("request mutex");
-            if pending.closed {
-                break;
-            }
-            let r = *pending;
-            pending.delta = 0;
-            pending.reset = false;
-            pending.seek = None;
-            r
+        let Some(req) = requests.lock().expect("request mutex").take_pending() else {
+            break;
         };
         if req.revision == revision {
             continue;
@@ -82,11 +112,11 @@ fn worker(
                     FileSource::open(req.fixture, ci)
                 };
                 file = Some(opened?);
-                eprintln!(
+                report(format!(
                     "{} open_sample_us={}",
                     req.fixture.name(),
                     before.elapsed().as_micros()
-                );
+                ));
             }
             let src = file.as_mut().expect("opened above");
             let (lines, fraction) =
@@ -113,9 +143,11 @@ fn worker(
                 .expect("frame mutex")
                 .take()
                 .expect("queued viewport");
-            if latest.lock().expect("request mutex").revision != req.revision {
+            let pending = latest.lock().expect("request mutex");
+            if pending.closed || pending.revision != req.revision {
                 return;
             }
+            drop(pending);
             let long = req.fixture == Fixture::Long;
             ui.set_horizontal(long);
             match result {
@@ -220,34 +252,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.set_mono(platform::mono().into());
     ui.on_count_cells(|s| columns(s.as_str()) as i32);
     ui.on_input_preview(input_preview);
-    ui.on_close_window(|| {
-        if let Err(e) = slint::quit_event_loop() {
-            eprintln!("{e}");
-        }
-    });
-    measure::attach(&ui, start, probe)?;
+    let report = measure::reporter(probe);
+    measure::attach(&ui, start, probe, report.clone())?;
     let (tx, rx) = mpsc::sync_channel(1);
-    let pending = Arc::new(Mutex::new(Request {
-        closed: false,
-        fixture: Fixture::Big,
-        reset: true,
-        seek: None,
-        delta: 0,
-        entered: start,
-        sent: start,
-        rows: 1,
-        width: 1,
-        revision: 0,
-    }));
+    let pending = Arc::new(Mutex::new(Request::initial(start)));
     let inbox = pending.clone();
     let shutdown = (pending.clone(), tx.clone());
+    let close = {
+        let (requests, wake) = shutdown.clone();
+        let report = report.clone();
+        move || {
+            request_close(&requests, &wake, || {
+                if let Err(e) = slint::quit_event_loop() {
+                    report(e.to_string());
+                }
+            })
+        }
+    };
+    ui.on_close_window(close.clone());
+    ui.window().on_close_requested(move || {
+        close();
+        slint::CloseRequestResponse::HideWindow
+    });
     let handle = ui.as_weak();
-    let thread = std::thread::spawn(move || worker(handle, inbox, rx, ci, probe));
+    let thread = std::thread::spawn(move || worker(handle, inbox, rx, ci, probe, report));
     let handle = ui.as_weak();
     let submit = move |fixture: Option<Fixture>, seek: Option<f32>, delta: i32| {
         let entered = Instant::now();
         let Some(ui) = handle.upgrade() else { return };
         let mut req = pending.lock().expect("request mutex");
+        if req.closed {
+            return;
+        }
         if let Some(f) = fixture {
             req.reset = true;
             req.fixture = f;
@@ -321,10 +357,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         initial(Some(Fixture::Big), Some(0.), 0);
     })?;
     let result = slint::run_event_loop();
-    let (requests, wake) = shutdown;
-    requests.lock().expect("request mutex").closed = true;
-    // Wake an idle reader, or let the existing queued wake observe closure.
-    let _ = wake.try_send(());
+    // Also handle an event loop error or benchmark-initiated exit.
+    stop_reads(&shutdown.0, &shutdown.1);
     let hidden = ui.hide();
     drop(ui);
     join_worker(thread, probe, std::time::Duration::from_secs(2))?;
@@ -369,6 +403,22 @@ fn refresh(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_cancels_pending_reads_before_quit() {
+        for queued in [true, false] {
+            let requests = Mutex::new(Request::initial(Instant::now()));
+            let (tx, rx) = mpsc::sync_channel(1);
+            if queued {
+                requests.lock().unwrap().revision = 1;
+                tx.send(()).unwrap();
+            }
+            request_close(&requests, &tx, || {
+                rx.try_recv().expect("queued or idle worker must wake");
+                assert!(requests.lock().unwrap().take_pending().is_none());
+            });
+        }
+    }
 
     #[test]
     fn exit_deadline_covers_worker_join() {

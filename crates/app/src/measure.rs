@@ -8,6 +8,45 @@ use std::{
 const COUNT: usize = 300;
 const STEP: i32 = 3;
 
+pub fn reporter(probe: bool) -> impl Fn(String) + Clone {
+    use std::io::Write;
+    // Ordinary diagnostics are best effort. Neither rendering nor file reads
+    // may wait for a terminal or a pipe consumer, even during shutdown.
+    let queue = (!probe).then(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<String>(4);
+        std::thread::spawn(move || {
+            for line in rx {
+                let _ = writeln!(std::io::stderr(), "{line}");
+            }
+        });
+        tx
+    });
+    move |line| {
+        if let Some(tx) = &queue {
+            let _ = tx.try_send(line);
+        } else {
+            eprintln!("{line}");
+        }
+    }
+}
+
+#[test]
+fn ordinary_diagnostics_never_wait_for_stderr() {
+    let report = reporter(false);
+    let lock = std::io::stderr().lock();
+    let (done, finished) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        for _ in 0..8 {
+            report("sample".into());
+        }
+        let _ = done.send(());
+    });
+    let result = finished.recv_timeout(Duration::from_secs(2));
+    drop(lock);
+    writer.join().unwrap();
+    result.expect("diagnostics blocked the caller");
+}
+
 fn processing(stages: &[Duration; 9]) -> Duration {
     let [_, prepare, _, read, _, apply, _, draw, _] = *stages;
     prepare + read + apply + draw
@@ -58,7 +97,12 @@ fn finish(result: Result<(), &'static str>) {
 
 // Keep complete intervals alongside the work budget. Rendering notifications
 // precede presentation and cannot tell us which frames reached the display.
-pub fn attach(ui: &Pad, start: Instant, probe: bool) -> Result<(), String> {
+pub fn attach(
+    ui: &Pad,
+    start: Instant,
+    probe: bool,
+    report: impl Fn(String) + 'static,
+) -> Result<(), String> {
     let handle = ui.as_weak();
     let mut before = start;
     let mut last = None;
@@ -85,13 +129,13 @@ pub fn attach(ui: &Pad, start: Instant, probe: bool) -> Result<(), String> {
                 return;
             };
             if last.is_none() {
-                eprintln!(
+                report(format!(
                     "first_content_ms={:.3} scale={} rows={} cols={}",
                     now.duration_since(start).as_secs_f64() * 1000.,
                     w.window().scale_factor(),
                     w.get_rows(),
                     w.get_cols()
-                );
+                ));
             }
             if !probe {
                 last = Some(now);
