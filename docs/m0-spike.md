@@ -4,6 +4,13 @@
 
 ## 合併前複驗
 
+程式碼 `4c8d4a8`。Windows 11 ARM64 VM LF 和 CRLF 各通過 35 項自動測試。另做的 [1 GiB GUI 基準](bench.md#m0-命令失敗與磁碟查詢複驗)有 1 幀處理 16.532 ms，exit 1，效能未通過，依已核准交接範圍列入 M2。
+
+- 最終命令失敗原因保留純文字與限時寫入。停用診斷的子程序測試修正前 stderr 空白、測試 exit 101，修正後通過。實際將 STRATAPAD_LOG 設為 off 並在缺少本機語料的隔離目錄執行 `--bench`，得到讀取失敗及 `Stratapad: incomplete scroll run`，程序 exit 1。一般診斷仍由訂閱者處理。
+- 驗證 [GetDriveTypeW](https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-getdrivetypew) 回傳 0、1 與未列舉值的分類及訊息，分別為無法辨識、根路徑無效及非預期類型。其餘裝置查詢也保留異常回應的細節。
+
+### 讀取取消與診斷
+
 程式碼 `91560af`。Windows 11 ARM64 VM 以 LF 及 CRLF 各執行 34 項測試，全部通過。見[量測](bench.md#m0-讀取取消與診斷複驗)與[末列錯誤復原](checklists/m0.md#合併前重建版)。
 
 - 錯誤文字放在可視區內，維持行數。在最後一行放入無效 UTF-8，錯誤畫面穩定，切回正常語料後清除。這項測試未驗證實際輸入法組字。
