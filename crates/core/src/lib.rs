@@ -14,6 +14,27 @@ pub fn columns(text: &str) -> usize {
     })
 }
 
+pub fn display_runs(text: &str) -> Vec<(usize, bool, &str)> {
+    let mut result = Vec::new();
+    let (mut start, mut origin, mut col, mut wide) = (0, 0, 0, false);
+    for (offset, g) in text.grapheme_indices(true) {
+        let width = g.width();
+        if (width == 2) != wide {
+            if offset > start {
+                result.push((origin, wide, &text[start..offset]));
+            }
+            start = offset;
+            origin = col;
+            wide = width == 2;
+        }
+        col += width;
+    }
+    if start < text.len() {
+        result.push((origin, wide, &text[start..]));
+    }
+    result
+}
+
 fn expand_tabs(text: &str) -> String {
     let mut result = String::new();
     for g in text.graphemes(true) {
@@ -30,6 +51,20 @@ fn expand_tabs(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_origins_follow_grapheme_widths() {
+        assert_eq!(
+            display_runs("A中文Be\u{301}👩‍💻x"),
+            [
+                (0, false, "A"),
+                (1, true, "中文"),
+                (5, false, "Be\u{301}"),
+                (7, true, "👩‍💻"),
+                (9, false, "x")
+            ]
+        );
+    }
 
     #[test]
     fn tab_stops_follow_display_cells() {
