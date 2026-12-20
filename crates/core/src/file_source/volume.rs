@@ -45,13 +45,24 @@ fn check_drive_type(kind: u32) -> Result<(), FixtureError> {
         2 | 4..=6 => Err(FixtureError::VolumePolicy(format!(
             "non-fixed drive type={kind}"
         ))),
-        _ => Err(FixtureError::UnsupportedVolume),
+        _ => {
+            let reason = match kind {
+                0 => "DRIVE_UNKNOWN (cannot determine drive type)",
+                1 => "DRIVE_NO_ROOT_DIR (invalid root path)",
+                _ => "unexpected drive type",
+            };
+            Err(FixtureError::VolumeQuery(format!(
+                "GetDriveTypeW returned {kind}: {reason}"
+            )))
+        }
     }
 }
 
 fn check_hotplug([size, flags]: [u32; 2]) -> Result<(), FixtureError> {
     if size != 8 {
-        return Err(FixtureError::UnsupportedVolume);
+        return Err(FixtureError::VolumeQuery(format!(
+            "hotplug info size {size}, expected 8"
+        )));
     }
     // Three media/device flags, excluding WriteCacheEnableOverride.
     if flags & 0x00ff_ffff != 0 {
@@ -80,12 +91,14 @@ pub(super) fn require_fixed_volume(file: &File, filename: &Path) -> Result<(), F
         );
     }
     if n >= path.len() {
-        return Err(FixtureError::UnsupportedVolume);
+        return Err(FixtureError::VolumeQuery(format!(
+            "volume GUID path requires {n} UTF-16 units"
+        )));
     }
     let end = path[..n]
         .windows(2)
         .position(|pair| pair == [b'}' as u16, b'\\' as u16])
-        .ok_or(FixtureError::UnsupportedVolume)?
+        .ok_or_else(|| FixtureError::VolumeQuery("missing volume GUID root".into()))?
         + 2;
     path[end] = 0;
     let root = PathBuf::from(OsString::from_wide(&path[..end - 1]));
@@ -106,7 +119,11 @@ pub(super) fn require_fixed_volume(file: &File, filename: &Path) -> Result<(), F
     let extents = query::<8>(&volume, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS)
         .map_err(|e| FixtureError::Io(e).at("query volume disk extents", &root))?;
     if extents[0] != 1 {
-        return Err(FixtureError::UnsupportedVolume.at("check single extent", &root));
+        return Err(FixtureError::VolumeQuery(format!(
+            "expected one disk extent, got {}",
+            extents[0]
+        ))
+        .at("check single extent", &root));
     }
     check_disk(extents[2]).map_err(|e| e.at("verify backing disk", &root))
 }
@@ -134,7 +151,9 @@ fn query<const N: usize>(file: &File, code: u32) -> io::Result<[u32; N]> {
         return Err(io::Error::last_os_error());
     }
     if returned != len {
-        return Err(io::Error::other("unexpected device response length"));
+        return Err(io::Error::other(format!(
+            "device response length {returned}, expected {len}"
+        )));
     }
     Ok(info)
 }
@@ -245,7 +264,10 @@ fn check_local_disk(device: &File) -> Result<(), FixtureError> {
         || returned < descriptor[1]
         || returned > size_of_val(&descriptor) as u32
     {
-        return Err(io::Error::other("invalid storage device descriptor length").into());
+        return Err(FixtureError::VolumeQuery(format!(
+            "invalid storage descriptor version={}, size={}, returned={returned}",
+            descriptor[0], descriptor[1]
+        )));
     }
     check_bus(descriptor[7])
 }
@@ -269,7 +291,9 @@ fn find_disk<'a, T>(
     let mut last_error = None;
     for name in candidates {
         let Some(units) = name.strip_suffix(&[0]) else {
-            return Err(FixtureError::UnsupportedVolume);
+            return Err(FixtureError::VolumeQuery(format!(
+                "unterminated disk interface while looking for disk {number}"
+            )));
         };
         let path = PathBuf::from(OsString::from_wide(units));
         // An unrelated interface can disappear between enumeration and open.
@@ -303,7 +327,9 @@ fn check_policy(name: &[u16]) -> Result<(), FixtureError> {
     let mut size = size_of_val(&id) as u32;
     let mut kind = 0;
     if name.last() != Some(&0) {
-        return Err(FixtureError::UnsupportedVolume);
+        return Err(FixtureError::VolumeQuery(
+            "unterminated policy interface".into(),
+        ));
     }
     config(
         // SAFETY: name ends in NUL. INSTANCE is a 20-byte DEVPROPKEY. The
@@ -327,7 +353,9 @@ fn check_policy(name: &[u16]) -> Result<(), FixtureError> {
         || id[0] == 0
         || id[size as usize / 2 - 1] != 0
     {
-        return Err(FixtureError::UnsupportedVolume);
+        return Err(FixtureError::VolumeQuery(format!(
+            "invalid disk instance ID, type={kind}, bytes={size}"
+        )));
     }
     let mut node = 0;
     config(
@@ -396,7 +424,9 @@ fn read_policy(node: u32) -> Result<(), FixtureError> {
             label,
         )?;
         if kind != 4 || len != 4 {
-            return Err(io::Error::other(format!("invalid DWORD for {label}")));
+            return Err(io::Error::other(format!(
+                "invalid DWORD for {label}, type={kind}, bytes={len}"
+            )));
         }
         Ok(value)
     };
@@ -441,9 +471,20 @@ fn only_explicit_storage_policies_count_as_refusals() {
                 .is_policy_refusal()
         );
     }
+    for (code, reason) in [
+        (0, "DRIVE_UNKNOWN"),
+        (1, "DRIVE_NO_ROOT_DIR"),
+        (7, "unexpected drive type"),
+    ] {
+        let error = check_drive_type(code).unwrap_err();
+        assert!(!error.is_policy_refusal());
+        let message = error.to_string();
+        assert!(
+            message.contains(&format!("GetDriveTypeW returned {code}: {reason}")),
+            "{message}"
+        );
+    }
     for failed in [
-        check_drive_type(0),
-        check_drive_type(1),
         check_hotplug([4, 1]),
         validate_policy(0, 1, 0),
         check_chain(

@@ -41,8 +41,8 @@ pub enum FixtureError {
     },
     #[error("{0}")]
     Io(#[from] io::Error),
-    #[error("benchmark requires a fixed local volume")]
-    UnsupportedVolume,
+    #[error("cannot verify benchmark volume: {0}")]
+    VolumeQuery(String),
     #[error("{0}")]
     VolumePolicy(String),
     #[error("invalid M0 fixture: {0}")]
