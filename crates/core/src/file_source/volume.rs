@@ -128,6 +128,7 @@ unsafe extern "system" {
         flags: u32,
     ) -> u32;
     fn CM_Locate_DevNodeW(node: *mut u32, id: *const u16, flags: u32) -> u32;
+    fn CM_Get_Parent(parent: *mut u32, node: u32, flags: u32) -> u32;
     fn CM_Get_DevNode_Registry_PropertyW(
         node: u32,
         property: u32,
@@ -149,7 +150,6 @@ fn config(status: u32, operation: &str) -> io::Result<()> {
 fn check_disk(number: u32) -> Result<(), FixtureError> {
     // GUID_DEVINTERFACE_DISK, little-endian Windows GUID layout.
     const DISK: [u32; 4] = [0x53f56307, 0x11d0b6bf, 0xa000f294, 0x8bfb1ec9];
-    const IOCTL_STORAGE_GET_DEVICE_NUMBER: u32 = 2_953_344;
     let mut paths = vec![0u16; 32768];
     config(
         // SAFETY: DISK is a 16-byte GUID. The OS writes at most paths.len()
@@ -159,26 +159,51 @@ fn check_disk(number: u32) -> Result<(), FixtureError> {
         },
         "list disk interfaces",
     )?;
-    for name in paths
+    let candidates = paths
         .split_inclusive(|&c| c == 0)
-        .take_while(|s| s.len() > 1)
-    {
+        .take_while(|s| s.len() > 1);
+    find_disk(
+        candidates,
+        number,
+        |path| {
+            const IOCTL_STORAGE_GET_DEVICE_NUMBER: u32 = 2_953_344;
+            const FILE_DEVICE_DISK: u32 = 7;
+            let device = File::options()
+                .access_mode(0)
+                .open(path)
+                .map_err(|e| FixtureError::Io(e).at("open disk interface", path))?;
+            let id = query::<3>(&device, IOCTL_STORAGE_GET_DEVICE_NUMBER)
+                .map_err(|e| FixtureError::Io(e).at("get disk number", path))?;
+            Ok((id[0] == FILE_DEVICE_DISK).then_some(id[1]))
+        },
+        check_policy,
+    )
+}
+
+fn find_disk<'a>(
+    candidates: impl Iterator<Item = &'a [u16]>,
+    number: u32,
+    identify: impl Fn(&std::path::Path) -> Result<Option<u32>, FixtureError>,
+    verify: impl Fn(&[u16]) -> Result<(), FixtureError>,
+) -> Result<(), FixtureError> {
+    let mut last_error = None;
+    for name in candidates {
         let Some(units) = name.strip_suffix(&[0]) else {
             return Err(FixtureError::UnsupportedVolume);
         };
         let path = PathBuf::from(OsString::from_wide(units));
-        let device = File::options()
-            .access_mode(0)
-            .open(&path)
-            .map_err(|e| FixtureError::Io(e).at("open disk interface", &path))?;
-        let id = query::<3>(&device, IOCTL_STORAGE_GET_DEVICE_NUMBER)
-            .map_err(|e| FixtureError::Io(e).at("get disk number", &path))?;
-        const FILE_DEVICE_DISK: u32 = 7;
-        if id[0] == FILE_DEVICE_DISK && id[1] == number {
-            return check_policy(name).map_err(|e| e.at("query disk removal policy", &path));
+        // An unrelated interface can disappear between enumeration and open.
+        // Never continue past a policy failure on the matching device.
+        match identify(&path) {
+            Ok(Some(id)) if id == number => {
+                return verify(name).map_err(|e| e.at("query disk removal policy", &path));
+            }
+            Ok(_) => {}
+            Err(e) => last_error = Some(e),
         }
     }
-    Err(FixtureError::UnsupportedVolume)
+    Err(last_error
+        .unwrap_or_else(|| io::Error::other(format!("no interface for disk {number}")).into()))
 }
 
 fn check_policy(name: &[u16]) -> Result<(), FixtureError> {
@@ -221,6 +246,44 @@ fn check_policy(name: &[u16]) -> Result<(), FixtureError> {
         unsafe { CM_Locate_DevNodeW(&mut node, id.as_ptr(), 0) },
         "locate disk device",
     )?;
+    let mut root = 0;
+    config(
+        // SAFETY: A null ID requests the PnP root. The caller owns the output word.
+        unsafe { CM_Locate_DevNodeW(&mut root, null(), 0) },
+        "locate device tree root",
+    )?;
+    check_chain(node, root, read_policy, |child| {
+        let mut parent = 0;
+        config(
+            // SAFETY: child is a DEVINST value. The API borrows parent only for this call.
+            unsafe { CM_Get_Parent(&mut parent, child, 0) },
+            "get parent device",
+        )?;
+        Ok(parent)
+    })
+}
+
+fn check_chain(
+    mut node: u32,
+    root: u32,
+    check: impl Fn(u32) -> Result<(), FixtureError>,
+    parent: impl Fn(u32) -> io::Result<u32>,
+) -> Result<(), FixtureError> {
+    // A controller or dock can be removable even when its child disk is fixed.
+    // Bound traversal and fail closed on disappearing nodes or inconsistent trees.
+    for depth in 0..64 {
+        check(node)
+            .map_err(|e| io::Error::other(format!("PnP node {node} at depth {depth}: {e}")))?;
+        if node == root {
+            return Ok(());
+        }
+        node = parent(node)
+            .map_err(|e| io::Error::other(format!("parent of PnP node {node}: {e}")))?;
+    }
+    Err(io::Error::other("device tree root not reached within 64 levels").into())
+}
+
+fn read_policy(node: u32) -> Result<(), FixtureError> {
     let property = |key, label| -> io::Result<u32> {
         let (mut value, mut len, mut kind) = (0u32, 4u32, 0u32);
         config(
@@ -255,9 +318,55 @@ fn validate_policy(policy: u32, default: u32, capabilities: u32) -> Result<(), F
     // ExpectNoRemoval is the only accepted policy. Reject overrides as
     // well as ejectable, removable or dock devices even on fixed media.
     if policy != 1 || default != 1 || capabilities & (2 | 4 | 8) != 0 {
-        return Err(FixtureError::UnsupportedVolume);
+        return Err(io::Error::other(format!(
+            "unsafe removal policy={policy}, hardware default={default}, capabilities={capabilities} (expected 1, 1, no eject/removable/dock flags)"
+        )).into());
     }
     Ok(())
+}
+
+#[test]
+fn missing_unrelated_device_does_not_veto_the_target() {
+    let absent = [65u16, 0];
+    let fixed = [66u16, 0];
+    let candidates = [absent.as_slice(), fixed.as_slice()];
+    let identify = |path: &std::path::Path| {
+        if path == std::path::Path::new("A") {
+            return Err(io::Error::other("detached A").into());
+        }
+        Ok(Some(7))
+    };
+    assert!(
+        find_disk(candidates.into_iter(), 7, identify, |name| {
+            assert_eq!(name, fixed);
+            Ok(())
+        })
+        .is_ok()
+    );
+    let e = find_disk(candidates.into_iter(), 8, identify, |_| unreachable!()).unwrap_err();
+    assert!(e.to_string().contains("detached A"));
+    assert!(
+        find_disk(candidates.into_iter(), 7, identify, |_| validate_policy(
+            2, 1, 0
+        ))
+        .is_err()
+    );
+}
+
+#[test]
+fn a_fixed_child_needs_a_stable_path_to_the_root() {
+    let parent = |n| Ok(n - 1);
+    assert!(check_chain(2, 0, |_| Ok(()), parent).is_ok());
+    let err = check_chain(
+        2,
+        0,
+        |n| validate_policy(if n == 1 { 3 } else { 1 }, 1, 0),
+        parent,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("policy=3"));
+    assert!(check_chain(2, 0, |_| Ok(()), |_| Err(io::Error::other("gone"))).is_err());
+    assert!(check_chain(2, 0, |_| Ok(()), Ok).is_err());
 }
 
 #[test]
@@ -269,5 +378,15 @@ fn requires_non_removable_policy_and_hardware() {
     }
     for flag in [2, 4, 8] {
         assert!(validate_policy(1, 1, flag).is_err());
+    }
+    for (policy, default, capabilities, expected) in [
+        (2, 1, 0, "policy=2"),
+        (1, 3, 0, "hardware default=3"),
+        (1, 1, 4, "capabilities=4"),
+    ] {
+        let message = validate_policy(policy, default, capabilities)
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains(expected), "{message}");
     }
 }

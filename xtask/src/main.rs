@@ -205,9 +205,17 @@ mod tests {
         let dir = base.join("a".repeat(140)).join("b".repeat(140)).join("ci");
         let result = publish(&dir, |_| Ok(Stats::default()));
         let published = dir.is_dir();
+        let other = dir.with_file_name("race");
+        let conflict = publish(&other, |_| {
+            fs::create_dir(&other)?;
+            Ok(Stats::default())
+        });
+        let preserved = other.is_dir();
         fs::remove_dir_all(base).unwrap();
         result.unwrap();
         assert!(published);
+        assert_eq!(conflict.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert!(preserved);
     }
     #[test]
     fn interrupted_staging_does_not_block_retry() {
