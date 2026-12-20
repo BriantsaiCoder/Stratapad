@@ -770,6 +770,42 @@ mod tests {
     }
 
     #[test]
+    fn tail_keeps_trailing_blank_and_handles_split_crlf_and_rotation() {
+        let body = format!("before\r\n{}\rfinal\n", "x".repeat(SAMPLE - 7));
+        let wide = [0xff, 0xfe]
+            .into_iter()
+            .chain(body.encode_utf16().flat_map(u16::to_le_bytes))
+            .collect::<Vec<_>>();
+        for bytes in [body.as_bytes(), &wide] {
+            sample(bytes, |path| {
+                let view = Viewport {
+                    top: 1,
+                    left: 0,
+                    rows: 3,
+                    width: 4,
+                };
+                let flag = AtomicBool::new(false);
+                let doc = FileSource::open(path).unwrap();
+                assert_eq!(doc.tail(view, &flag).unwrap().rows, ["xxxx", "fina", ""]);
+                assert_eq!(
+                    doc.tail(Viewport { rows: 2, ..view }, &flag).unwrap().rows,
+                    ["fina", ""]
+                );
+                fs::write(path, b"new\nend").unwrap();
+                assert!(doc.tail(view, &flag).is_err());
+                assert_eq!(
+                    FileSource::open(path)
+                        .unwrap()
+                        .tail(view, &flag)
+                        .unwrap()
+                        .rows,
+                    ["new", "end"]
+                );
+            });
+        }
+    }
+
+    #[test]
     fn viewport_handles_unindexed_controls_and_wide_endings() {
         for data in [
             b"a\0b\r\nc\rd\n".as_slice(),

@@ -140,6 +140,55 @@ impl Page {
 }
 
 impl FileSource {
+    /// Find the last screen without building an index for each append.
+    pub fn tail(&self, view: Viewport, cancel: &AtomicBool) -> io::Result<Page> {
+        if !(1..=512).contains(&view.rows) || view.width > 2048 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let unit = if self.wide() { 2 } else { 1 };
+        let start = self.bom as u64;
+        let mut end = self.bytes - (self.bytes - start) % unit;
+        let mut buf = vec![0; SAMPLE];
+        let mut starts = Vec::with_capacity(view.rows);
+        let mut lf = false;
+        while end > start && starts.len() < view.rows {
+            let size = (end - start).min(SAMPLE as u64) as usize;
+            end -= size as u64;
+            self.read_block(end, &mut buf[..size], cancel)?;
+            for pos in (0..size).step_by(unit as usize).rev() {
+                let ch = if unit == 1 {
+                    buf[pos] as u16
+                } else if self.encoding == encoding_rs::UTF_16LE {
+                    u16::from_le_bytes([buf[pos], buf[pos + 1]])
+                } else {
+                    u16::from_be_bytes([buf[pos], buf[pos + 1]])
+                };
+                if ch == 10 || (ch == 13 && !lf) {
+                    starts.push(end + pos as u64 + unit);
+                    if starts.len() == view.rows {
+                        break;
+                    }
+                }
+                lf = ch == 10;
+            }
+        }
+        if starts.len() < view.rows {
+            starts.push(start);
+        }
+        let first = *starts.last().unwrap();
+        if self.bytes - first < SAMPLE as u64 {
+            return self.read_page(first, None, view, cancel);
+        }
+        // Long rows may exceed the unindexed preview. Skip to each known start.
+        let mut page = Page::default();
+        for at in starts.into_iter().rev() {
+            let line = self.read_page(at, None, Viewport { rows: 1, ..view }, cancel)?;
+            page.columns = page.columns.max(line.columns);
+            page.rows.extend(line.rows);
+        }
+        Ok(page)
+    }
+
     /// Read just the visible rows. Use the same path before and after indexing.
     pub fn page(
         &self,
@@ -157,10 +206,20 @@ impl FileSource {
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let mut at = match index {
+        let at = match index {
             Some(i) => i.locate(view.top, cancel)?,
             None => self.advance(self.bom as u64, view.top - 1, cancel)?,
         };
+        self.read_page(at, index, view, cancel)
+    }
+
+    fn read_page(
+        &self,
+        mut at: u64,
+        index: Option<&LineIndex>,
+        view: Viewport,
+        cancel: &AtomicBool,
+    ) -> io::Result<Page> {
         let mut page = Page::default();
         let encoding = index.map_or(self.encoding, |i| i.encoding);
         let mut buf = vec![0; (self.bytes - at).min((SAMPLE + 4) as u64) as usize];
