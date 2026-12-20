@@ -103,7 +103,7 @@ fn worker(
         }
         // A coalesced wake may precede the actual request it consumes.
         let started = received.max(req.sent);
-        let result = (|| {
+        let opened = (|| {
             if file.is_none() {
                 let before = Instant::now();
                 let opened = if probe {
@@ -118,11 +118,17 @@ fn worker(
                     before.elapsed().as_micros()
                 ));
             }
+            Ok::<_, stratapad_core::FixtureError>(())
+        })();
+        let Some(result) = read_unless_closed(&requests, || {
+            opened?;
             let src = file.as_mut().expect("opened above");
             let (lines, fraction) =
                 src.viewport(&mut position, req.seek, req.delta, req.rows, req.width)?;
             Ok::<_, stratapad_core::FixtureError>((src.bytes(), lines, fraction))
-        })();
+        }) else {
+            break;
+        };
         let finished = Instant::now();
         // A single pending callback takes the newest completed viewport.
         let frame = (req, started, finished, result, position);
@@ -152,6 +158,9 @@ fn worker(
             ui.set_horizontal(long);
             match result {
                 Ok((bytes, lines, fraction)) => {
+                    if !ui.get_read_error().is_empty() {
+                        ui.set_read_error(SharedString::default());
+                    }
                     ui.set_fraction(fraction);
                     let mode = if long {
                         "長行  ·  水平捲動"
@@ -199,7 +208,7 @@ fn worker(
                     ui.set_fraction(0.);
                     ui.set_lines(ModelRc::default());
                     ui.set_label("無法讀取測試檔".into());
-                    ui.set_status(format!("{e}   ·   請核對測試檔，從專案根目錄重新開啟").into());
+                    ui.set_read_error(e.to_string().into());
                 }
             }
         };
@@ -207,6 +216,12 @@ fn worker(
             break;
         }
     }
+}
+
+fn read_unless_closed<T>(requests: &Mutex<Request>, read: impl FnOnce() -> T) -> Option<T> {
+    // Opening may have blocked while the window closed. Never hold the lock across I/O.
+    let closed = requests.lock().expect("request mutex").closed;
+    (!closed).then(read)
 }
 
 fn arm_exit_deadline(limit: std::time::Duration) {
@@ -325,7 +340,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         req.sent = Instant::now();
         drop(req);
         if let Err(mpsc::TrySendError::Disconnected(_)) = wake {
-            ui.set_status("讀取程序已結束".into());
+            ui.set_read_error("讀取程序已結束".into());
         }
     };
     let scroll = submit.clone();
@@ -423,6 +438,19 @@ fn refresh(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_during_open_skips_the_viewport_read() {
+        let requests = Mutex::new(Request::initial(Instant::now()));
+        let (tx, _rx) = mpsc::sync_channel(1);
+        assert!(requests.lock().unwrap().take_pending().is_some());
+        assert_eq!(read_unless_closed(&requests, || 1), Some(1));
+        stop_reads(&requests, &tx);
+        assert_eq!(
+            read_unless_closed(&requests, || panic!("unexpected read")),
+            None
+        );
+    }
 
     #[test]
     fn closing_cancels_pending_reads_before_quit() {

@@ -15,6 +15,7 @@ slint::slint! {
         in property <bool> measuring;
         in property <string> label: "載入中…";
         in property <string> status;
+        in property <string> read-error;
         in property <[string]> lines;
         in property <bool> horizontal;
         in-out property <bool> about;
@@ -187,11 +188,19 @@ slint::slint! {
                     }
                 }
             }
+            if root.read-error != "": Text {
+                text: root.read-error;
+                wrap: char-wrap;
+                color: #9f281e;
+                font-size: 14px;
+                horizontal-stretch: 1;
+            }
             Rectangle {
                 height: 34px; background: #f3f6f8;
                 Text {
                     x: 14px; width: parent.width - 148px; vertical-alignment: center;
-                    text: root.typing ? "輸入測試  ·  點選文字區移動輸入位置    |    已確定 " + root.count-cells(proxy.text) + " 欄    |    不寫回檔案" : root.status;
+                    text: root.read-error != "" ? "讀取失敗  ·  請核對測試檔，從專案根目錄重新開啟" :
+                          root.typing ? "輸入測試  ·  點選文字區移動輸入位置    |    已確定 " + root.count-cells(proxy.text) + " 欄    |    不寫回檔案" : root.status;
                     font-size: 13px; color: #125f59; overflow: elide;
                 }
                 Text {
