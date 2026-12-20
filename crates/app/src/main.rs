@@ -173,6 +173,17 @@ fn worker(
     }
 }
 
+fn benchmark_timeout(limit: std::time::Duration) {
+    // A stalled device can outlive the event loop and block the worker join.
+    // Only the read-only benchmark has a hard process deadline.
+    std::thread::spawn(move || {
+        use std::io::Write;
+        std::thread::sleep(limit);
+        let _ = writeln!(std::io::stderr(), "incomplete scroll run: timeout");
+        std::process::exit(124);
+    });
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
     let mut ci = false;
@@ -186,16 +197,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Err("Usage: stratapad [--ci] [--bench]".into());
         }
     }
+    if probe {
+        benchmark_timeout(std::time::Duration::from_secs(30));
+    }
     let ui = Pad::new()?;
     ui.set_measuring(probe);
-    if probe {
-        slint::Timer::single_shot(std::time::Duration::from_secs(30), || {
-            eprintln!("incomplete scroll run: timeout");
-            if let Err(e) = slint::quit_event_loop() {
-                eprintln!("{e}");
-            }
-        });
-    }
     ui.set_mono(platform::mono().into());
     ui.on_count_cells(|s| columns(s.as_str()) as i32);
     ui.on_input_preview(input_preview);
@@ -341,6 +347,31 @@ fn refresh(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn benchmark_deadline_covers_worker_join() {
+        use std::{process::Command, thread, time::Duration};
+        const CHILD: &str = "STRATAPAD_TIMEOUT_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            benchmark_timeout(Duration::from_millis(100));
+            // Model blocking I/O after the event loop has stopped.
+            thread::spawn(|| thread::sleep(Duration::from_secs(2)))
+                .join()
+                .unwrap();
+            return;
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::benchmark_deadline_covers_worker_join",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(124));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("incomplete scroll run: timeout"));
+    }
 
     #[test]
     fn scroll_after_discarded_switch_updates_the_file_header() {
