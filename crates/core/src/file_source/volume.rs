@@ -202,8 +202,13 @@ fn find_disk<'a>(
             Err(e) => last_error = Some(e),
         }
     }
-    Err(last_error
-        .unwrap_or_else(|| io::Error::other(format!("no interface for disk {number}")).into()))
+    match last_error {
+        Some(source) => Err(FixtureError::DiskLookup {
+            number,
+            source: Box::new(source),
+        }),
+        None => Err(io::Error::other(format!("no interface for disk {number}")).into()),
+    }
 }
 
 fn check_policy(name: &[u16]) -> Result<(), FixtureError> {
@@ -344,7 +349,17 @@ fn missing_unrelated_device_does_not_veto_the_target() {
         .is_ok()
     );
     let e = find_disk(candidates.into_iter(), 8, identify, |_| unreachable!()).unwrap_err();
-    assert!(e.to_string().contains("detached A"));
+    let message = e.to_string();
+    assert!(message.contains("disk 8"), "{message}");
+    assert!(message.contains("detached A"), "{message}");
+    let e = find_disk(
+        [fixed.as_slice()].into_iter(),
+        8,
+        identify,
+        |_| unreachable!(),
+    )
+    .unwrap_err();
+    assert!(e.to_string().contains("disk 8"), "{e}");
     assert!(
         find_disk(candidates.into_iter(), 7, identify, |_| validate_policy(
             2, 1, 0

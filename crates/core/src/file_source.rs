@@ -12,6 +12,12 @@ const ROW_BYTES: usize = 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FixtureError {
+    #[error("cannot identify disk {number}, last interface error: {source}")]
+    DiskLookup {
+        number: u32,
+        #[source]
+        source: Box<FixtureError>,
+    },
     #[error("{operation} {path}: {source}")]
     Access {
         operation: &'static str,
