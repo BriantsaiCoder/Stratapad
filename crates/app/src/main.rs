@@ -275,18 +275,8 @@ fn display(ui: &Pad, req: &Request, frame: Frame) {
         )
         .into(),
     );
+    ui.set_position(frame.position(req.view, req.follow).into());
     ui.set_progress(frame.progress.into());
-    ui.set_position(if req.follow {
-        "檔尾".into()
-    } else {
-        format!(
-            "行 {}   欄 {}    {:.1}%",
-            frame.top,
-            frame.left + 1,
-            frame.fraction * 100.
-        )
-        .into()
-    });
     let numbers: Vec<_> = (0..frame.page.rows.len())
         .map(|i| {
             if req.follow {

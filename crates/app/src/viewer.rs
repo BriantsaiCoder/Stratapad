@@ -76,6 +76,31 @@ pub struct Frame {
     pub log: bool,
 }
 
+impl Frame {
+    pub fn position(&self, view: Viewport, follow: bool) -> String {
+        if follow {
+            return "檔尾".into();
+        }
+        if self.page.columns > view.width && self.page.rows.len() <= 1 {
+            let progress = 100. * self.left as f64 / (self.page.columns - view.width) as f64;
+            return format!(
+                "行 {}   欄 {}   水平 {progress:.1}%",
+                self.top,
+                self.left + 1
+            );
+        }
+        if self.total.is_none() {
+            return format!("行 {}   欄 {}", self.top, self.left + 1);
+        }
+        format!(
+            "行 {}   欄 {}    {:.1}%",
+            self.top,
+            self.left + 1,
+            self.fraction * 100.
+        )
+    }
+}
+
 impl Document {
     pub fn open(path: &Path, label: Option<&str>, wake: SyncSender<()>) -> io::Result<Self> {
         let watch = Watch::new(path, wake);
@@ -249,6 +274,32 @@ mod tests {
             assert_eq!(seek(1., lines, rows), travel + 1);
             assert_eq!(seek(0.5, lines, rows), 1 + travel.div_ceil(2));
         }
+    }
+
+    #[test]
+    fn final_horizontal_screen_reports_its_own_position() {
+        let path = std::env::temp_dir().join(format!("stratapad-line-{}.log", std::process::id()));
+        fs::File::create_new(&path)
+            .unwrap()
+            .write_all(&[b'A'; 100])
+            .unwrap();
+        let (tx, _) = std::sync::mpsc::sync_channel(1);
+        let mut doc = Document::open(&path, None, tx).unwrap();
+        let view = Viewport {
+            top: 1,
+            left: 90,
+            rows: 10,
+            width: 10,
+        };
+        let flag = AtomicBool::new(false);
+        let end = doc.frame(view, None, false, false, &flag).unwrap();
+        assert_eq!(end.position(view, false), "行 1   欄 91   水平 100.0%");
+        assert_eq!(end.fraction, 0.);
+        let paused = doc.frame(view, None, false, true, &flag).unwrap();
+        assert!(!paused.indexing);
+        assert_eq!(paused.page.rows, ["AAAAAAAAAA"]);
+        drop(doc);
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
