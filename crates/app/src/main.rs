@@ -33,16 +33,23 @@ struct Request {
     revision: i32,
 }
 
+fn header_changed(reset: bool, current: &str, next: Fixture) -> bool {
+    // A newer scroll can supersede the first result of a file switch.
+    reset || !current.starts_with(next.name())
+}
+
 fn worker(
     window: slint::Weak<Pad>,
     requests: Arc<Mutex<Request>>,
     rx: mpsc::Receiver<()>,
     ci: bool,
+    probe: bool,
 ) {
     let mut file = None;
     let mut position = 0;
     let mut revision = 0;
     while rx.recv().is_ok() {
+        let received = Instant::now();
         let req = {
             let mut pending = requests.lock().expect("request mutex");
             let r = *pending;
@@ -59,20 +66,28 @@ fn worker(
             file = None;
             position = 0;
         }
-        let started = Instant::now();
+        // A coalesced wake may precede the actual request it consumes.
+        let started = received.max(req.sent);
         let result = (|| {
             if file.is_none() {
                 let before = Instant::now();
-                file = Some(FileSource::open(req.fixture, ci)?);
+                file = Some(if probe {
+                    FileSource::open_benchmark(req.fixture, ci)?
+                } else {
+                    FileSource::open(req.fixture, ci)?
+                });
                 eprintln!(
-                    "{} map_sample_us={}",
+                    "{} open_sample_us={}",
                     req.fixture.name(),
                     before.elapsed().as_micros()
                 );
             }
-            let src = file.as_ref().expect("opened above");
-            let (lines, fraction) =
-                src.viewport(&mut position, req.seek, req.delta, req.rows, req.width)?;
+            let src = file.as_mut().expect("opened above");
+            let (lines, fraction) = src
+                .viewport(&mut position, req.seek, req.delta, req.rows, req.width)
+                .map_err(|e| {
+                    std::io::Error::new(e.kind(), format!("read {}: {e}", req.fixture.name()))
+                })?;
             Ok::<_, std::io::Error>((src.bytes(), lines, fraction))
         })();
         let finished = Instant::now();
@@ -92,7 +107,7 @@ fn worker(
                     } else {
                         "唯讀  ·  滾輪或 Page Up / Down 捲動"
                     };
-                    if req.reset || ui.get_lines().row_count() == 0 {
+                    if header_changed(req.reset, &ui.get_label(), req.fixture) {
                         let size = if bytes < 1048576 {
                             format!("{:.1} KiB", bytes as f64 / 1024.)
                         } else {
@@ -189,7 +204,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }));
     let inbox = pending.clone();
     let handle = ui.as_weak();
-    let thread = std::thread::spawn(move || worker(handle, inbox, rx, ci));
+    let thread = std::thread::spawn(move || worker(handle, inbox, rx, ci, probe));
     let handle = ui.as_weak();
     let submit = move |fixture: Option<Fixture>, seek: Option<f32>, delta: i32| {
         let entered = Instant::now();
@@ -211,10 +226,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         req.rows = ui.get_rows().max(1) as usize;
         req.width = ui.get_cols().max(1) as usize;
         req.revision = req.revision.wrapping_add(1);
+        // A queued wake-up will also pick up a newer pending request.
+        let wake = tx.try_send(());
         req.sent = Instant::now();
         drop(req);
-        // A queued wake-up will also pick up a newer pending request.
-        if let Err(mpsc::TrySendError::Disconnected(_)) = tx.try_send(()) {
+        if let Err(mpsc::TrySendError::Disconnected(_)) = wake {
             ui.set_status("讀取程序已結束".into());
         }
     };
@@ -310,6 +326,20 @@ fn refresh(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scroll_after_discarded_switch_updates_the_file_header() {
+        assert!(header_changed(
+            false,
+            "big.log    1024.0 MiB",
+            Fixture::Mixed
+        ));
+        assert!(!header_changed(
+            false,
+            "mixed.log    6.7 KiB",
+            Fixture::Mixed
+        ));
+    }
 
     #[test]
     fn preedit_follows_the_utf8_caret_and_cancels_without_changing_text() {

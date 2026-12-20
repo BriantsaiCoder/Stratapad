@@ -1,5 +1,9 @@
 use memmap2::Mmap;
-use std::{fs::File, io, path::Path};
+use std::{
+    fs::File,
+    io::{self, Read, Seek, SeekFrom},
+    path::Path,
+};
 
 const SAMPLE: usize = 64 * 1024;
 const ROW_BYTES: usize = 1024;
@@ -22,14 +26,23 @@ impl Fixture {
 }
 
 pub struct FileSource {
-    map: Mmap,
+    map: Option<Mmap>,
     file: File,
+    len: usize,
     long: bool,
 }
 
 impl FileSource {
-    /// M0 only. Run in a trusted local test workspace with no external writers.
     pub fn open(fixture: Fixture, ci: bool) -> io::Result<Self> {
+        Self::open_fixture(fixture, ci, false)
+    }
+
+    /// Explicit M0 benchmark only, on isolated local fixtures created by xtask.
+    pub fn open_benchmark(fixture: Fixture, ci: bool) -> io::Result<Self> {
+        Self::open_fixture(fixture, ci, true)
+    }
+
+    fn open_fixture(fixture: Fixture, ci: bool, benchmark: bool) -> io::Result<Self> {
         let dir = if ci { "testdata/ci" } else { "testdata/local" };
         // Run standalone cross-compiled tests from crates/core, just like Cargo.
         let path = if cfg!(test) {
@@ -38,63 +51,130 @@ impl FileSource {
             Path::new(dir).to_owned()
         }
         .join(fixture.name());
+        Self::load(&path, fixture, benchmark)
+            .map_err(|e| io::Error::new(e.kind(), format!("open {}: {e}", path.display())))
+    }
+
+    fn load(path: &Path, fixture: Fixture, benchmark: bool) -> io::Result<Self> {
         if !path.symlink_metadata()?.is_file() {
             return Err(io::Error::other("expected a regular fixture"));
         }
-        let file = File::open(path)?;
-        file.try_lock_shared().map_err(io::Error::other)?;
-        // SAFETY: Only immutable, locally generated M0 fixtures are mapped.
-        // xtask uses create_new, never rewrites the file, and we retain its lock.
-        // External mutation is excluded by the controlled test setup, not by
-        // the advisory lock or length check. Never use this for arbitrary paths.
-        let map = unsafe { Mmap::map(&file)? };
-        let sample = &map[..map.len().min(SAMPLE)];
+        let mut options = File::options();
+        options.read(true);
+        let mut file = if benchmark {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                use std::path::{Component, Prefix};
+                let local = path.canonicalize()?;
+                if !matches!(local.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+                {
+                    return Err(io::Error::other("benchmark requires a local drive"));
+                }
+                options.share_mode(1).open(local)? // FILE_SHARE_READ only
+            }
+            #[cfg(not(windows))]
+            options.open(path)?
+        } else {
+            options.open(path)?
+        };
+        let len = usize::try_from(file.metadata()?.len()).map_err(io::Error::other)?;
+        let map = if benchmark && cfg!(windows) {
+            file.try_lock_shared()
+                .map_err(|e| io::Error::other(format!("lock: {e}")))?;
+            // SAFETY: Only the isolated Windows benchmark maps generated fixtures.
+            // The retained read-only handle denies write/delete sharing, including
+            // conflicting existing writers. Drop the mapping before the handle.
+            Some(
+                unsafe { Mmap::map(&file) }
+                    .map_err(|e| io::Error::new(e.kind(), format!("map: {e}")))?,
+            )
+        } else {
+            None
+        };
+        let mut sample = vec![0; len.min(SAMPLE)];
+        file.read_exact(&mut sample)?;
         let long = !sample.contains(&b'\n');
-        if long != (fixture == Fixture::Long) || sample.contains(&0) {
+        if sample.is_empty() || long != (fixture == Fixture::Long) || sample.contains(&0) {
             return Err(io::Error::other("unexpected M0 fixture format"));
         }
-        Ok(Self { map, file, long })
+        Ok(Self {
+            map,
+            file,
+            len,
+            long,
+        })
     }
 
     pub fn bytes(&self) -> usize {
-        self.map.len()
+        self.len
     }
 
     pub fn viewport(
-        &self,
+        &mut self,
         offset: &mut usize,
         seek: Option<f32>,
         delta: i32,
         rows: usize,
         width: usize,
     ) -> io::Result<(Vec<String>, f32)> {
-        if self.file.metadata()?.len() != self.map.len() as u64 {
+        if self.file.metadata()?.len() != self.len as u64 {
             return Err(io::Error::other("fixture resized; close and reopen"));
         }
         let rows = rows.clamp(1, 120);
         let width = width.clamp(1, 512);
-        if let Some(fraction) = seek {
-            let byte = (self.bytes() as f64 * fraction.clamp(0., 1.) as f64) as usize;
-            *offset = if self.long {
-                byte
+        let byte = seek
+            .map_or(*offset, |p| {
+                (self.len as f64 * p.clamp(0., 1.) as f64) as usize
+            })
+            .min(self.len);
+        let mut buf;
+        // Include enough context for reverse scroll, seek alignment and EOF clamping.
+        let step = delta.clamp(-256, 256);
+        let (start, data) = if let Some(map) = &self.map {
+            (0, &map[..])
+        } else {
+            let (back, ahead) = if self.long {
+                (
+                    width + step.unsigned_abs() as usize,
+                    width + step.unsigned_abs() as usize,
+                )
             } else {
-                row_start(&self.map, byte)?
+                (
+                    (rows + 2 + (-step).max(0) as usize) * ROW_BYTES,
+                    (rows + 2 + step.max(0) as usize) * ROW_BYTES,
+                )
             };
+            let start = byte.saturating_sub(back);
+            let end = byte.saturating_add(ahead).min(self.len);
+            buf = vec![0; end - start];
+            self.file.seek(SeekFrom::Start(start as u64))?;
+            self.file.read_exact(&mut buf)?;
+            (start, &buf[..])
+        };
+        let mut pos = byte - start;
+        if seek.is_some() && !self.long {
+            pos = row_start(data, pos)?;
         }
-        let mut lines = view(&self.map, self.long, offset, delta, rows, width)?;
-        let mut limit = self.bytes();
+        let mut lines = view(data, self.long, &mut pos, step, rows, width)?;
+        let mut limit = self.len;
         if self.long {
             limit = limit.saturating_sub(width);
-        } else if limit.saturating_sub(*offset) <= rows * ROW_BYTES {
+        } else if start + data.len() == self.len
+            && limit.saturating_sub(start + pos) <= rows * ROW_BYTES
+        {
             // Only consult the last page when the viewport is near EOF.
+            let mut last = data.len();
             for _ in 0..rows {
-                limit = row_start(&self.map, limit.saturating_sub(1))?;
+                last = row_start(data, last.saturating_sub(1))?;
             }
-            if *offset > limit {
-                *offset = limit;
-                lines = view(&self.map, false, offset, 0, rows, width)?;
+            limit = start + last;
+            if pos > last {
+                pos = last;
+                lines = view(data, false, &mut pos, 0, rows, width)?;
             }
         }
+        *offset = start + pos;
         Ok((lines, *offset as f32 / limit.max(1) as f32))
     }
 }
@@ -202,7 +282,16 @@ mod tests {
     #[test]
     #[ignore = "requires cargo xtask gen-testdata --ci"]
     fn controlled_mapping() {
-        let source = FileSource::open(Fixture::Big, true).unwrap();
+        let mut source = FileSource::open_benchmark(Fixture::Big, true).unwrap();
+        #[cfg(windows)]
+        assert!(
+            File::options()
+                .write(true)
+                .open("../../testdata/ci/big.log")
+                .is_err()
+        );
+        let mut ordinary = FileSource::open(Fixture::Big, true).unwrap();
+        assert!(ordinary.map.is_none());
         assert!(source.bytes() >= 64 * 1024 * 1024);
         let mut offset = 0;
         let (rows, _) = source.viewport(&mut offset, None, 2, 20, 100).unwrap();
@@ -215,8 +304,16 @@ mod tests {
             assert_eq!(lines.len(), 20);
             assert!((actual - requested).abs() < 0.0001);
             assert!(lines[0][..9].parse::<usize>().is_ok());
+            let mut other = 0;
+            assert_eq!(
+                ordinary
+                    .viewport(&mut other, Some(requested), 0, 20, 100)
+                    .unwrap(),
+                (lines, actual)
+            );
+            assert_eq!(offset, other);
         }
-        let long = FileSource::open(Fixture::Long, true).unwrap();
+        let mut long = FileSource::open(Fixture::Long, true).unwrap();
         let (lines, end) = long.viewport(&mut offset, Some(1.), 0, 20, 100).unwrap();
         assert_eq!(end, 1.);
         assert_eq!(lines[0].len(), 100);

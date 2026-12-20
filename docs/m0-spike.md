@@ -2,7 +2,13 @@
 
 2026-12-20 · **驗收未完成，停在 M0**。依 [SPEC 的停止條件](SPEC.md#M0-執行清單與停止條件)，經授權採用方案 A，分開驗證程式處理、UI 工作及顯示流暢度。依 D03，所有里程碑只驗 Windows。使用 Windows 11 ARM64 虛擬機，無須複驗 Mac。未啟動 M1，未切換 GUI 方案。
 
-## Windows 驗收現況
+## 合併前複驗
+
+M0 是私有開發基準，效能驗收仍未通過。一般啟動使用有界分段讀取。Windows 的 `--bench` 才對隔離的本機固定語料使用 mmap，持有拒絕共用寫入與刪除的檔案控制代碼。請勿在遠端磁碟或有其他寫入者的目錄跑基準。新產生器先寫同層暫存目錄，完成後整批改名，目的目錄已存在時拒絕執行。
+
+Windows 客體的 11 項測試通過。修正切檔後的過期標頭及送件、取件計時，詳見[複驗結果](bench.md#M0-合併前複驗)。冷啟動至可見空白視窗仍待測，預繪及第一頁內容回呼皆無法證明該項通過。先前的閒置 CPU 和 IME 紀錄只對應當時版本。
+
+## 前輪 Windows 驗收現況
 
 **本輪四組試作全部撤回。** 仍使用 Slint 1.19.1、FemtoVG OpenGL、垂直同步及原工具列快取。軟體版首屏降至約 39 ms，繪製超過 2 ms 的比例卻從 19.17% 增至 60.33%。配合螢幕節奏後超支率增至 99.67%。調整原版啟動順序和狀態列、略過隱藏視窗預繪也未同時達標。詳見[本輪交錯測試](bench.md#M0-Windows-首屏與捲動複驗)及[原版驗收清單和畫面](checklists/m0.md)。原版仍只在視窗大於螢幕時自動最大化，手動還原後仍可能超出桌面。
 
@@ -49,7 +55,7 @@ VMPal Windows 11 24H2 ARM64，60 Hz。Mac 交叉建置，客體一般權限執�
 
 - 1 GiB、2×、120 Hz，原排程與三種調整共 40 輪。取樣顯示主執行緒 753/942 筆位於 OpenGL flushBuffer，等待涵蓋在下一次派送前。最有希望的 1 週期方案反序重跑後，長間隔由原版 273/1,500 增至 814/1,500，請求至繪製 P95 由 1.377 增至 9.415 ms。三種調整均已撤回，保留主動要求重繪，僅在量測模式增列原生倍率與視窗像素。取樣造成另一次診斷有 2 幀處理 ≥ 16 ms，該輪 exit 1。
 - Instruments Display 以程序和 Frame 標籤辨識合成畫面，依 VSync 核對螢幕。排除兩輪各自的首筆啟動畫面，60 Hz 的 171 個間隔中 3 次達 1.5 個週期，120 Hz 為 246/254。兩者中位數均約 16.67 ms，P95 分別為 16.67 與 33.33 ms。120 Hz 多數每兩個週期才更新。各錄一次，不能從合成記錄推算精確硬體漏幀數。詳見[量測條件與限制](bench.md#instruments-呈現證據)。
-- 兩台螢幕皆原生 2×，六組測試的 25 行、111 欄不變，逐幀核對首行。1×、1.5× 為模擬。實拖 2× 捲軸並滾動至 50.2%，確認第 8,316,853 行。切換混合字型後，看見 A中B、重音字、Emoji、綠色輸入列與已確定 0 欄。詳見[注音驗收步驟](checklists/m0.md#mac-中文輸入法手動驗收)。
+- 兩台螢幕皆原生 2×，六組測試的 25 行、111 欄不變，逐幀核對首行。1×、1.5× 為模擬。實拖 2× 捲軸並滾動至 50.2%，確認第 8,316,853 行。切換混合字型後，看見 A中B、重音字、Emoji、綠色輸入列與已確定 0 欄。詳見[注音驗收步驟](checklists/m0.md)。
 - 1 GiB 捲動及靜置的程序 footprint 各 352.8、120.3 MiB，其中圖形各 308.7、91.6 MiB。映射區私有髒頁與換出估算各 29.3、27.0 MiB。未建索引。詳見[採樣定義](bench.md#記憶體與閒置)。
 - 當時建議的 Metal 路徑比較已補測，結果見上方最新結論。
 
@@ -87,4 +93,4 @@ Mac 強制 1× 實測「ㄓㄨㄥ」由 x 約 20 開始，游標從前版與字�
 - 本機 macOS 執行 `cargo fmt --check`、release build、workspace Clippy（所有 targets、警告視為錯誤）、workspace test（含需合成檔的測試），最終均 exit 0，9 項測試通過。計時回歸測試先重現 7 ms 工作被計成 25 ms 的問題，預覽測試先重現組字出現在 B 後面，兩者修正後皆通過。初次編譯的 Slint 屬性與巨集 lint 衝突已修正。GUI 使用 deny，僅 Slint 產生的程式碼可在內部放寬。手寫 mmap unsafe 只在 core 的 file_source。
 - OSS01 核對 [SPDX MIT](https://spdx.org/licenses/MIT.html) 並加入 LICENSE，權利人暫用 Stratapad contributors，公開前須確認。Slint 依 D01 選 Royalty-free，Mac 已從「說明 → 關於 Stratapad」確認 AboutSlint、版本 1.19.1 與連結可見。未隨附第三方字型。
 - OSS02、OSS03、OSS13 核對 crates.io 來源與版本，鎖定 slint 1.19.1、memmap2 0.9.12、unicode-width 0.2.3、unicode-segmentation 1.14.0。隔離預檢解析 518 個第三方版本。以 cargo-deny 0.22.3 檢查授權、RustSec 公告及來源。曾使用不支援的 --disable-fetch，改用 `cargo deny --locked --offline check licenses advisories sources` 搭配已更新的資料庫，三項通過。診斷沿用既有 Slint 的 `unstable-winit-030` 功能以定位及核對螢幕。Cargo.lock 僅增加既有 winit 後端的相依關係，未增加套件。該介面不保證跨版穩定。未完成正式發行查核。
-- GitHub Actions 設定 Windows 建置與測試，Linux 核心測試及獨立依賴檢查。未建立遠端、未執行託管 CI、未發行。若要復原先前桌面 CI，將 desktop 的 runs-on 還原為 windows-latest 與 macos-latest 的矩陣，無遠端部署需回復。
+- 新增 GitHub Actions，包含 Windows 建置與測試、Linux 核心測試及依賴檢查。私人儲存庫的 [364ece4 分支 CI](https://github.com/BriantsaiCoder/Stratapad/actions/runs/50630617314) 三項均通過。這是修正前的紀錄。基準 cddb3cc 尚無 workflow，回復至基準會移除新增的 CI。

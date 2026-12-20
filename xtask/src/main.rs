@@ -110,7 +110,39 @@ fn main() -> io::Result<()> {
         "\n"
     };
     let dir = Path::new(if ci { "testdata/ci" } else { "testdata/local" });
-    fs::create_dir_all(dir)?;
+    publish(dir, |staging| write_fixtures(staging, ci, eol)).and_then(|stats| {
+        writeln!(
+            io::stdout().lock(),
+            "{}  {stats:?}  changed_rows={}",
+            dir.display(),
+            stats.rows - stats.removed + stats.inserted
+        )
+    })
+}
+
+fn publish(dir: &Path, write: impl FnOnce(&Path) -> io::Result<Stats>) -> io::Result<Stats> {
+    if dir.try_exists()? {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            dir.display().to_string(),
+        ));
+    }
+    fs::create_dir_all(dir.parent().expect("fixture directory has a parent"))?;
+    let staging = dir.with_extension(format!("staging-{}", std::process::id()));
+    fs::create_dir(&staging)?;
+    let result = write(&staging).and_then(|stats| {
+        fs::rename(&staging, dir)?;
+        Ok(stats)
+    });
+    if result.is_err()
+        && let Err(e) = fs::remove_dir_all(&staging)
+    {
+        eprintln!("cleanup {}: {e}", staging.display());
+    }
+    result
+}
+
+fn write_fixtures(dir: &Path, ci: bool, eol: &str) -> io::Result<Stats> {
     let size = if ci { 64 } else { 1024 };
     let stats = generate(
         output(dir, "big.log")?,
@@ -132,17 +164,35 @@ fn main() -> io::Result<()> {
         )?;
     }
     mixed.flush()?;
-    writeln!(
-        io::stdout().lock(),
-        "{}  {stats:?}  changed_rows={}",
-        dir.display(),
-        stats.rows - stats.removed + stats.inserted
-    )
+    if dir.join("big.log").metadata()?.len() != stats.bytes as u64
+        || long.get_ref().metadata()?.len() != (100 * MIB) as u64
+        || dir.join("changed.log").metadata()?.len() == 0
+        || mixed.get_ref().metadata()?.len() == 0
+    {
+        return Err(io::Error::other("incomplete fixture set"));
+    }
+    Ok(stats)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn failed_generation_never_publishes_partial_files() {
+        let dir = std::env::temp_dir().join(format!("stratapad-fixtures-{}", std::process::id()));
+        let failure = publish(&dir, |tmp| {
+            output(tmp, "big.log")?.write_all(b"incomplete")?;
+            Err(io::Error::other("write failed"))
+        });
+        assert_eq!(failure.unwrap_err().to_string(), "write failed");
+        assert!(!dir.exists());
+        publish(&dir, |_| Ok(Stats::default())).unwrap();
+        assert_eq!(
+            publish(&dir, |_| unreachable!()).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        fs::remove_dir(&dir).unwrap();
+    }
     #[test]
     fn deterministic_crlf_and_real_edits() {
         let mut a = Vec::new();
