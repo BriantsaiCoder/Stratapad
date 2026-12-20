@@ -40,4 +40,4 @@ mod tests {
 }
 
 mod document;
-pub use document::{Eol, FileSource, LineIndex};
+pub use document::{Eol, FileSource, IndexJob, LineIndex};

@@ -4,7 +4,12 @@ use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom},
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, SyncSender, sync_channel},
+    },
+    thread,
 };
 
 const SAMPLE: usize = 64 * 1024;
@@ -47,10 +52,56 @@ const BLOCK: usize = 256 * 1024;
 pub struct LineIndex {
     source: Arc<FileSource>,
     checkpoints: Vec<u64>,
+    pub encoding: &'static Encoding,
+    pub long_line: bool,
     pub lines: u64,
     pub eol: Option<Eol>,
 }
 
+/// Progress is best effort. A busy reader cannot stall indexing.
+pub struct IndexJob {
+    cancel: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<io::Result<LineIndex>>>,
+    pub progress: Receiver<u64>,
+}
+
+fn cancelled() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "index cancelled or superseded")
+}
+
+impl IndexJob {
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+    pub fn is_finished(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_none_or(thread::JoinHandle::is_finished)
+    }
+    /// Each open has its own identity, including reopens of the same path.
+    pub fn finish(mut self, current: &Arc<FileSource>) -> io::Result<LineIndex> {
+        let result = self
+            .worker
+            .take()
+            .unwrap()
+            .join()
+            .map_err(|_| io::Error::other("index worker failed"))??;
+        if self.cancel.load(Ordering::Relaxed) || !Arc::ptr_eq(&result.source, current) {
+            return Err(cancelled());
+        }
+        current.check()?;
+        Ok(result)
+    }
+}
+
+impl Drop for IndexJob {
+    fn drop(&mut self) {
+        self.cancel();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
 impl LineIndex {
     /// One-based logical line to absolute byte position, excluding the BOM.
     pub fn offset(&self, line: u64) -> io::Result<u64> {
@@ -67,19 +118,33 @@ impl LineIndex {
             return Ok(start);
         }
         let mut found = None;
-        self.source.scan(start, |pos, _| {
-            remaining -= 1;
-            if remaining == 0 {
-                found = Some(pos);
-            }
-            remaining != 0
-        })?;
+        self.source.scan(
+            start,
+            |_, data| Ok(data.len()),
+            |pos, _| {
+                remaining -= 1;
+                if remaining == 0 {
+                    found = Some(pos);
+                }
+                remaining != 0
+            },
+        )?;
         self.source.check()?;
         found.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "line no longer present"))
     }
 }
 
+fn binary_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "binary content; text indexing disabled",
+    )
+}
+
 impl FileSource {
+    fn wide(&self) -> bool {
+        self.encoding == encoding_rs::UTF_16LE || self.encoding == encoding_rs::UTF_16BE
+    }
     fn check(&self) -> io::Result<()> {
         let file = self
             .file
@@ -113,19 +178,71 @@ impl FileSource {
         file.read_exact(data)?;
         self.validate(&file)
     }
-    pub fn index(self: &Arc<Self>) -> io::Result<LineIndex> {
+    pub fn start_index(self: &Arc<Self>) -> io::Result<IndexJob> {
+        if self.binary {
+            return Err(binary_error());
+        }
+        let (tx, progress) = sync_channel(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let source = self.clone();
+        let worker = thread::Builder::new().spawn(move || source.index(&flag, &tx))?;
+        Ok(IndexJob {
+            cancel,
+            worker: Some(worker),
+            progress,
+        })
+    }
+    fn index(
+        self: &Arc<Self>,
+        cancel: &AtomicBool,
+        progress: &SyncSender<u64>,
+    ) -> io::Result<LineIndex> {
         let start = self.bom as u64;
         let mut checkpoints = vec![start];
         let mut lines = 1u64;
         let mut counts = [0u64; 3];
-        self.scan(start, |offset, eol| {
-            counts[eol as usize] += 1;
-            if lines.is_multiple_of(STEP) {
-                checkpoints.push(offset);
-            }
-            lines += 1;
-            true
-        })?;
+        let mut encoding = self.encoding;
+        let mut last = start;
+        let mut long_line = false;
+        let unit = if self.wide() { 2 } else { 1 };
+        self.scan(
+            start,
+            |at, data| {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(cancelled());
+                }
+                let _ = progress.try_send(at);
+                if !self.wide() && memchr::memchr(0, data).is_some() {
+                    return Err(binary_error());
+                }
+                if self.bom == 0 && encoding == UTF_8 {
+                    let valid = Encoding::utf8_valid_up_to(data);
+                    if valid < data.len() {
+                        // Reread up to three trailing bytes with the next block.
+                        let pos = at + valid as u64;
+                        if data.len() - valid < 4 && at + (data.len() as u64) < self.bytes {
+                            return Ok(valid);
+                        }
+                        let mut sample = vec![0; (self.bytes - pos).min(SAMPLE as u64) as usize];
+                        self.read_at(pos, &mut sample)?;
+                        encoding = detect(&sample, pos + sample.len() as u64 == self.bytes);
+                    }
+                }
+                Ok(data.len())
+            },
+            |offset, eol| {
+                let ending = if eol == Eol::CrLf { 2 * unit } else { unit };
+                long_line |= offset - last - ending >= SAMPLE as u64;
+                last = offset;
+                counts[eol as usize] += 1;
+                if lines.is_multiple_of(STEP) {
+                    checkpoints.push(offset);
+                }
+                lines += 1;
+                true
+            },
+        )?;
         self.check()?;
         let eol = [Eol::Cr, Eol::Lf, Eol::CrLf]
             .into_iter()
@@ -134,6 +251,8 @@ impl FileSource {
         Ok(LineIndex {
             source: self.clone(),
             checkpoints,
+            encoding,
+            long_line: long_line || self.bytes - last >= SAMPLE as u64,
             lines,
             eol,
         })
@@ -141,8 +260,13 @@ impl FileSource {
 
     // A pending CR is paired only with an immediately adjacent LF, even
     // across block boundaries. UTF-16 always starts on a code unit boundary.
-    fn scan(&self, mut start: u64, mut emit: impl FnMut(u64, Eol) -> bool) -> io::Result<()> {
-        let wide = self.encoding == encoding_rs::UTF_16LE || self.encoding == encoding_rs::UTF_16BE;
+    fn scan(
+        &self,
+        mut start: u64,
+        mut block: impl FnMut(u64, &[u8]) -> io::Result<usize>,
+        mut emit: impl FnMut(u64, Eol) -> bool,
+    ) -> io::Result<()> {
+        let wide = self.wide();
         let step = if wide { 2 } else { 1 };
         let mut pending = None;
         let mut buf = vec![0; (self.bytes - start).min(BLOCK as u64) as usize];
@@ -150,6 +274,8 @@ impl FileSource {
             let n = (self.bytes - start).min(buf.len() as u64) as usize;
             let data = &mut buf[..n];
             self.read_at(start, data)?;
+            let n = block(start, data)?;
+            let data = &data[..n];
             let mut hit = |at: u64, cr: bool| {
                 if let Some(prev) = pending.take() {
                     if !cr && prev == at {
@@ -173,6 +299,9 @@ impl FileSource {
                     } else {
                         u16::from_be_bytes(*pair)
                     };
+                    if unit == 0 {
+                        return Err(binary_error());
+                    }
                     if matches!(unit, 10 | 13) && !hit(start + i as u64 * 2, unit == 13) {
                         return Ok(());
                     }
@@ -392,7 +521,7 @@ mod tests {
             }
             sample(&data, |p| {
                 let doc = FileSource::open(p).unwrap();
-                let idx = doc.index().unwrap();
+                let idx = doc.start_index().unwrap().finish(&doc).unwrap();
                 assert_eq!(idx.lines, offsets.len() as u64);
                 assert_eq!(idx.eol, Some(Eol::CrLf));
                 for n in [1, 2, 3, 4, 999, 1000, 1001, 1002, 1999, 2000, 2001, 2017] {
@@ -407,7 +536,7 @@ mod tests {
     fn truncation_invalidates_exact_checkpoints_and_new_scans() {
         sample(&b"abc\r".repeat(1000), |path| {
             let doc = FileSource::open(path).unwrap();
-            let idx = doc.index().unwrap();
+            let idx = doc.start_index().unwrap().finish(&doc).unwrap();
             assert_eq!(idx.offset(1001).unwrap(), 4000);
             fs::File::options()
                 .write(true)
@@ -416,7 +545,7 @@ mod tests {
                 .set_len(2)
                 .unwrap();
             assert!(idx.offset(1001).is_err());
-            assert!(doc.index().is_err());
+            assert!(doc.start_index().unwrap().finish(&doc).is_err());
             assert_eq!(FileSource::open(path).unwrap().preview, "ab");
         });
     }
@@ -432,12 +561,64 @@ mod tests {
         ] {
             sample(data, |p| {
                 let doc = FileSource::open(p).unwrap();
-                let idx = doc.index().unwrap();
+                let idx = doc.start_index().unwrap().finish(&doc).unwrap();
                 assert_eq!(idx.lines as usize, offsets.len());
                 for (i, want) in offsets.iter().enumerate() {
                     assert_eq!(idx.offset(i as u64 + 1).unwrap(), *want);
                 }
             });
         }
+    }
+
+    #[test]
+    fn cancelled_or_superseded_indexes_are_never_published() {
+        sample(&vec![b'x'; 2 * BLOCK + 1], |p| {
+            let doc = FileSource::open(p).unwrap();
+            let job = doc.start_index().unwrap();
+            job.cancel();
+            assert_eq!(
+                job.finish(&doc).err().unwrap().kind(),
+                io::ErrorKind::Interrupted
+            );
+            let other = FileSource::open(p).unwrap();
+            assert!(doc.start_index().unwrap().finish(&other).is_err());
+            assert_eq!(doc.start_index().unwrap().finish(&doc).unwrap().lines, 1);
+        });
+    }
+
+    #[test]
+    fn background_scan_confirms_late_content_without_moving_preview() {
+        let mut data = b"a\n".repeat(SAMPLE);
+        data.resize(BLOCK - 1, b'x');
+        for text in [
+            "中文跨段測試",
+            "這是一份繁體中文測試文件，編輯器可以正確閱讀資料。",
+        ] {
+            let (bytes, want) = if text.starts_with('中') {
+                (text.as_bytes().to_vec(), UTF_8)
+            } else {
+                (
+                    encoding_rs::BIG5.encode(text).0.into_owned(),
+                    encoding_rs::BIG5,
+                )
+            };
+            let mut file = data.clone();
+            file.extend(bytes);
+            sample(&file, |p| {
+                let doc = FileSource::open(p).unwrap();
+                assert_eq!(doc.encoding, UTF_8);
+                let job = doc.start_index().unwrap();
+                assert!(job.progress.recv().unwrap() <= doc.bytes);
+                let idx = job.finish(&doc).unwrap();
+                assert!(idx.long_line);
+                assert_eq!(idx.encoding, want);
+                assert!(doc.preview.starts_with("a\n"));
+            });
+        }
+        data.push(0);
+        sample(&data, |p| {
+            let doc = FileSource::open(p).unwrap();
+            assert!(doc.start_index().unwrap().finish(&doc).is_err());
+        });
     }
 }
