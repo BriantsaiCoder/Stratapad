@@ -224,6 +224,7 @@ fn read_cancel(mut reader: impl Read, mut buf: &mut [u8], cancel: &AtomicBool) -
         }
         match reader.read(buf) {
             Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(_) if cancel.load(Ordering::Relaxed) => return Err(cancelled()),
             Ok(n) => buf = &mut buf[n..],
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
@@ -304,6 +305,11 @@ impl FileSource {
         self.validate(&file)
     }
     pub fn start_index(self: &Arc<Self>) -> io::Result<IndexJob> {
+        // A known binary is unsupported even when all slots are busy.
+        // Recheck under the reservation in case another job just confirmed it.
+        if self.binary() {
+            return Err(binary_error());
+        }
         let slot = Reservation::acquire(self)?;
         if self.binary() {
             return Err(binary_error());
@@ -579,6 +585,9 @@ mod tests {
         // thread count. Individual cases still run real concurrent jobs.
         static CASE: Mutex<()> = Mutex::new(());
         let _case = CASE.lock().unwrap_or_else(|e| e.into_inner());
+        with_file(data, check);
+    }
+    fn with_file(data: &[u8], check: impl FnOnce(&Path)) {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(
             "stratapad-{}-{}-{}.LOG",
@@ -933,14 +942,14 @@ mod tests {
                 Ok(1)
             }
         }
-        for interrupted in [true, false] {
+        for (interrupted, size) in [(true, 2), (false, 2), (false, 1)] {
             let cancel = AtomicBool::new(false);
             let reader = Short {
                 cancel: &cancel,
                 interrupted,
             };
             assert_eq!(
-                read_cancel(reader, &mut [0; 2], &cancel)
+                read_cancel(reader, &mut [0; 2][..size], &cancel)
                     .unwrap_err()
                     .kind(),
                 io::ErrorKind::Interrupted
@@ -956,6 +965,13 @@ mod tests {
                 docs[8].start_index().err().unwrap().kind(),
                 io::ErrorKind::WouldBlock
             );
+            with_file(b"x\0y", |path| {
+                let binary = FileSource::open(path).unwrap();
+                assert_eq!(
+                    binary.start_index().err().unwrap().kind(),
+                    io::ErrorKind::Unsupported
+                );
+            });
             jobs.pop().unwrap().finish(&docs[7]).unwrap();
             docs[8].start_index().unwrap().finish(&docs[8]).unwrap();
             for (job, doc) in jobs.into_iter().zip(&docs) {
