@@ -154,6 +154,18 @@ slint::slint! {
                         width: 2px; background: #11685f;
                     }
                 }
+                // Keep errors outside the vertical layout. Changing the row
+                // count here would cause another read of the failing viewport.
+                if root.read-error != "": Text {
+                    x: 14px;
+                    y: root.typing && proxy.y < parent.height / 2 ? parent.height / 2 : 0px;
+                    width: parent.width - 48px; height: parent.height / 2 - 20px;
+                    text: root.read-error;
+                    wrap: char-wrap;
+                    vertical-alignment: center;
+                    color: #9f281e;
+                    font-size: 14px;
+                }
                 track := Rectangle {
                     x: root.horizontal ? 0px : parent.width - self.width;
                     y: root.horizontal ? parent.height - self.height : 0px;
@@ -187,13 +199,6 @@ slint::slint! {
                         }
                     }
                 }
-            }
-            if root.read-error != "": Text {
-                text: root.read-error;
-                wrap: char-wrap;
-                color: #9f281e;
-                font-size: 14px;
-                horizontal-stretch: 1;
             }
             Rectangle {
                 height: 34px; background: #f3f6f8;
