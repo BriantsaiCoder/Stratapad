@@ -114,7 +114,7 @@ fn main() -> io::Result<()> {
         writeln!(
             io::stdout().lock(),
             "{}  {stats:?}  changed_rows={}",
-            dir.join("fixtures").display(),
+            dir.display(),
             stats.rows - stats.removed + stats.inserted
         )
     })
@@ -130,27 +130,29 @@ fn publish(dir: &Path, write: impl FnOnce(&Path) -> io::Result<Stats>) -> io::Re
     let parent = dir.parent().expect("fixture directory has a parent");
     fs::create_dir_all(parent)
         .map_err(|e| io::Error::new(e.kind(), format!("create {}: {e}", parent.display())))?;
-    let staging = dir.with_extension(format!("staging-{}", std::process::id()));
-    fs::create_dir(&staging).map_err(|e| {
-        io::Error::new(
-            e.kind(),
-            format!("create staging {}: {e}", staging.display()),
-        )
-    })?;
-    let result = write(&staging).and_then(|stats| {
-        // rename alone can replace a concurrently created empty directory.
-        fs::create_dir(dir)
-            .map_err(|e| io::Error::new(e.kind(), format!("claim {}: {e}", dir.display())))?;
-        let dest = dir.join("fixtures");
-        if let Err(e) = fs::rename(&staging, &dest) {
-            if let Err(cleanup) = fs::remove_dir(dir) {
-                eprintln!("cleanup {}: {cleanup}", dir.display());
+    // Never reuse or remove a staging directory left by a previous process.
+    let mut staging = dir.with_extension(format!("staging-{}", std::process::id()));
+    for attempt in 1.. {
+        match fs::create_dir(&staging) {
+            Ok(()) => break,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < 100 => {
+                staging = dir.with_extension(format!("staging-{}-{attempt}", std::process::id()));
             }
-            return Err(io::Error::new(
-                e.kind(),
-                format!("publish {} to {}: {e}", staging.display(), dest.display()),
-            ));
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("create staging {}: {e}", staging.display()),
+                ));
+            }
         }
+    }
+    let result = write(&staging).and_then(|stats| {
+        stratapad_core::publish_fixture_dir(&staging, dir).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("publish {} to {}: {e}", staging.display(), dir.display()),
+            )
+        })?;
         Ok(stats)
     });
     if result.is_err()
@@ -197,6 +199,22 @@ fn write_fixtures(dir: &Path, ci: bool, eol: &str) -> io::Result<Stats> {
 mod tests {
     use super::*;
     #[test]
+    fn interrupted_staging_does_not_block_retry() {
+        let dir = std::env::temp_dir().join(format!("stratapad-retry-{}", std::process::id()));
+        let stale = dir.with_extension(format!("staging-{}", std::process::id()));
+        fs::create_dir(&stale).unwrap();
+        let result = publish(&dir, |stage| {
+            assert!(!dir.exists());
+            output(stage, "big.log")?.write_all(b"complete")?;
+            Ok(Stats::default())
+        });
+        fs::remove_dir(&stale).unwrap();
+        result.unwrap();
+        assert_eq!(dir.join("big.log").metadata().unwrap().len(), 8);
+        fs::remove_file(dir.join("big.log")).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+    #[test]
     fn publish_fails_if_another_creator_claims_the_destination() {
         let dir = std::env::temp_dir().join(format!("stratapad-race-{}", std::process::id()));
         let result = publish(&dir, |_| {
@@ -222,7 +240,6 @@ mod tests {
             publish(&dir, |_| unreachable!()).unwrap_err().kind(),
             io::ErrorKind::AlreadyExists
         );
-        fs::remove_dir(dir.join("fixtures")).unwrap();
         fs::remove_dir(&dir).unwrap();
     }
     #[test]

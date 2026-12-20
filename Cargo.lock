@@ -3833,6 +3833,9 @@ version = "0.1.0"
 [[package]]
 name = "stratapad-xtask"
 version = "0.1.0"
+dependencies = [
+ "stratapad-core",
+]
 
 [[package]]
 name = "strict-num"

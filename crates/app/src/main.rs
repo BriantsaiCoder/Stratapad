@@ -77,7 +77,7 @@ fn worker(
                 } else {
                     FileSource::open(req.fixture, ci)
                 };
-                file = Some(opened.map_err(|e| format!("open {}: {e}", req.fixture.name()))?);
+                file = Some(opened?);
                 eprintln!(
                     "{} open_sample_us={}",
                     req.fixture.name(),
@@ -85,10 +85,9 @@ fn worker(
                 );
             }
             let src = file.as_mut().expect("opened above");
-            let (lines, fraction) = src
-                .viewport(&mut position, req.seek, req.delta, req.rows, req.width)
-                .map_err(|e| format!("read {}: {e}", req.fixture.name()))?;
-            Ok::<_, String>((src.bytes(), lines, fraction))
+            let (lines, fraction) =
+                src.viewport(&mut position, req.seek, req.delta, req.rows, req.width)?;
+            Ok::<_, stratapad_core::FixtureError>((src.bytes(), lines, fraction))
         })();
         let finished = Instant::now();
         // A single pending callback takes the newest completed viewport.

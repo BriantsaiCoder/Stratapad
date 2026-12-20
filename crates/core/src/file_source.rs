@@ -1,4 +1,6 @@
 use memmap2::Mmap;
+mod publish;
+pub use publish::publish_fixture_dir;
 use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom},
@@ -10,6 +12,19 @@ const ROW_BYTES: usize = 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FixtureError {
+    #[error("{operation} {path}: {source}")]
+    Access {
+        operation: &'static str,
+        path: PathBuf,
+        #[source]
+        source: Box<FixtureError>,
+    },
+    #[error("invalid UTF-8 at byte {offset}: {source}")]
+    Utf8 {
+        offset: usize,
+        #[source]
+        source: std::str::Utf8Error,
+    },
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error("benchmark requires a fixed local volume")]
@@ -20,9 +35,33 @@ pub enum FixtureError {
     Resized,
 }
 
+impl FixtureError {
+    fn at(self, operation: &'static str, path: &Path) -> Self {
+        Self::Access {
+            operation,
+            path: path.to_owned(),
+            source: Box::new(self),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn check_hotplug(info: [u8; 8], returned: u32) -> Result<(), FixtureError> {
+    // STORAGE_HOTPLUG_INFO: Size, MediaRemovable, MediaHotplug, DeviceHotplug,
+    // WriteCacheEnableOverride. Reject unknown versions and incomplete replies.
+    if returned != 8 || info[..7] != [8, 0, 0, 0, 0, 0, 0] {
+        return Err(FixtureError::UnsupportedVolume);
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 fn require_fixed_volume(file: &File) -> Result<(), FixtureError> {
-    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle};
+    use std::{
+        ffi::{OsString, c_void},
+        ptr::null_mut,
+    };
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetFinalPathNameByHandleW(
@@ -32,6 +71,16 @@ fn require_fixed_volume(file: &File) -> Result<(), FixtureError> {
             flags: u32,
         ) -> u32;
         fn GetDriveTypeW(root: *const u16) -> u32;
+        fn DeviceIoControl(
+            handle: *mut c_void,
+            code: u32,
+            input: *mut c_void,
+            input_size: u32,
+            output: *mut c_void,
+            output_size: u32,
+            returned: *mut u32,
+            overlapped: *mut c_void,
+        ) -> i32;
     }
     const VOLUME_NAME_GUID: u32 = 1;
     const DRIVE_FIXED: u32 = 3;
@@ -61,7 +110,31 @@ fn require_fixed_volume(file: &File) -> Result<(), FixtureError> {
     if unsafe { GetDriveTypeW(path.as_ptr()) } != DRIVE_FIXED {
         return Err(FixtureError::UnsupportedVolume);
     }
-    Ok(())
+    // Query the same volume by GUID, without the final slash or data access.
+    let volume = File::options()
+        .access_mode(0)
+        .open(OsString::from_wide(&path[..end - 1]))?;
+    const IOCTL_STORAGE_GET_HOTPLUG_INFO: u32 = 2_952_212;
+    let mut info = [0u8; 8];
+    let mut returned = 0;
+    // SAFETY: The volume is open synchronously. Both output buffers are live,
+    // the byte count matches info, and this query has no input buffer.
+    let ok = unsafe {
+        DeviceIoControl(
+            volume.as_raw_handle(),
+            IOCTL_STORAGE_GET_HOTPLUG_INFO,
+            null_mut(),
+            0,
+            info.as_mut_ptr().cast(),
+            info.len() as u32,
+            &mut returned,
+            null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    check_hotplug(info, returned)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -82,6 +155,7 @@ impl Fixture {
 }
 
 pub struct FileSource {
+    path: PathBuf,
     map: Option<Mmap>,
     file: File,
     len: usize,
@@ -108,10 +182,17 @@ impl FileSource {
         };
         // Keep the original M0 trial data readable without regenerating 1 GiB.
         let batch = path.join("fixtures");
-        Ok(if batch.try_exists()? { batch } else { path }.join(fixture.name()))
+        let nested = batch
+            .try_exists()
+            .map_err(|e| io::Error::new(e.kind(), format!("locate {}: {e}", batch.display())))?;
+        Ok(if nested { batch } else { path }.join(fixture.name()))
     }
 
     fn load(path: &Path, fixture: Fixture, benchmark: bool) -> Result<Self, FixtureError> {
+        Self::open_file(path, fixture, benchmark).map_err(|e| e.at("open", path))
+    }
+
+    fn open_file(path: &Path, fixture: Fixture, benchmark: bool) -> Result<Self, FixtureError> {
         if !path.symlink_metadata()?.is_file() {
             return Err(FixtureError::Format("expected a regular file"));
         }
@@ -130,7 +211,11 @@ impl FileSource {
         } else {
             options.open(path)?
         };
-        let len = usize::try_from(file.metadata()?.len()).map_err(io::Error::other)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(FixtureError::Format("opened handle is not a regular file"));
+        }
+        let len = usize::try_from(metadata.len()).map_err(io::Error::other)?;
         let map = if benchmark && cfg!(windows) {
             file.try_lock_shared()
                 .map_err(|e| io::Error::other(format!("lock: {e}")))?;
@@ -151,6 +236,7 @@ impl FileSource {
             return Err(FixtureError::Format("unexpected sample"));
         }
         Ok(Self {
+            path: path.to_owned(),
             map,
             file,
             len,
@@ -163,6 +249,18 @@ impl FileSource {
     }
 
     pub fn viewport(
+        &mut self,
+        offset: &mut usize,
+        seek: Option<f32>,
+        delta: i32,
+        rows: usize,
+        width: usize,
+    ) -> Result<(Vec<String>, f32), FixtureError> {
+        self.read_viewport(offset, seek, delta, rows, width)
+            .map_err(|e| e.at("read", &self.path))
+    }
+
+    fn read_viewport(
         &mut self,
         offset: &mut usize,
         seek: Option<f32>,
@@ -208,7 +306,7 @@ impl FileSource {
         if seek.is_some() && !self.long {
             pos = row_start(data, pos)?;
         }
-        let mut lines = view(data, self.long, &mut pos, step, rows, width)?;
+        let mut lines = view(data, self.long, &mut pos, step, rows, width, start)?;
         let mut limit = self.len;
         if self.long {
             limit = limit.saturating_sub(width);
@@ -223,7 +321,7 @@ impl FileSource {
             limit = start + last;
             if pos > last {
                 pos = last;
-                lines = view(data, false, &mut pos, 0, rows, width)?;
+                lines = view(data, false, &mut pos, 0, rows, width, start)?;
             }
         }
         *offset = start + pos;
@@ -250,6 +348,7 @@ fn view(
     delta: i32,
     rows: usize,
     width: usize,
+    base: usize,
 ) -> Result<Vec<String>, FixtureError> {
     if long {
         *offset = offset
@@ -288,7 +387,10 @@ fn view(
     while pos < data.len() && result.len() < rows {
         let end = next(pos)?;
         let line = std::str::from_utf8(&data[pos..end])
-            .map_err(|_| FixtureError::Format("invalid UTF-8"))?
+            .map_err(|source| FixtureError::Utf8 {
+                offset: base + pos + source.valid_up_to(),
+                source,
+            })?
             .trim_end_matches(['\r', '\n']);
         result.push(if line.contains('\t') {
             super::expand_tabs(line)
@@ -304,29 +406,65 @@ fn view(
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn only_known_non_removable_devices_can_be_mapped() {
+        let fixed = [8, 0, 0, 0, 0, 0, 0, 1];
+        assert!(check_hotplug(fixed, 8).is_ok());
+        assert!(check_hotplug(fixed, 7).is_err());
+        for flag in [0, 4, 5, 6] {
+            let mut info = fixed;
+            info[flag] = 1;
+            assert!(check_hotplug(info, 8).is_err());
+        }
+    }
+
+    #[test]
+    fn errors_identify_the_file_and_bad_utf8_offset() {
+        let path = std::env::temp_dir().join(format!("stratapad-input-{}.log", std::process::id()));
+        let missing = FileSource::load(&path, Fixture::Big, false).err().unwrap();
+        assert!(
+            missing.to_string().contains(&path.display().to_string()),
+            "{missing}"
+        );
+        let mut f = File::create_new(&path).unwrap();
+        std::io::Write::write_all(&mut f, b"ok\nx\xff\n").unwrap();
+        drop(f);
+        let mut src = FileSource::load(&path, Fixture::Big, false).unwrap();
+        let error = src.viewport(&mut 0, None, 0, 5, 80).unwrap_err();
+        drop(src);
+        std::fs::remove_file(&path).unwrap();
+        assert!(error.to_string().contains(&path.display().to_string()));
+        assert!(error.to_string().contains("byte 4"), "{error}");
+        assert!(matches!(
+            view(b"x\xff\n", false, &mut 0, 0, 1, 10, 8192),
+            Err(FixtureError::Utf8 { offset: 8193, .. })
+        ));
+    }
+
     #[test]
     fn forward_backward_and_edges() {
         let mut pos = 0;
         let data = "a\r\n晶圓\r\nc".as_bytes();
-        assert_eq!(view(data, false, &mut pos, 1, 1, 10).unwrap(), ["晶圓"]);
-        assert_eq!(view(data, false, &mut pos, 99, 2, 10).unwrap(), ["c"]);
+        assert_eq!(view(data, false, &mut pos, 1, 1, 10, 0).unwrap(), ["晶圓"]);
+        assert_eq!(view(data, false, &mut pos, 99, 2, 10, 0).unwrap(), ["c"]);
         assert_eq!(
-            view(data, false, &mut pos, -1, 2, 10).unwrap(),
+            view(data, false, &mut pos, -1, 2, 10, 0).unwrap(),
             ["晶圓", "c"]
         );
-        assert_eq!(view(data, false, &mut pos, -20, 1, 10).unwrap(), ["a"]);
-        assert!(view(&[b'x'; 2048], false, &mut pos, 0, 2, 10).is_err());
+        assert_eq!(view(data, false, &mut pos, -20, 1, 10, 0).unwrap(), ["a"]);
+        assert!(view(&[b'x'; 2048], false, &mut pos, 0, 2, 10, 0).is_err());
     }
 
     #[test]
     fn long_row_is_sliced_before_decoding() {
         let mut pos = 0;
         assert_eq!(
-            view(b"0123456789", true, &mut pos, 5000, 1, 4).unwrap(),
+            view(b"0123456789", true, &mut pos, 5000, 1, 4, 0).unwrap(),
             ["6789"]
         );
         assert_eq!(
-            view(b"0123456789", true, &mut pos, -1, 1, 4).unwrap(),
+            view(b"0123456789", true, &mut pos, -1, 1, 4, 0).unwrap(),
             ["5678"]
         );
     }
