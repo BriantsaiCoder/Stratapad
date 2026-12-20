@@ -207,17 +207,64 @@ fn check_disk(number: u32) -> Result<(), FixtureError> {
                 .map_err(|e| FixtureError::Io(e).at("open disk interface", path))?;
             let id = query::<3>(&device, IOCTL_STORAGE_GET_DEVICE_NUMBER)
                 .map_err(|e| FixtureError::Io(e).at("get disk number", path))?;
-            Ok((id[0] == FILE_DEVICE_DISK).then_some(id[1]))
+            Ok((id[0] == FILE_DEVICE_DISK).then_some((id[1], device)))
         },
-        check_policy,
+        |name, device| {
+            check_local_disk(&device)?;
+            check_policy(name)
+        },
     )
 }
 
-fn find_disk<'a>(
+fn check_local_disk(device: &File) -> Result<(), FixtureError> {
+    const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002d_1400;
+    // STORAGE_PROPERTY_QUERY: StorageDeviceProperty, PropertyStandardQuery, no parameters.
+    let mut input = [0u32; 3];
+    let mut descriptor = [0u32; 1024];
+    let mut returned = 0;
+    // SAFETY: The matched disk handle is synchronous. Both aligned buffers and
+    // the byte count remain valid for this call. No descriptor pointers escape.
+    let ok = unsafe {
+        DeviceIoControl(
+            device.as_raw_handle(),
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            input.as_mut_ptr().cast(),
+            size_of_val(&input) as u32,
+            descriptor.as_mut_ptr().cast(),
+            size_of_val(&descriptor) as u32,
+            &mut returned,
+            null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    // STORAGE_DEVICE_DESCRIPTOR: Version, Size and BusType at offsets 0, 4 and 28.
+    if descriptor[0] < 32
+        || descriptor[1] < descriptor[0]
+        || returned < descriptor[1]
+        || returned > size_of_val(&descriptor) as u32
+    {
+        return Err(io::Error::other("invalid storage device descriptor length").into());
+    }
+    check_bus(descriptor[7])
+}
+
+fn check_bus(bus: u32) -> Result<(), FixtureError> {
+    // Limit M0 to ATA, SATA and NVMe. Even fixed disks may be network-backed.
+    match bus {
+        3 | 11 | 17 => Ok(()),
+        _ => Err(FixtureError::VolumePolicy(format!(
+            "unsupported storage bus {bus}"
+        ))),
+    }
+}
+
+fn find_disk<'a, T>(
     candidates: impl Iterator<Item = &'a [u16]>,
     number: u32,
-    identify: impl Fn(&std::path::Path) -> Result<Option<u32>, FixtureError>,
-    verify: impl FnOnce(&[u16]) -> Result<(), FixtureError>,
+    identify: impl Fn(&Path) -> Result<Option<(u32, T)>, FixtureError>,
+    verify: impl FnOnce(&[u16], T) -> Result<(), FixtureError>,
 ) -> Result<(), FixtureError> {
     let mut last_error = None;
     for name in candidates {
@@ -228,9 +275,13 @@ fn find_disk<'a>(
         // An unrelated interface can disappear between enumeration and open.
         // Never continue past a policy failure on the matching device.
         match identify(&path) {
-            Ok(Some(id)) if id == number => {
-                return verify(name)
-                    .map_err(|e| e.at(format!("query removal policy for disk {number}"), &path));
+            Ok(Some((id, device))) if id == number => {
+                return verify(name, device).map_err(|e| {
+                    e.at(
+                        format!("check storage bus and removal policy for disk {number}"),
+                        &path,
+                    )
+                });
             }
             Ok(_) => {}
             Err(e) => last_error = Some(e),
@@ -407,6 +458,16 @@ fn only_explicit_storage_policies_count_as_refusals() {
 }
 
 #[test]
+fn benchmark_rejects_iscsi_and_unverified_transports() {
+    for bus in [0, 1, 6, 7, 9, 14, 15, 16, u32::MAX] {
+        assert!(check_bus(bus).unwrap_err().is_policy_refusal());
+    }
+    for bus in [3, 11, 17] {
+        check_bus(bus).unwrap();
+    }
+}
+
+#[test]
 fn enumeration_failure_reports_target_and_configret() {
     let message = interface_list_result(8, 26).unwrap_err().to_string();
     assert!(message.contains("disk 8"), "{message}");
@@ -421,8 +482,8 @@ fn matched_disk_keeps_number_and_policy_error() {
         find_disk(
             [name.as_slice()].into_iter(),
             8,
-            |_| Ok(Some(8)),
-            |_| Err(err),
+            |_| Ok(Some((8, ()))),
+            |_, _| Err(err),
         )
         .unwrap_err()
     };
@@ -449,16 +510,16 @@ fn missing_unrelated_device_does_not_veto_the_target() {
         if path == std::path::Path::new("A") {
             return Err(io::Error::other("detached A").into());
         }
-        Ok(Some(7))
+        Ok(Some((7, ())))
     };
     assert!(
-        find_disk(candidates.into_iter(), 7, identify, |name| {
+        find_disk(candidates.into_iter(), 7, identify, |name, _| {
             assert_eq!(name, fixed);
             Ok(())
         })
         .is_ok()
     );
-    let e = find_disk(candidates.into_iter(), 8, identify, |_| unreachable!()).unwrap_err();
+    let e = find_disk(candidates.into_iter(), 8, identify, |_, _| unreachable!()).unwrap_err();
     let message = e.to_string();
     assert!(message.contains("disk 8"), "{message}");
     assert!(message.contains("detached A"), "{message}");
@@ -470,12 +531,12 @@ fn missing_unrelated_device_does_not_veto_the_target() {
         [fixed.as_slice()].into_iter(),
         8,
         identify,
-        |_| unreachable!(),
+        |_, _| unreachable!(),
     )
     .unwrap_err();
     assert!(e.to_string().contains("disk 8"), "{e}");
     assert!(
-        find_disk(candidates.into_iter(), 7, identify, |_| validate_policy(
+        find_disk(candidates.into_iter(), 7, identify, |_, _| validate_policy(
             2, 1, 0
         ))
         .is_err()
