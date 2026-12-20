@@ -1,9 +1,9 @@
-//! M0 is restricted to the immutable UTF-8 fixtures produced by xtask.
+//! Shared document I/O and text metrics.
 #![deny(unsafe_code)]
 
 #[allow(unsafe_code)]
 mod file_source;
-pub use file_source::{FileSource, Fixture, FixtureError, publish_fixture_dir};
+pub use file_source::{Fixture, FixtureError, FixtureSource, publish_fixture_dir};
 
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -38,3 +38,6 @@ mod tests {
         assert_eq!(expand_tabs("中\tA\tB"), "中  A   B");
     }
 }
+
+mod document;
+pub use document::{Drive, Eol, FileSource, IndexJob, LineIndex};

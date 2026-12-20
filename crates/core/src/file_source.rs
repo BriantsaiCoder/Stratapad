@@ -63,6 +63,8 @@ impl FixtureError {
 
 #[cfg(windows)]
 mod volume;
+#[cfg(windows)]
+pub(crate) use volume::drive_hint;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Fixture {
@@ -81,7 +83,7 @@ impl Fixture {
     }
 }
 
-pub struct FileSource {
+pub struct FixtureSource {
     path: PathBuf,
     map: Option<Mmap>,
     file: File,
@@ -89,7 +91,7 @@ pub struct FileSource {
     long: bool,
 }
 
-impl FileSource {
+impl FixtureSource {
     pub fn open(fixture: Fixture, ci: bool) -> Result<Self, FixtureError> {
         Self::load(&Self::fixture_path(fixture, ci)?, fixture, false)
     }
@@ -374,7 +376,9 @@ mod tests {
     #[test]
     fn errors_identify_the_file_and_bad_utf8_offset() {
         let path = std::env::temp_dir().join(format!("stratapad-input-{}.log", std::process::id()));
-        let missing = FileSource::load(&path, Fixture::Big, false).err().unwrap();
+        let missing = FixtureSource::load(&path, Fixture::Big, false)
+            .err()
+            .unwrap();
         assert!(
             missing.to_string().contains(&path.display().to_string()),
             "{missing}"
@@ -382,7 +386,7 @@ mod tests {
         let mut f = File::create_new(&path).unwrap();
         std::io::Write::write_all(&mut f, b"ok\nx\xff\n").unwrap();
         drop(f);
-        let mut src = FileSource::load(&path, Fixture::Big, false).unwrap();
+        let mut src = FixtureSource::load(&path, Fixture::Big, false).unwrap();
         let error = src.viewport(&mut 0, None, 0, 5, 80).unwrap_err();
         drop(src);
         std::fs::remove_file(&path).unwrap();
@@ -424,14 +428,14 @@ mod tests {
     #[test]
     #[ignore = "requires cargo xtask gen-testdata --ci"]
     fn controlled_mapping() {
-        let mut ordinary = FileSource::open(Fixture::Big, true).unwrap();
+        let mut ordinary = FixtureSource::open(Fixture::Big, true).unwrap();
         assert!(ordinary.map.is_none());
         #[cfg(not(windows))]
-        let mut source = FileSource::open_benchmark(Fixture::Big, true).unwrap();
+        let mut source = FixtureSource::open_benchmark(Fixture::Big, true).unwrap();
         #[cfg(windows)]
         let mut source = match volume::require_fixed_volume(&ordinary.file, &ordinary.path) {
             Ok(()) => {
-                let mapped = FileSource::open_benchmark(Fixture::Big, true).unwrap();
+                let mapped = FixtureSource::open_benchmark(Fixture::Big, true).unwrap();
                 assert!(mapped.map.is_some());
                 assert!(File::options().write(true).open(&ordinary.path).is_err());
                 mapped
@@ -440,7 +444,7 @@ mod tests {
             // requires rejection there, even for a generated benchmark file.
             Err(policy) => {
                 assert!(policy.is_policy_refusal(), "{policy}");
-                let rejected = FileSource::open_benchmark(Fixture::Big, true)
+                let rejected = FixtureSource::open_benchmark(Fixture::Big, true)
                     .err()
                     .expect("a removable volume must not be mapped");
                 assert!(rejected.is_policy_refusal(), "{rejected}");
@@ -448,7 +452,7 @@ mod tests {
                     rejected.to_string(),
                     format!("open {}: {policy}", ordinary.path.display())
                 );
-                let bounded = FileSource::open(Fixture::Big, true).unwrap();
+                let bounded = FixtureSource::open(Fixture::Big, true).unwrap();
                 assert!(bounded.map.is_none());
                 bounded
             }
@@ -474,7 +478,7 @@ mod tests {
             );
             assert_eq!(offset, other);
         }
-        let mut long = FileSource::open(Fixture::Long, true).unwrap();
+        let mut long = FixtureSource::open(Fixture::Long, true).unwrap();
         let (lines, end) = long.viewport(&mut offset, Some(1.), 0, 20, 100).unwrap();
         assert_eq!(end, 1.);
         assert_eq!(lines[0].len(), 100);

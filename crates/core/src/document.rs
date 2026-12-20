@@ -1,0 +1,1025 @@
+use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
+use encoding_rs::{Encoding, UTF_8};
+use std::{
+    fs::File,
+    io::{self, Read, Seek, SeekFrom},
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc::{Receiver, SyncSender, sync_channel},
+    },
+    thread,
+};
+
+const SAMPLE: usize = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Drive {
+    Fixed,
+    Remote,
+    Other,
+    Unknown,
+}
+
+pub struct FileSource {
+    pub drive: Drive,
+    pub first_eol: Option<Eol>,
+    file: Mutex<File>,
+    modified: Option<std::time::SystemTime>,
+    pub preview: String,
+    encoding: &'static Encoding,
+    bom: usize,
+    bytes: u64,
+    binary: AtomicBool,
+    indexing: AtomicBool,
+    log: bool,
+    long: bool,
+    protected: bool,
+}
+
+fn detect(bytes: &[u8], eof: bool) -> &'static Encoding {
+    if std::str::from_utf8(bytes)
+        .err()
+        .is_none_or(|err| !eof && err.error_len().is_none())
+    {
+        return UTF_8;
+    }
+    let mut detector = EncodingDetector::new(Iso2022JpDetection::Deny);
+    detector.feed(bytes, eof);
+    detector.guess(Some(b"tw"), Utf8Detection::Deny)
+}
+
+#[derive(Debug, PartialEq, Eq, Copy, Clone)]
+pub enum Eol {
+    Cr,
+    Lf,
+    CrLf,
+}
+
+const STEP: u64 = 1000;
+const BLOCK: usize = 1024 * 1024;
+
+pub struct LineIndex {
+    source: Arc<FileSource>,
+    checkpoints: Vec<u64>,
+    // Additional (line, offset) pairs only for byte-heavy spans.
+    gaps: Vec<(u64, u64)>,
+    pub encoding: &'static Encoding,
+    pub long_line: bool,
+    lines: u64,
+    pub eol: Option<Eol>,
+}
+
+// Admission has no waiting queue. Keep the reservation until both the job
+// and its worker have gone away, even when the reader is stuck in the OS.
+static INDEX_JOBS: AtomicUsize = AtomicUsize::new(0);
+const MAX_JOBS: usize = 8;
+struct Reservation(Arc<FileSource>);
+
+impl Reservation {
+    fn acquire(source: &Arc<FileSource>) -> io::Result<Arc<Self>> {
+        let busy = || {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "index busy; retry after completion",
+            )
+        };
+        if source.indexing.swap(true, Ordering::AcqRel) {
+            return Err(busy());
+        }
+        if INDEX_JOBS
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < MAX_JOBS).then_some(n + 1)
+            })
+            .is_err()
+        {
+            source.indexing.store(false, Ordering::Release);
+            return Err(busy());
+        }
+        Ok(Arc::new(Self(source.clone())))
+    }
+}
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        INDEX_JOBS.fetch_sub(1, Ordering::Relaxed);
+        self.0.indexing.store(false, Ordering::Release);
+    }
+}
+
+/// Progress is best effort. A busy reader cannot stall indexing.
+pub struct IndexJob {
+    slot: Arc<Reservation>,
+    cancel: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<io::Result<LineIndex>>>,
+    pub progress: Receiver<u64>,
+}
+
+fn cancelled() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "index cancelled or superseded")
+}
+
+impl IndexJob {
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+    pub fn is_finished(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_none_or(thread::JoinHandle::is_finished)
+    }
+    /// Each open has its own identity, including reopens of the same path.
+    pub fn finish(mut self, current: &Arc<FileSource>) -> io::Result<LineIndex> {
+        if !Arc::ptr_eq(&self.slot.0, current) {
+            self.cancel();
+        }
+        let result = self.worker.take().unwrap().join();
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(cancelled());
+        }
+        let result = result.map_err(|_| io::Error::other("index worker failed"))?;
+        if let Err(error) = &result
+            && error.get_ref().is_some_and(|e| e.is::<BinaryContent>())
+        {
+            current.check()?;
+            current.binary.store(true, Ordering::Release);
+        } else if result.is_ok() {
+            current.check()?;
+        }
+        result
+    }
+}
+
+impl Drop for IndexJob {
+    fn drop(&mut self) {
+        self.cancel();
+        // Dropping the handle detaches the worker. It releases its slot on exit.
+    }
+}
+impl LineIndex {
+    pub fn lines(&self) -> u64 {
+        self.lines
+    }
+
+    /// One-based logical line to absolute byte position, excluding the BOM.
+    pub fn offset(&self, line: u64) -> io::Result<u64> {
+        if line == 0 || line > self.lines {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "line outside document",
+            ));
+        }
+        let mut start = self.checkpoints[((line - 1) / STEP) as usize];
+        let mut remaining = (line - 1) % STEP;
+        if let Some(&(number, pos)) =
+            self.gaps[..self.gaps.partition_point(|&(n, _)| n <= line)].last()
+            && pos > start
+        {
+            start = pos;
+            remaining = line - number;
+        }
+        if remaining == 0 {
+            self.source.check()?;
+            return Ok(start);
+        }
+        let mut found = None;
+        self.source.scan(
+            start,
+            SAMPLE,
+            &AtomicBool::new(false),
+            |_, data| Ok(data.len()),
+            |pos, _| {
+                remaining -= 1;
+                if remaining == 0 {
+                    found = Some(pos);
+                }
+                remaining != 0
+            },
+        )?;
+        self.source.check()?;
+        found.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "line no longer present"))
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("binary content; text indexing disabled")]
+struct BinaryContent;
+fn binary_error() -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, BinaryContent)
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("read at byte {start} ({bytes} bytes): {source}")]
+struct ReadError {
+    start: u64,
+    bytes: usize,
+    source: io::Error,
+}
+
+// read_exact retries Interrupted internally without observing cancellation.
+fn read_cancel(mut reader: impl Read, mut buf: &mut [u8], cancel: &AtomicBool) -> io::Result<()> {
+    while !buf.is_empty() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(cancelled());
+        }
+        match reader.read(buf) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(_) if cancel.load(Ordering::Relaxed) => return Err(cancelled()),
+            Ok(n) => buf = &mut buf[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+impl FileSource {
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+    pub fn bom(&self) -> usize {
+        self.bom
+    }
+    pub fn encoding(&self) -> &'static Encoding {
+        self.encoding
+    }
+    fn wide(&self) -> bool {
+        self.encoding == encoding_rs::UTF_16LE || self.encoding == encoding_rs::UTF_16BE
+    }
+    fn check(&self) -> io::Result<()> {
+        let file = self
+            .file
+            .lock()
+            .map_err(|_| io::Error::other("reader unavailable"))?;
+        self.validate(&file)
+    }
+    fn validate(&self, file: &File) -> io::Result<()> {
+        let meta = file.metadata()?;
+        if meta.len() != self.bytes || meta.modified().ok() != self.modified {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "file changed; reopen it",
+            ));
+        }
+        Ok(())
+    }
+    pub fn read_at(&self, start: u64, data: &mut [u8]) -> io::Result<()> {
+        self.read_block(start, data, &AtomicBool::new(false))
+    }
+    fn read_block(&self, start: u64, data: &mut [u8], cancel: &AtomicBool) -> io::Result<()> {
+        if data.len() > BLOCK || start > self.bytes || data.len() as u64 > self.bytes - start {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "range outside document or block limit",
+            ));
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(cancelled());
+        }
+        let mut file = self
+            .file
+            .lock()
+            .map_err(|_| io::Error::other("reader unavailable"))?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(cancelled());
+        }
+        self.validate(&file)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(cancelled());
+        }
+        file.seek(SeekFrom::Start(start))
+            .and_then(|_| read_cancel(&mut *file, data, cancel))
+            .map_err(|source| {
+                io::Error::new(
+                    source.kind(),
+                    ReadError {
+                        start,
+                        bytes: data.len(),
+                        source,
+                    },
+                )
+            })?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(cancelled());
+        }
+        self.validate(&file)
+    }
+    pub fn start_index(self: &Arc<Self>) -> io::Result<IndexJob> {
+        // A known binary is unsupported even when all slots are busy.
+        // Recheck under the reservation in case another job just confirmed it.
+        if self.binary() {
+            return Err(binary_error());
+        }
+        let slot = Reservation::acquire(self)?;
+        if self.binary() {
+            return Err(binary_error());
+        }
+        let (tx, progress) = sync_channel(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let worker_slot = slot.clone();
+        let worker = thread::Builder::new().spawn(move || worker_slot.0.index(&flag, &tx))?;
+        Ok(IndexJob {
+            slot,
+            cancel,
+            worker: Some(worker),
+            progress,
+        })
+    }
+    fn index(
+        self: &Arc<Self>,
+        cancel: &AtomicBool,
+        progress: &SyncSender<u64>,
+    ) -> io::Result<LineIndex> {
+        let start = self.bom as u64;
+        let mut checkpoints = vec![start];
+        let mut gaps = Vec::new();
+        let mut anchor = start;
+        let mut lines = 1u64;
+        let mut counts = [0u64; 3];
+        let mut encoding = self.encoding;
+        let mut last = start;
+        let mut long_line = false;
+        let unit = if self.wide() { 2 } else { 1 };
+        self.scan(
+            start,
+            BLOCK,
+            cancel,
+            |at, data| {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(cancelled());
+                }
+                let _ = progress.try_send(at);
+                if !self.wide() && memchr::memchr(0, data).is_some() {
+                    return Err(binary_error());
+                }
+                if self.bom == 0 && encoding == UTF_8 {
+                    let valid = Encoding::utf8_valid_up_to(data);
+                    if valid < data.len() {
+                        // Reread up to three trailing bytes with the next block.
+                        let pos = at + valid as u64;
+                        if data.len() - valid < 4 && at + (data.len() as u64) < self.bytes {
+                            return Ok(valid);
+                        }
+                        let mut sample = vec![0; (self.bytes - pos).min(SAMPLE as u64) as usize];
+                        self.read_block(pos, &mut sample, cancel)?;
+                        encoding = detect(&sample, pos + sample.len() as u64 == self.bytes);
+                    }
+                }
+                Ok(data.len())
+            },
+            |offset, eol| {
+                let ending = if eol == Eol::CrLf { 2 * unit } else { unit };
+                long_line |= offset - last - ending >= SAMPLE as u64;
+                last = offset;
+                counts[eol as usize] += 1;
+                if lines.is_multiple_of(STEP) {
+                    checkpoints.push(offset);
+                    anchor = offset;
+                } else if offset - anchor >= BLOCK as u64 {
+                    gaps.push((lines + 1, offset));
+                    anchor = offset;
+                }
+                lines += 1;
+                true
+            },
+        )?;
+        // finish validates the active snapshot once, before publication.
+        let eol = [Eol::Cr, Eol::Lf, Eol::CrLf]
+            .into_iter()
+            .filter(|kind| counts[*kind as usize] > 0)
+            .max_by_key(|kind| counts[*kind as usize]);
+        Ok(LineIndex {
+            source: self.clone(),
+            checkpoints,
+            gaps,
+            encoding,
+            long_line: long_line || self.bytes - last >= SAMPLE as u64,
+            lines,
+            eol,
+        })
+    }
+
+    // A pending CR is paired only with an immediately adjacent LF, even
+    // across block boundaries. UTF-16 always starts on a code unit boundary.
+    fn scan(
+        &self,
+        mut start: u64,
+        limit: usize,
+        cancel: &AtomicBool,
+        mut block: impl FnMut(u64, &[u8]) -> io::Result<usize>,
+        mut emit: impl FnMut(u64, Eol) -> bool,
+    ) -> io::Result<()> {
+        let wide = self.wide();
+        let step = if wide { 2 } else { 1 };
+        let mut pending = None;
+        let mut buf = vec![0; (self.bytes - start).min(limit as u64) as usize];
+        while start < self.bytes {
+            let n = (self.bytes - start).min(buf.len() as u64) as usize;
+            let data = &mut buf[..n];
+            self.read_block(start, data, cancel)?;
+            let n = block(start, data)?;
+            let data = &data[..n];
+            let mut hit = |at: u64, cr: bool| {
+                if let Some(prev) = pending.take() {
+                    if !cr && prev == at {
+                        return emit(at + step, Eol::CrLf);
+                    }
+                    if !emit(prev, Eol::Cr) {
+                        return false;
+                    }
+                }
+                if cr {
+                    pending = Some(at + step);
+                    true
+                } else {
+                    emit(at + step, Eol::Lf)
+                }
+            };
+            if wide {
+                for (i, pair) in data.as_chunks::<2>().0.iter().enumerate() {
+                    let unit = if self.encoding == encoding_rs::UTF_16LE {
+                        u16::from_le_bytes(*pair)
+                    } else {
+                        u16::from_be_bytes(*pair)
+                    };
+                    if unit == 0 {
+                        return Err(binary_error());
+                    }
+                    if matches!(unit, 10 | 13) && !hit(start + i as u64 * 2, unit == 13) {
+                        return Ok(());
+                    }
+                }
+            } else {
+                for i in memchr::memchr2_iter(b'\r', b'\n', data) {
+                    if !hit(start + i as u64, data[i] == b'\r') {
+                        return Ok(());
+                    }
+                }
+            }
+            start += n as u64;
+            if let Some(at) = pending
+                && at < start
+            {
+                pending = None;
+                if !emit(at, Eol::Cr) {
+                    return Ok(());
+                }
+            }
+        }
+        if let Some(at) = pending {
+            emit(at, Eol::Cr);
+        }
+        Ok(())
+    }
+    pub fn is_large(&self) -> bool {
+        self.bytes >= 100 * 1024 * 1024
+    }
+    pub fn read_only(&self) -> bool {
+        self.protected || self.binary() || self.bytes > 200 * 1024 * 1024
+    }
+    pub fn is_log(&self) -> bool {
+        self.log
+    }
+    pub fn binary(&self) -> bool {
+        self.binary.load(Ordering::Acquire)
+    }
+    pub fn long_line(&self) -> bool {
+        self.long
+    }
+    pub fn open(path: &Path) -> io::Result<Arc<Self>> {
+        if !path.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a regular file",
+            ));
+        }
+        let mut file = File::open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a regular file",
+            ));
+        }
+        let mut bytes = vec![0; metadata.len().min(SAMPLE as u64) as usize];
+        file.read_exact(&mut bytes).map_err(|source| {
+            io::Error::new(
+                source.kind(),
+                ReadError {
+                    start: 0,
+                    bytes: bytes.len(),
+                    source,
+                },
+            )
+        })?;
+        let eof = metadata.len() == bytes.len() as u64;
+        let (encoding, bom) = Encoding::for_bom(&bytes).unwrap_or_else(|| (detect(&bytes, eof), 0));
+        let mut decoder = encoding.new_decoder_without_bom_handling();
+        let mut preview =
+            String::with_capacity(decoder.max_utf8_buffer_length(bytes.len()).unwrap());
+        let (status, _, _) = decoder.decode_to_string(&bytes[bom..], &mut preview, eof);
+        debug_assert_eq!(status, encoding_rs::CoderResult::InputEmpty);
+        let binary = preview.contains('\0');
+        let log = path
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("log"))
+            || matches!(
+                path.file_name().and_then(|s| s.to_str()),
+                Some("syslog" | "messages")
+            )
+            || preview
+                .lines() // Removes LF and CRLF, leaving standalone CRs.
+                .flat_map(|line| line.split('\r'))
+                .take(8)
+                .filter(|s| {
+                    s.split_ascii_whitespace()
+                        .any(|w| matches!(w, "INFO" | "WARN" | "ERROR" | "DEBUG"))
+                })
+                .count()
+                >= 2;
+        let long = bytes.len() - bom == SAMPLE && !preview.contains(['\n', '\r']);
+        if binary {
+            preview = preview.replace('\0', "␀");
+        }
+        let doc = Arc::new(Self {
+            #[cfg(windows)]
+            drive: crate::file_source::drive_hint(path),
+            #[cfg(not(windows))]
+            drive: Drive::Unknown,
+            first_eol: preview
+                .find(['\r', '\n'])
+                .and_then(|at| match &preview.as_bytes()[at..] {
+                    [b'\r', b'\n', ..] => Some(Eol::CrLf),
+                    [b'\r'] if !eof => None,
+                    [b'\r', ..] => Some(Eol::Cr),
+                    _ => Some(Eol::Lf),
+                }),
+            file: Mutex::new(file),
+            modified: metadata.modified().ok(),
+            preview,
+            encoding,
+            bom,
+            bytes: metadata.len(),
+            binary: AtomicBool::new(binary),
+            indexing: AtomicBool::new(false),
+            log,
+            long,
+            protected: metadata.permissions().readonly(),
+        });
+        doc.check()?;
+        Ok(doc)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        fs,
+        io::Write,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    fn sample(data: &[u8], check: impl FnOnce(&Path)) {
+        // Keep process-wide admission tests independent of the test runner's
+        // thread count. Individual cases still run real concurrent jobs.
+        static CASE: Mutex<()> = Mutex::new(());
+        let _case = CASE.lock().unwrap_or_else(|e| e.into_inner());
+        with_file(data, "LOG", check);
+    }
+    fn with_file(data: &[u8], ext: &str, check: impl FnOnce(&Path)) {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "stratapad-{}-{}-{}.{ext}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::File::create_new(&path)
+            .unwrap()
+            .write_all(data)
+            .unwrap();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(&path)));
+        fs::remove_file(path).unwrap();
+        if let Err(error) = outcome {
+            std::panic::resume_unwind(error);
+        }
+    }
+
+    #[test]
+    fn preview_respects_bom_and_incomplete_characters() {
+        for data in [
+            b"\xef\xbb\xbf\xe4\xb8\xad".as_slice(),
+            b"\xff\xfe\x2d\x4e",
+            b"\xfe\xff\x4e\x2d",
+        ] {
+            sample(data, |p| {
+                assert_eq!(FileSource::open(p).unwrap().preview, "中")
+            });
+        }
+        let mut text = "a".repeat(65535);
+        text.push('中');
+        sample(text.as_bytes(), |p| {
+            assert_eq!(FileSource::open(p).unwrap().preview.len(), 65535)
+        });
+    }
+
+    #[test]
+    fn traditional_chinese_without_bom() {
+        let text = "這是一份繁體中文測試文件，編輯器可以正確閱讀資料。";
+        let (bytes, _, errors) = encoding_rs::BIG5.encode(text);
+        assert!(!errors);
+        sample(&bytes, |p| {
+            assert_eq!(FileSource::open(p).unwrap().preview, text)
+        });
+    }
+
+    #[test]
+    fn conservative_modes_use_independent_size_and_content_hints() {
+        sample(b"x\0y", |p| {
+            let doc = FileSource::open(p).unwrap();
+            assert!(doc.binary() && doc.read_only() && !doc.is_large());
+            assert_eq!(doc.preview, "x␀y");
+        });
+        sample(&[b'a'; 65536], |p| {
+            let doc = FileSource::open(p).unwrap();
+            assert!(doc.long_line() && doc.is_log());
+            assert!(!doc.binary() && !doc.read_only());
+        });
+        sample(b"", |p| {
+            let mut f = fs::File::options().write(true).open(p).unwrap();
+            f.write_all(&[b'b'; 65536]).unwrap();
+            for mb in [100, 200] {
+                for step in [-1i64, 0, 1] {
+                    let size = (mb * 1024 * 1024 + step) as u64;
+                    f.set_len(size).unwrap();
+                    let doc = FileSource::open(p).unwrap();
+                    assert_eq!(doc.is_large(), mb == 200 || step >= 0);
+                    assert_eq!(doc.read_only(), mb == 200 && step > 0);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn jump_matches_reference_across_blocks_and_sparse_checkpoints() {
+        for (bom, unit) in [
+            (b"".as_slice(), 1),
+            (b"\xef\xbb\xbf", 1),
+            (b"\xff\xfe", 2),
+            (b"\xfe\xff", 2),
+        ] {
+            let mut data = bom.to_vec();
+            let mut offsets = vec![bom.len() as u64];
+            for i in 0..2016 {
+                let text = if i == 0 {
+                    "x".repeat(BLOCK / unit - 1)
+                } else {
+                    format!("中😊\u{0a41}\u{410d}{i}")
+                };
+                let eol = match i % 4 {
+                    1 => "\r",
+                    2 => "\n",
+                    _ => "\r\n",
+                };
+                let row = text + eol;
+                if unit == 1 {
+                    data.extend_from_slice(row.as_bytes());
+                } else {
+                    data.extend(row.encode_utf16().flat_map(|u| {
+                        if bom[0] == 0xff {
+                            u.to_le_bytes()
+                        } else {
+                            u.to_be_bytes()
+                        }
+                    }));
+                }
+                offsets.push(data.len() as u64);
+            }
+            sample(&data, |p| {
+                let doc = FileSource::open(p).unwrap();
+                let idx = doc.start_index().unwrap().finish(&doc).unwrap();
+                assert_eq!(idx.lines, offsets.len() as u64);
+                assert_eq!(idx.eol, Some(Eol::CrLf));
+                for n in [1, 2, 3, 4, 999, 1000, 1001, 1002, 1999, 2000, 2001, 2017] {
+                    assert_eq!(idx.offset(n).unwrap(), offsets[n as usize - 1]);
+                }
+                assert!(idx.offset(0).is_err() && idx.offset(2018).is_err());
+            });
+        }
+    }
+
+    #[test]
+    fn truncation_invalidates_exact_checkpoints_and_new_scans() {
+        sample(&b"abc\r".repeat(1000), |path| {
+            let doc = FileSource::open(path).unwrap();
+            let idx = doc.start_index().unwrap().finish(&doc).unwrap();
+            assert_eq!(idx.offset(1001).unwrap(), 4000);
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_len(2)
+                .unwrap();
+            assert!(idx.offset(1001).is_err());
+            assert!(doc.start_index().unwrap().finish(&doc).is_err());
+            assert_eq!(FileSource::open(path).unwrap().preview, "ab");
+        });
+    }
+
+    #[test]
+    fn empty_bom_only_and_unterminated_rows() {
+        for (data, offsets) in [
+            (b"".as_slice(), vec![0]),
+            (b"\xff\xfe", vec![2]),
+            (b"\xef\xbb\xbf", vec![3]),
+            (b"a\r\nb\rc\nlast", vec![0, 3, 5, 7]),
+            (b"\r\r\n\n\r", vec![0, 1, 3, 4, 5]),
+        ] {
+            sample(data, |p| {
+                let doc = FileSource::open(p).unwrap();
+                let idx = doc.start_index().unwrap().finish(&doc).unwrap();
+                assert_eq!(idx.lines as usize, offsets.len());
+                for (i, want) in offsets.iter().enumerate() {
+                    assert_eq!(idx.offset(i as u64 + 1).unwrap(), *want);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn cancelled_or_superseded_indexes_are_never_published() {
+        sample(&vec![b'x'; 2 * BLOCK + 1], |p| {
+            let doc = FileSource::open(p).unwrap();
+            let job = doc.start_index().unwrap();
+            job.cancel();
+            assert_eq!(
+                job.finish(&doc).err().unwrap().kind(),
+                io::ErrorKind::Interrupted
+            );
+            let other = FileSource::open(p).unwrap();
+            assert!(doc.start_index().unwrap().finish(&other).is_err());
+            assert_eq!(doc.start_index().unwrap().finish(&doc).unwrap().lines, 1);
+        });
+    }
+
+    #[test]
+    fn background_scan_confirms_late_content_without_moving_preview() {
+        let mut data = b"a\n".repeat(SAMPLE);
+        data.resize(BLOCK - 1, b'x');
+        for text in [
+            "中文跨段測試",
+            "這是一份繁體中文測試文件，編輯器可以正確閱讀資料。",
+        ] {
+            let (bytes, want) = if text.starts_with('中') {
+                (text.as_bytes().to_vec(), UTF_8)
+            } else {
+                (
+                    encoding_rs::BIG5.encode(text).0.into_owned(),
+                    encoding_rs::BIG5,
+                )
+            };
+            let mut file = data.clone();
+            file.extend(bytes);
+            sample(&file, |p| {
+                let doc = FileSource::open(p).unwrap();
+                assert_eq!(doc.encoding, UTF_8);
+                let job = doc.start_index().unwrap();
+                assert!(job.progress.recv().unwrap() <= doc.bytes);
+                let idx = job.finish(&doc).unwrap();
+                assert!(idx.long_line);
+                assert_eq!(idx.encoding, want);
+                assert!(doc.preview.starts_with("a\n"));
+            });
+        }
+        data.push(0);
+        sample(&data, |p| {
+            let doc = FileSource::open(p).unwrap();
+            assert!(doc.start_index().unwrap().finish(&doc).is_err());
+        });
+    }
+
+    #[test]
+    fn first_line_ending_is_provisional() {
+        sample(b"one\r\ntwo\nthree\n", |p| {
+            let doc = FileSource::open(p).unwrap();
+            assert_eq!(doc.first_eol, Some(Eol::CrLf));
+            assert_eq!(
+                doc.start_index().unwrap().finish(&doc).unwrap().eol,
+                Some(Eol::Lf)
+            );
+        });
+    }
+
+    #[test]
+    fn stale_and_cancelled_errors_do_not_change_the_active_document() {
+        let mut data = vec![b'a'; SAMPLE];
+        data.push(0);
+        sample(&data, |p| {
+            let doc = FileSource::open(p).unwrap();
+            let other = FileSource::open(p).unwrap();
+            let job = doc.start_index().unwrap();
+            job.progress.recv().unwrap();
+            assert_eq!(
+                job.finish(&other).err().unwrap().kind(),
+                io::ErrorKind::Interrupted
+            );
+            assert!(!other.binary() && !doc.binary());
+            let job = doc.start_index().unwrap();
+            job.progress.recv().unwrap();
+            job.cancel();
+            assert_eq!(
+                job.finish(&doc).err().unwrap().kind(),
+                io::ErrorKind::Interrupted
+            );
+            assert!(!doc.binary());
+        });
+    }
+
+    #[test]
+    fn one_job_per_open_and_release_on_close() {
+        sample(&vec![b'x'; BLOCK + 1], |p| {
+            for _ in 0..20 {
+                let doc = FileSource::open(p).unwrap();
+                let weak = Arc::downgrade(&doc);
+                let job = doc.start_index().unwrap();
+                assert_eq!(
+                    doc.start_index().err().unwrap().kind(),
+                    io::ErrorKind::WouldBlock
+                );
+                job.cancel();
+                assert!(job.finish(&doc).is_err());
+                let idx = doc.start_index().unwrap().finish(&doc).unwrap();
+                drop(doc);
+                drop(idx);
+                assert!(weak.upgrade().is_none());
+            }
+        });
+    }
+    #[test]
+    fn late_binary_detection_protects_both_byte_and_wide_files() {
+        for wide in [true, false] {
+            let mut data = if wide { b"\xff\xfe".to_vec() } else { vec![] };
+            data.resize(SAMPLE, b'a');
+            data.extend([0, 0]);
+            sample(&data, |p| {
+                let doc = FileSource::open(p).unwrap();
+                assert!(!doc.binary());
+                assert_eq!(
+                    doc.start_index()
+                        .unwrap()
+                        .finish(&doc)
+                        .err()
+                        .unwrap()
+                        .kind(),
+                    io::ErrorKind::Unsupported
+                );
+                assert!(doc.binary() && doc.read_only() && doc.start_index().is_err());
+            });
+        }
+    }
+    #[test]
+    fn long_line_threshold_excludes_the_bom() {
+        let mut data = b"\xef\xbb\xbf".to_vec();
+        for size in SAMPLE - 3..=SAMPLE + 1 {
+            data.resize(3 + size, b'x');
+            sample(&data, |p| {
+                let doc = FileSource::open(p).unwrap();
+                assert!(!doc.long_line());
+                assert_eq!(
+                    doc.start_index().unwrap().finish(&doc).unwrap().long_line,
+                    size >= SAMPLE
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn closing_does_not_wait_for_a_blocked_reader() {
+        use std::time::Duration;
+        sample(b"reading", |path| {
+            let doc = FileSource::open(path).unwrap();
+            let weak = Arc::downgrade(&doc);
+            let lock = doc.file.lock().unwrap();
+            let job = doc.start_index().unwrap();
+            let (tx, rx) = sync_channel(1);
+            let closer = thread::spawn(move || {
+                drop(job);
+                let _ = tx.send(());
+            });
+            let closed = rx.recv_timeout(Duration::from_secs(2));
+            drop(lock);
+            drop(doc);
+            closer.join().unwrap();
+            closed.unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while weak.strong_count() > 0 && std::time::Instant::now() < deadline {
+                thread::yield_now();
+            }
+            assert!(weak.upgrade().is_none());
+        });
+    }
+
+    #[test]
+    fn short_reads_and_interruptions_do_not_retry_after_cancellation() {
+        struct Short<'a> {
+            cancel: &'a AtomicBool,
+            interrupted: bool,
+        }
+        impl Read for Short<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                assert!(
+                    !self.cancel.swap(true, Ordering::Relaxed),
+                    "unexpected retry"
+                );
+                if self.interrupted {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                buf[0] = b'x';
+                Ok(1)
+            }
+        }
+        for (interrupted, size) in [(true, 2), (false, 2), (false, 1)] {
+            let cancel = AtomicBool::new(false);
+            let reader = Short {
+                cancel: &cancel,
+                interrupted,
+            };
+            assert_eq!(
+                read_cancel(reader, &mut [0; 2][..size], &cancel)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::Interrupted
+            );
+        }
+    }
+    #[test]
+    fn job_limit_is_shared_and_released() {
+        sample(b"x", |p| {
+            let docs: Vec<_> = (0..=8).map(|_| FileSource::open(p).unwrap()).collect();
+            let mut jobs: Vec<_> = docs[..8].iter().map(|d| d.start_index().unwrap()).collect();
+            assert_eq!(
+                docs[8].start_index().err().unwrap().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            with_file(b"x\0y", "txt", |path| {
+                let binary = FileSource::open(path).unwrap();
+                assert_eq!(
+                    binary.start_index().err().unwrap().kind(),
+                    io::ErrorKind::Unsupported
+                );
+            });
+            jobs.pop().unwrap().finish(&docs[7]).unwrap();
+            docs[8].start_index().unwrap().finish(&docs[8]).unwrap();
+            for (job, doc) in jobs.into_iter().zip(&docs) {
+                job.finish(doc).unwrap();
+            }
+        });
+    }
+    #[test]
+    fn later_resize_does_not_hide_a_worker_read_error() {
+        sample(b"x", |p| {
+            let doc = FileSource::open(p).unwrap();
+            let mut job = doc.start_index().unwrap();
+            job.worker.take().unwrap().join().unwrap().unwrap();
+            job.worker = Some(thread::spawn(|| {
+                Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "read at byte 0",
+                ))
+            }));
+            fs::File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_len(0)
+                .unwrap();
+            let err = job.finish(&doc).err().unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+            assert!(err.to_string().contains("byte 0"));
+        });
+    }
+
+    #[test]
+    fn log_content_counts_the_first_eight_logical_lines() {
+        for eol in ["\r", "\n", "\r\n"] {
+            for (padding, want) in [(0, true), (6, true), (7, false)] {
+                let text = format!(
+                    "INFO started{eol}{}WARN retry{eol}",
+                    format!("plain{eol}").repeat(padding)
+                );
+                with_file(text.as_bytes(), "txt", |p| {
+                    assert_eq!(
+                        FileSource::open(p).unwrap().is_log(),
+                        want,
+                        "{eol:?} padding={padding}"
+                    )
+                });
+            }
+        }
+    }
+}
