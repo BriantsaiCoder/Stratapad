@@ -33,3 +33,7 @@ jobs:
           persist-credentials: false
       - run: cargo +stable install cargo-deny --version 0.22.3 --locked
       - run: cargo +stable deny --locked check licenses advisories sources
+      - name: Report discontinued transitive packages without relaxing the workspace check
+        run: |
+          printf '[advisories]\nunsound = "all"\nunmaintained = "all"\n' > "$RUNNER_TEMP/transitive.toml"
+          cargo +stable deny --locked --offline --config "$RUNNER_TEMP/transitive.toml" check -W unmaintained advisories
