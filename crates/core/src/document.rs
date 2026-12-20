@@ -197,6 +197,14 @@ fn binary_error() -> io::Error {
     io::Error::new(io::ErrorKind::Unsupported, BinaryContent)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("read at byte {start} ({bytes} bytes): {source}")]
+struct ReadError {
+    start: u64,
+    bytes: usize,
+    source: io::Error,
+}
+
 impl FileSource {
     pub fn bytes(&self) -> u64 {
         self.bytes
@@ -245,8 +253,26 @@ impl FileSource {
             return Err(cancelled());
         }
         self.validate(&file)?;
-        file.seek(SeekFrom::Start(start))?;
-        file.read_exact(data)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(cancelled());
+        }
+        file.seek(SeekFrom::Start(start))
+            .and_then(|_| {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(cancelled());
+                }
+                file.read_exact(data)
+            })
+            .map_err(|source| {
+                io::Error::new(
+                    source.kind(),
+                    ReadError {
+                        start,
+                        bytes: data.len(),
+                        source,
+                    },
+                )
+            })?;
         self.validate(&file)
     }
     pub fn start_index(self: &Arc<Self>) -> io::Result<IndexJob> {
@@ -436,7 +462,16 @@ impl FileSource {
             ));
         }
         let mut bytes = vec![0; metadata.len().min(SAMPLE as u64) as usize];
-        file.read_exact(&mut bytes)?;
+        file.read_exact(&mut bytes).map_err(|source| {
+            io::Error::new(
+                source.kind(),
+                ReadError {
+                    start: 0,
+                    bytes: bytes.len(),
+                    source,
+                },
+            )
+        })?;
         let eof = metadata.len() == bytes.len() as u64;
         let (encoding, bom) = Encoding::for_bom(&bytes).unwrap_or_else(|| (detect(&bytes, eof), 0));
         let mut decoder = encoding.new_decoder_without_bom_handling();

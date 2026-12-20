@@ -136,8 +136,7 @@ fn main() -> io::Result<()> {
         && cmd == "bench-open"
     {
         let path = Path::new(path);
-        return bench::run(path, io::stdout().lock())
-            .map_err(|e| file_error("bench-open", path, e));
+        return bench::run(path, io::stdout().lock());
     }
     if args.first().is_none_or(|s| s != "gen-testdata")
         || args.iter().skip(1).any(|s| s != "--ci" && s != "--crlf")

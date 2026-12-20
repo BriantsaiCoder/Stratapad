@@ -1,3 +1,4 @@
+use super::file_error;
 use std::{io, path::Path, time::Instant};
 use stratapad_core::FileSource;
 
@@ -38,12 +39,16 @@ fn private_bytes() -> io::Result<usize> {
 
 pub fn run(path: &Path, mut out: impl io::Write) -> io::Result<()> {
     let start = Instant::now();
-    let doc = FileSource::open(path)?;
+    let doc = FileSource::open(path).map_err(|e| file_error("preview", path, e))?;
     let first = start.elapsed().as_secs_f64() * 1000.;
-    let index = doc.start_index()?.finish(&doc)?;
+    let index = doc
+        .start_index()
+        .and_then(|job| job.finish(&doc))
+        .map_err(|e| file_error("index", path, e))?;
     let elapsed = start.elapsed().as_secs_f64() * 1000.;
     #[cfg(windows)]
-    let private = private_bytes()?;
+    let private =
+        private_bytes().map_err(|e| file_error("GetProcessMemoryInfo after indexing", path, e))?;
     #[cfg(not(windows))]
     let private = "unavailable";
     let mut worst = 0.0_f64;
@@ -56,7 +61,9 @@ pub fn run(path: &Path, mut out: impl io::Write) -> io::Result<()> {
         .chain((0..=32).map(|i| 1 + ((lines - 1) as u128 * i / 32) as u64))
     {
         let jump = Instant::now();
-        last = index.offset(line)?;
+        last = index
+            .offset(line)
+            .map_err(|e| file_error(&format!("jump to line {line} in"), path, e))?;
         worst = worst.max(jump.elapsed().as_secs_f64() * 1000.);
     }
     writeln!(
@@ -70,12 +77,21 @@ pub fn run(path: &Path, mut out: impl io::Write) -> io::Result<()> {
         doc.is_log(),
         doc.drive,
         index.long_line
-    )
+    ).map_err(|e|file_error("write benchmark report for",path,e))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn missing_document_identifies_preview_failure() {
+        let missing = std::env::temp_dir()
+            .join(format!("stratapad-missing-{}", std::process::id()))
+            .join("missing.txt");
+        let err = run(&missing, io::sink()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(err.to_string().contains("preview"));
+    }
     #[test]
     fn report_contains_costs_and_offsets_but_no_contents() {
         use std::{fs, io::Write};
