@@ -1,0 +1,16 @@
+[package]
+name = "stratapad-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[dependencies]
+memmap2 = "0.9.12"
+thiserror = "2.0.21"
+unicode-width = "0.2.3"
+unicode-segmentation = "1.14.0"

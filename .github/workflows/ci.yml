@@ -1,0 +1,53 @@
+name: M0
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - run: cargo +stable fmt --check
+      - run: cargo +stable build --workspace --release --locked
+      - run: cargo +stable clippy --workspace --locked --all-targets -- -D warnings
+      - run: cargo +stable xtask gen-testdata --ci
+      - run: cargo +stable test --workspace --locked -- --include-ignored
+
+  core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: cargo +stable test --locked -p stratapad-core
+
+  dependencies:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: cargo +stable install cargo-deny --version 0.22.3 --locked
+      - name: Start the locked checks with a fresh registry index
+        run: |
+          home=$(mktemp -d "$RUNNER_TEMP/cargo.XXXXXXXX")
+          echo "CARGO_HOME=$home" >> "$GITHUB_ENV"
+      - run: cargo +stable deny --locked check -D index-failure licenses advisories sources
+      - name: Report discontinued transitive packages without relaxing the workspace check
+        run: |
+          printf '[advisories]\nunsound = "all"\nunmaintained = "all"\n' > "$RUNNER_TEMP/transitive.toml"
+          report="$RUNNER_TEMP/advisories.jsonl"
+          cargo +stable deny --locked --offline --config "$RUNNER_TEMP/transitive.toml" --format json check -D index-failure -W unmaintained advisories 2>&1 | tee "$report"
+          jq -r 'select(.fields.code == "unmaintained") | .fields.advisory | [.id,.package] | @tsv' "$report" > "$RUNNER_TEMP/maintenance.tsv"
+          while read -r id package; do
+            case "$id" in
+              RUSTSEC-2026-0192|RUSTSEC-2026-0370|RUSTSEC-2026-0371|RUSTSEC-2026-0372|RUSTSEC-2026-0441|RUSTSEC-2026-0543)
+                echo "::warning::Tracked unmaintained dependency $package ($id)" ;;
+              *) echo "::error::Unreviewed maintenance advisory $id" && exit 1 ;;
+            esac
+          done < "$RUNNER_TEMP/maintenance.tsv"
+        shell: bash
