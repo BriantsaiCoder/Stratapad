@@ -426,7 +426,7 @@ app 負責視窗、輸入、命令、Explorer、各檢視與平台整合。app �
 | 編碼與文字 | encoding_rs、chardetng、unicode-width、unicode-segmentation |
 | 搜尋、比對、上色 | grep-searcher、grep-regex、ignore、imara-diff Histogram、syntect（default-fancy） |
 | 檔案與設定 | notify、tempfile、serde、serde_json、directories |
-| 錯誤、紀錄、測試 | library 用 thiserror，anyhow 限 app 與 xtask。用 tracing，library 禁用 println!。隨機測試用 proptest |
+| 錯誤、紀錄、測試 | library 用 thiserror，anyhow 限 app 與 xtask。用 tracing，app 以 tracing-subscriber（僅 fmt）處理一般診斷，library 禁用 println!。隨機測試用 proptest |
 
 程式註解與 commit 訊息用英文，文件可用繁體中文。參考 [Slint 授權](https://www.slint.dev/legal/royalty-free/)、[字型](https://docs.slint.dev/latest/docs/slint/guide/development/fonts/)、[FocusScope IME](https://github.com/slint-ui/slint/issues/14292)、[memmap2 安全說明](https://docs.rs/memmap2/latest/memmap2/struct.MmapOptions.html#safety) 與 [VS Code Source Control](https://code.visualstudio.com/docs/sourcecontrol/overview)。
 

@@ -80,7 +80,7 @@ D01 決定授權方式，D02 涵蓋既有 GitHub 公開儲存庫。另建遠端�
 - 自繪編輯區先用游標旁的隱藏 Slint TextInput 處理 IME。用 unicode-width 計算欄寬（全形字 2 欄），unicode-segmentation 按字素移動。分清 byte、行、字素、顯示欄、視覺列及 LSP 位置。快捷鍵、選單及焦點依平台習慣，保護組字。
 - Git、Diff、Local History、語法及外部服務按需初始化。Diff 自動標示行與字元，切換「顯示全部／僅顯示差異」不重算。分清 Buffer、磁碟、Index、HEAD。忽略條件不可改變 Stage。保護未存內容及 main／master，不自動 Force Push。危險操作預覽影響及復原限制。
 - 偵測不授權安裝、腳本、Git 寫入、Build 或 Run。先核對工作區信任與使用者操作。保護憑證、遮蔽輸出。LSP 多文件修改先預覽與核對版本。子程序需安全停止及回收。
-- 未列入規格的依賴須先說明並取得同意。library 用 thiserror，anyhow 限 app／xtask。用 tracing，禁止 library 內 println!。程式註解與 commit 訊息用英文，文件可用繁體中文。測試語料由 D07 產生，禁止提交超過 1MB 的檔案。
+- 未列入規格的依賴須先說明並取得同意。library 用 thiserror，anyhow 限 app／xtask。用 tracing，app 以 tracing-subscriber（僅 fmt）處理一般診斷，禁止 library 內 println!。程式註解與 commit 訊息用英文，文件可用繁體中文。測試語料由 D07 產生，禁止提交超過 1MB 的檔案。
 
 ## 完成與停止條件
 
