@@ -376,18 +376,35 @@ mod tests {
     #[test]
     #[ignore = "requires cargo xtask gen-testdata --ci"]
     fn controlled_mapping() {
-        let mut source = FileSource::open_benchmark(Fixture::Big, true).unwrap();
-        #[cfg(windows)]
-        assert!(source.map.is_some());
-        #[cfg(windows)]
-        assert!(
-            File::options()
-                .write(true)
-                .open(FileSource::fixture_path(Fixture::Big, true).unwrap())
-                .is_err()
-        );
         let mut ordinary = FileSource::open(Fixture::Big, true).unwrap();
         assert!(ordinary.map.is_none());
+        #[cfg(not(windows))]
+        let mut source = FileSource::open_benchmark(Fixture::Big, true).unwrap();
+        #[cfg(windows)]
+        let mut source = match volume::require_fixed_volume(&ordinary.file) {
+            Ok(()) => {
+                let mapped = FileSource::open_benchmark(Fixture::Big, true).unwrap();
+                assert!(mapped.map.is_some());
+                assert!(File::options().write(true).open(&ordinary.path).is_err());
+                mapped
+            }
+            // Hosted Windows runners can expose removable NVMe storage. D06
+            // requires rejection there, even for a generated benchmark file.
+            Err(policy) => {
+                let reason = policy.to_string();
+                assert!(reason.contains(": unsafe removal policy="), "{reason}");
+                let rejected = FileSource::open_benchmark(Fixture::Big, true)
+                    .err()
+                    .expect("a removable volume must not be mapped");
+                assert_eq!(
+                    rejected.to_string(),
+                    format!("open {}: {reason}", ordinary.path.display())
+                );
+                let bounded = FileSource::open(Fixture::Big, true).unwrap();
+                assert!(bounded.map.is_none());
+                bounded
+            }
+        };
         assert!(source.bytes() >= 64 * 1024 * 1024);
         let mut offset = 0;
         let (rows, _) = source.viewport(&mut offset, None, 2, 20, 100).unwrap();
