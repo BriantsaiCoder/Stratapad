@@ -6,7 +6,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{Receiver, SyncSender, sync_channel},
     },
     thread,
@@ -28,10 +28,11 @@ pub struct FileSource {
     file: Mutex<File>,
     modified: Option<std::time::SystemTime>,
     pub preview: String,
-    pub encoding: &'static Encoding,
-    pub bom: usize,
-    pub bytes: u64,
-    binary: bool,
+    encoding: &'static Encoding,
+    bom: usize,
+    bytes: u64,
+    binary: AtomicBool,
+    indexing: AtomicBool,
     log: bool,
     long: bool,
     protected: bool,
@@ -68,8 +69,45 @@ pub struct LineIndex {
     pub eol: Option<Eol>,
 }
 
+// Admission has no waiting queue. Keep the reservation until both the job
+// and its worker have gone away, even when the reader is stuck in the OS.
+static INDEX_JOBS: AtomicUsize = AtomicUsize::new(0);
+const MAX_JOBS: usize = 8;
+struct Reservation(Arc<FileSource>);
+
+impl Reservation {
+    fn acquire(source: &Arc<FileSource>) -> io::Result<Arc<Self>> {
+        let busy = || {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "index busy; retry after completion",
+            )
+        };
+        if source.indexing.swap(true, Ordering::AcqRel) {
+            return Err(busy());
+        }
+        if INDEX_JOBS
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < MAX_JOBS).then_some(n + 1)
+            })
+            .is_err()
+        {
+            source.indexing.store(false, Ordering::Release);
+            return Err(busy());
+        }
+        Ok(Arc::new(Self(source.clone())))
+    }
+}
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        INDEX_JOBS.fetch_sub(1, Ordering::Relaxed);
+        self.0.indexing.store(false, Ordering::Release);
+    }
+}
+
 /// Progress is best effort. A busy reader cannot stall indexing.
 pub struct IndexJob {
+    slot: Arc<Reservation>,
     cancel: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<io::Result<LineIndex>>>,
     pub progress: Receiver<u64>,
@@ -90,26 +128,28 @@ impl IndexJob {
     }
     /// Each open has its own identity, including reopens of the same path.
     pub fn finish(mut self, current: &Arc<FileSource>) -> io::Result<LineIndex> {
-        let result = self
-            .worker
-            .take()
-            .unwrap()
-            .join()
-            .map_err(|_| io::Error::other("index worker failed"))??;
-        if self.cancel.load(Ordering::Relaxed) || !Arc::ptr_eq(&result.source, current) {
+        if !Arc::ptr_eq(&self.slot.0, current) {
+            self.cancel();
+        }
+        let result = self.worker.take().unwrap().join();
+        if self.cancel.load(Ordering::Relaxed) {
             return Err(cancelled());
         }
         current.check()?;
-        Ok(result)
+        let result = result.map_err(|_| io::Error::other("index worker failed"))?;
+        if let Err(error) = &result
+            && error.get_ref().is_some_and(|e| e.is::<BinaryContent>())
+        {
+            current.binary.store(true, Ordering::Release);
+        }
+        result
     }
 }
 
 impl Drop for IndexJob {
     fn drop(&mut self) {
         self.cancel();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        // Dropping the handle detaches the worker. It releases its slot on exit.
     }
 }
 impl LineIndex {
@@ -135,6 +175,7 @@ impl LineIndex {
         self.source.scan(
             start,
             SAMPLE,
+            &AtomicBool::new(false),
             |_, data| Ok(data.len()),
             |pos, _| {
                 remaining -= 1;
@@ -149,14 +190,23 @@ impl LineIndex {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("binary content; text indexing disabled")]
+struct BinaryContent;
 fn binary_error() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::Unsupported,
-        "binary content; text indexing disabled",
-    )
+    io::Error::new(io::ErrorKind::Unsupported, BinaryContent)
 }
 
 impl FileSource {
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+    pub fn bom(&self) -> usize {
+        self.bom
+    }
+    pub fn encoding(&self) -> &'static Encoding {
+        self.encoding
+    }
     fn wide(&self) -> bool {
         self.encoding == encoding_rs::UTF_16LE || self.encoding == encoding_rs::UTF_16BE
     }
@@ -178,6 +228,9 @@ impl FileSource {
         Ok(())
     }
     pub fn read_at(&self, start: u64, data: &mut [u8]) -> io::Result<()> {
+        self.read_block(start, data, &AtomicBool::new(false))
+    }
+    fn read_block(&self, start: u64, data: &mut [u8], cancel: &AtomicBool) -> io::Result<()> {
         if data.len() > BLOCK || start > self.bytes || data.len() as u64 > self.bytes - start {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -188,21 +241,26 @@ impl FileSource {
             .file
             .lock()
             .map_err(|_| io::Error::other("reader unavailable"))?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(cancelled());
+        }
         self.validate(&file)?;
         file.seek(SeekFrom::Start(start))?;
         file.read_exact(data)?;
         self.validate(&file)
     }
     pub fn start_index(self: &Arc<Self>) -> io::Result<IndexJob> {
-        if self.binary {
+        if self.binary() {
             return Err(binary_error());
         }
         let (tx, progress) = sync_channel(1);
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
-        let source = self.clone();
-        let worker = thread::Builder::new().spawn(move || source.index(&flag, &tx))?;
+        let slot = Reservation::acquire(self)?;
+        let worker_slot = slot.clone();
+        let worker = thread::Builder::new().spawn(move || worker_slot.0.index(&flag, &tx))?;
         Ok(IndexJob {
+            slot,
             cancel,
             worker: Some(worker),
             progress,
@@ -224,6 +282,7 @@ impl FileSource {
         self.scan(
             start,
             BLOCK,
+            cancel,
             |at, data| {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(cancelled());
@@ -241,7 +300,7 @@ impl FileSource {
                             return Ok(valid);
                         }
                         let mut sample = vec![0; (self.bytes - pos).min(SAMPLE as u64) as usize];
-                        self.read_at(pos, &mut sample)?;
+                        self.read_block(pos, &mut sample, cancel)?;
                         encoding = detect(&sample, pos + sample.len() as u64 == self.bytes);
                     }
                 }
@@ -280,6 +339,7 @@ impl FileSource {
         &self,
         mut start: u64,
         limit: usize,
+        cancel: &AtomicBool,
         mut block: impl FnMut(u64, &[u8]) -> io::Result<usize>,
         mut emit: impl FnMut(u64, Eol) -> bool,
     ) -> io::Result<()> {
@@ -290,7 +350,7 @@ impl FileSource {
         while start < self.bytes {
             let n = (self.bytes - start).min(buf.len() as u64) as usize;
             let data = &mut buf[..n];
-            self.read_at(start, data)?;
+            self.read_block(start, data, cancel)?;
             let n = block(start, data)?;
             let data = &data[..n];
             let mut hit = |at: u64, cr: bool| {
@@ -349,13 +409,13 @@ impl FileSource {
         self.bytes >= 100 * 1024 * 1024
     }
     pub fn read_only(&self) -> bool {
-        self.protected || self.binary || self.bytes > 200 * 1024 * 1024
+        self.protected || self.binary() || self.bytes > 200 * 1024 * 1024
     }
     pub fn is_log(&self) -> bool {
         self.log
     }
     pub fn binary(&self) -> bool {
-        self.binary
+        self.binary.load(Ordering::Acquire)
     }
     pub fn long_line(&self) -> bool {
         self.long
@@ -401,7 +461,7 @@ impl FileSource {
                 })
                 .count()
                 >= 2;
-        let long = bytes.len() == SAMPLE && !preview.contains(['\n', '\r']);
+        let long = bytes.len() - bom == SAMPLE && !preview.contains(['\n', '\r']);
         if binary {
             preview = preview.replace('\0', "␀");
         }
@@ -424,7 +484,8 @@ impl FileSource {
             encoding,
             bom,
             bytes: metadata.len(),
-            binary,
+            binary: AtomicBool::new(binary),
+            indexing: AtomicBool::new(false),
             log,
             long,
             protected: metadata.permissions().readonly(),
@@ -446,7 +507,11 @@ mod tests {
     fn sample(data: &[u8], check: impl FnOnce(&Path)) {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(
-            "stratapad-{}-{}.LOG",
+            "stratapad-{}-{}-{}.LOG",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
@@ -454,8 +519,11 @@ mod tests {
             .unwrap()
             .write_all(data)
             .unwrap();
-        check(&path);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(&path)));
         fs::remove_file(path).unwrap();
+        if let Err(error) = outcome {
+            std::panic::resume_unwind(error);
+        }
     }
 
     #[test]
@@ -660,6 +728,115 @@ mod tests {
                 doc.start_index().unwrap().finish(&doc).unwrap().eol,
                 Some(Eol::Lf)
             );
+        });
+    }
+
+    #[test]
+    fn stale_and_cancelled_errors_do_not_change_the_active_document() {
+        let mut data = vec![b'a'; SAMPLE];
+        data.push(0);
+        sample(&data, |p| {
+            let doc = FileSource::open(p).unwrap();
+            let other = FileSource::open(p).unwrap();
+            let job = doc.start_index().unwrap();
+            job.progress.recv().unwrap();
+            assert_eq!(
+                job.finish(&other).err().unwrap().kind(),
+                io::ErrorKind::Interrupted
+            );
+            assert!(!other.binary() && !doc.binary());
+            let job = doc.start_index().unwrap();
+            job.progress.recv().unwrap();
+            job.cancel();
+            assert_eq!(
+                job.finish(&doc).err().unwrap().kind(),
+                io::ErrorKind::Interrupted
+            );
+            assert!(!doc.binary());
+        });
+    }
+
+    #[test]
+    fn one_job_per_open_and_release_on_close() {
+        sample(&vec![b'x'; BLOCK + 1], |p| {
+            for _ in 0..20 {
+                let doc = FileSource::open(p).unwrap();
+                let weak = Arc::downgrade(&doc);
+                let job = doc.start_index().unwrap();
+                assert_eq!(
+                    doc.start_index().err().unwrap().kind(),
+                    io::ErrorKind::WouldBlock
+                );
+                job.cancel();
+                assert!(job.finish(&doc).is_err());
+                let idx = doc.start_index().unwrap().finish(&doc).unwrap();
+                drop(doc);
+                drop(idx);
+                assert!(weak.upgrade().is_none());
+            }
+        });
+    }
+    #[test]
+    fn late_binary_detection_protects_both_byte_and_wide_files() {
+        for wide in [true, false] {
+            let mut data = if wide { b"\xff\xfe".to_vec() } else { vec![] };
+            data.resize(SAMPLE, b'a');
+            data.extend([0, 0]);
+            sample(&data, |p| {
+                let doc = FileSource::open(p).unwrap();
+                assert!(!doc.binary());
+                assert_eq!(
+                    doc.start_index()
+                        .unwrap()
+                        .finish(&doc)
+                        .err()
+                        .unwrap()
+                        .kind(),
+                    io::ErrorKind::Unsupported
+                );
+                assert!(doc.binary() && doc.read_only() && doc.start_index().is_err());
+            });
+        }
+    }
+    #[test]
+    fn long_line_threshold_excludes_the_bom() {
+        let mut data = b"\xef\xbb\xbf".to_vec();
+        for size in SAMPLE - 3..=SAMPLE + 1 {
+            data.resize(3 + size, b'x');
+            sample(&data, |p| {
+                let doc = FileSource::open(p).unwrap();
+                assert!(!doc.long_line());
+                assert_eq!(
+                    doc.start_index().unwrap().finish(&doc).unwrap().long_line,
+                    size >= SAMPLE
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn closing_does_not_wait_for_a_blocked_reader() {
+        use std::time::Duration;
+        sample(b"reading", |path| {
+            let doc = FileSource::open(path).unwrap();
+            let weak = Arc::downgrade(&doc);
+            let lock = doc.file.lock().unwrap();
+            let job = doc.start_index().unwrap();
+            let (tx, rx) = sync_channel(1);
+            let closer = thread::spawn(move || {
+                drop(job);
+                let _ = tx.send(());
+            });
+            let closed = rx.recv_timeout(Duration::from_secs(2));
+            drop(lock);
+            drop(doc);
+            closer.join().unwrap();
+            closed.unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while weak.strong_count() > 0 && std::time::Instant::now() < deadline {
+                thread::yield_now();
+            }
+            assert!(weak.upgrade().is_none());
         });
     }
 }
