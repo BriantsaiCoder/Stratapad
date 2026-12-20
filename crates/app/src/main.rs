@@ -22,6 +22,7 @@ fn input_preview(
 
 #[derive(Clone, Copy)]
 struct Request {
+    closed: bool,
     fixture: Fixture,
     reset: bool,
     seek: Option<f32>,
@@ -53,6 +54,9 @@ fn worker(
         let received = Instant::now();
         let req = {
             let mut pending = requests.lock().expect("request mutex");
+            if pending.closed {
+                break;
+            }
             let r = *pending;
             pending.delta = 0;
             pending.reset = false;
@@ -173,14 +177,26 @@ fn worker(
     }
 }
 
-fn benchmark_timeout(limit: std::time::Duration) {
+fn arm_exit_deadline(limit: std::time::Duration) {
     // A stalled device can outlive the event loop and block the worker join.
-    // Only the read-only benchmark has a hard process deadline.
+    // The M0 process owns only read-only fixtures, never unsaved documents.
     std::thread::spawn(move || {
         std::thread::sleep(limit);
         // Even stderr may be blocked. The exit code is the timeout signal.
         std::process::exit(124);
     });
+}
+
+fn join_worker(
+    thread: std::thread::JoinHandle<()>,
+    probe: bool,
+    grace: std::time::Duration,
+) -> Result<(), &'static str> {
+    // The benchmark already has a deadline covering the whole process.
+    if !probe && !thread.is_finished() {
+        arm_exit_deadline(grace);
+    }
+    thread.join().map_err(|_| "file worker panicked")
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -197,7 +213,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     if probe {
-        benchmark_timeout(std::time::Duration::from_secs(30));
+        arm_exit_deadline(std::time::Duration::from_secs(30));
     }
     let ui = Pad::new()?;
     ui.set_measuring(probe);
@@ -212,6 +228,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     measure::attach(&ui, start, probe)?;
     let (tx, rx) = mpsc::sync_channel(1);
     let pending = Arc::new(Mutex::new(Request {
+        closed: false,
         fixture: Fixture::Big,
         reset: true,
         seek: None,
@@ -223,6 +240,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         revision: 0,
     }));
     let inbox = pending.clone();
+    let shutdown = (pending.clone(), tx.clone());
     let handle = ui.as_weak();
     let thread = std::thread::spawn(move || worker(handle, inbox, rx, ci, probe));
     let handle = ui.as_weak();
@@ -303,9 +321,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         initial(Some(Fixture::Big), Some(0.), 0);
     })?;
     let result = slint::run_event_loop();
-    ui.hide()?;
+    let (requests, wake) = shutdown;
+    requests.lock().expect("request mutex").closed = true;
+    // Wake an idle reader, or let the existing queued wake observe closure.
+    let _ = wake.try_send(());
+    let hidden = ui.hide();
     drop(ui);
-    thread.join().map_err(|_| "file worker panicked")?;
+    join_worker(thread, probe, std::time::Duration::from_secs(2))?;
+    hidden?;
     result?;
     if probe {
         measure::result()?;
@@ -348,30 +371,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn benchmark_deadline_covers_worker_join() {
+    fn exit_deadline_covers_worker_join() {
         use std::{process::Command, thread, time::Duration};
         const CHILD: &str = "STRATAPAD_TIMEOUT_TEST_CHILD";
-        if std::env::var_os(CHILD).is_some() {
+        if let Ok(mode) = std::env::var(CHILD) {
             // A blocked reporter may hold stderr for the entire shutdown.
             let _blocked = std::io::stderr().lock();
-            benchmark_timeout(Duration::from_millis(100));
+            let probe = mode == "bench";
+            let limit = Duration::from_millis(100);
+            if probe {
+                arm_exit_deadline(limit);
+            }
             // Model blocking I/O after the event loop has stopped.
-            thread::spawn(|| thread::sleep(Duration::from_secs(2)))
-                .join()
-                .unwrap();
+            let worker = thread::spawn(|| thread::sleep(Duration::from_secs(2)));
+            join_worker(worker, probe, limit).unwrap();
             std::process::exit(99);
         }
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "tests::benchmark_deadline_covers_worker_join",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(124));
-        assert!(output.stderr.is_empty());
+        for mode in ["ordinary", "bench"] {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::exit_deadline_covers_worker_join",
+                    "--nocapture",
+                ])
+                .env(CHILD, mode)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(124), "{mode}");
+            assert!(output.stderr.is_empty());
+        }
     }
 
     #[test]
