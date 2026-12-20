@@ -57,7 +57,7 @@ pub enum Eol {
 }
 
 const STEP: u64 = 1000;
-const BLOCK: usize = 256 * 1024;
+const BLOCK: usize = 1024 * 1024;
 
 pub struct LineIndex {
     source: Arc<FileSource>,
@@ -134,6 +134,7 @@ impl LineIndex {
         let mut found = None;
         self.source.scan(
             start,
+            SAMPLE,
             |_, data| Ok(data.len()),
             |pos, _| {
                 remaining -= 1;
@@ -222,6 +223,7 @@ impl FileSource {
         let unit = if self.wide() { 2 } else { 1 };
         self.scan(
             start,
+            BLOCK,
             |at, data| {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(cancelled());
@@ -277,13 +279,14 @@ impl FileSource {
     fn scan(
         &self,
         mut start: u64,
+        limit: usize,
         mut block: impl FnMut(u64, &[u8]) -> io::Result<usize>,
         mut emit: impl FnMut(u64, Eol) -> bool,
     ) -> io::Result<()> {
         let wide = self.wide();
         let step = if wide { 2 } else { 1 };
         let mut pending = None;
-        let mut buf = vec![0; (self.bytes - start).min(BLOCK as u64) as usize];
+        let mut buf = vec![0; (self.bytes - start).min(limit as u64) as usize];
         while start < self.bytes {
             let n = (self.bytes - start).min(buf.len() as u64) as usize;
             let data = &mut buf[..n];
@@ -522,7 +525,7 @@ mod tests {
             let mut offsets = vec![bom.len() as u64];
             for i in 0..2016 {
                 let text = if i == 0 {
-                    "x".repeat(262144 / unit - 1)
+                    "x".repeat(BLOCK / unit - 1)
                 } else {
                     format!("中😊\u{0a41}\u{410d}{i}")
                 };
