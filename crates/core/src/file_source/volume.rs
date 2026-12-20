@@ -217,7 +217,7 @@ fn find_disk<'a>(
     candidates: impl Iterator<Item = &'a [u16]>,
     number: u32,
     identify: impl Fn(&std::path::Path) -> Result<Option<u32>, FixtureError>,
-    verify: impl Fn(&[u16]) -> Result<(), FixtureError>,
+    verify: impl FnOnce(&[u16]) -> Result<(), FixtureError>,
 ) -> Result<(), FixtureError> {
     let mut last_error = None;
     for name in candidates {
@@ -229,7 +229,8 @@ fn find_disk<'a>(
         // Never continue past a policy failure on the matching device.
         match identify(&path) {
             Ok(Some(id)) if id == number => {
-                return verify(name).map_err(|e| e.at("query disk removal policy", &path));
+                return verify(name)
+                    .map_err(|e| e.at(format!("query removal policy for disk {number}"), &path));
             }
             Ok(_) => {}
             Err(e) => last_error = Some(e),
@@ -412,6 +413,32 @@ fn enumeration_failure_reports_target_and_configret() {
     assert!(message.contains("disk 8"), "{message}");
     assert!(message.contains("CONFIGRET 26"), "{message}");
     assert!(interface_list_result(8, 0).is_ok());
+}
+
+#[test]
+fn matched_disk_keeps_number_and_policy_error() {
+    let name = [66u16, 0];
+    let lookup = |err: FixtureError| {
+        find_disk(
+            [name.as_slice()].into_iter(),
+            8,
+            |_| Ok(Some(8)),
+            |_| Err(err),
+        )
+        .unwrap_err()
+    };
+    let e = lookup(config(26, "get disk instance ID").unwrap_err().into());
+    let message = e.to_string();
+    assert!(message.contains("disk 8"), "{message}");
+    assert!(message.contains("B"), "{message}");
+    assert_eq!(
+        std::error::Error::source(&e).unwrap().to_string(),
+        "get disk instance ID: CONFIGRET 26"
+    );
+    assert!(!e.is_policy_refusal());
+    let e = lookup(validate_policy(2, 2, 98).unwrap_err());
+    assert!(e.to_string().contains("disk 8"), "{e}");
+    assert!(e.is_policy_refusal());
 }
 
 #[test]

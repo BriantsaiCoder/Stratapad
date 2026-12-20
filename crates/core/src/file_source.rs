@@ -20,7 +20,7 @@ pub enum FixtureError {
     },
     #[error("{operation} {path}: {source}")]
     Access {
-        operation: &'static str,
+        operation: String,
         path: PathBuf,
         #[source]
         source: Box<FixtureError>,
@@ -44,9 +44,9 @@ pub enum FixtureError {
 }
 
 impl FixtureError {
-    fn at(self, operation: &'static str, path: &Path) -> Self {
+    fn at(self, operation: impl Into<String>, path: &Path) -> Self {
         Self::Access {
-            operation,
+            operation: operation.into(),
             path: path.to_owned(),
             source: Box::new(self),
         }
