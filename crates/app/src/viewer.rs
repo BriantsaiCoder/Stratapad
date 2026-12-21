@@ -75,6 +75,7 @@ pub struct Frame {
     pub fraction: f32,
     pub indexing: bool,
     pub log: bool,
+    pub following: bool,
 }
 
 impl Frame {
@@ -174,6 +175,13 @@ impl Document {
         cancel: &AtomicBool,
     ) -> io::Result<Frame> {
         let src = &self.source;
+        // A replacement can be binary even when its predecessor was a text log.
+        let stop_follow = follow && src.binary();
+        if stop_follow {
+            view.top = 1;
+            view.left = 0;
+        }
+        let follow = follow && !stop_follow;
         if paused || follow {
             self.job = None;
         }
@@ -211,7 +219,9 @@ impl Document {
         {
             self.job = Some(src.start_index()?);
         }
-        let progress = if follow {
+        let progress = if stop_follow {
+            "已停止跟隨 · 二進位檔".into()
+        } else if follow {
             "跟隨中".into()
         } else if let Some(lines) = total {
             format!("共 {lines} 行")
@@ -263,7 +273,8 @@ impl Document {
                 "文字"
             },
             encoding: index.map_or(src.encoding(), |i| i.encoding).name(),
-            log: src.is_log() && !src.binary(),
+            log: follow || (src.is_log() && !src.binary()),
+            following: follow,
             indexing: self.job.is_some(),
         })
     }
@@ -332,6 +343,33 @@ mod tests {
         fs::remove_file(path).unwrap();
         fs::remove_file(old).unwrap();
         fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn binary_rotation_stops_follow_and_shows_the_first_page() {
+        let path =
+            std::env::temp_dir().join(format!("stratapad-binary-{}.log", std::process::id()));
+        fs::File::create_new(&path)
+            .unwrap()
+            .write_all(b"a\0b\nsecond\nthird")
+            .unwrap();
+        let (tx, _) = std::sync::mpsc::sync_channel(1);
+        let mut doc = Document::open(&path, None, tx).unwrap();
+        let view = Viewport {
+            top: 800_000,
+            rows: 2,
+            width: 20,
+            left: 0,
+        };
+        let cancel = AtomicBool::new(false);
+        let frame = doc.frame(view, None, true, false, &cancel).unwrap();
+        assert_eq!(frame.mode, "二進位");
+        assert!(!frame.log && !frame.following && !frame.indexing && !frame.tail_preview);
+        assert_eq!(frame.top, 1);
+        assert_eq!(frame.page.rows, ["a␀b", "second"]);
+        assert!(frame.progress.contains("停止跟隨"));
+        drop(doc);
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

@@ -174,7 +174,10 @@ fn worker(
         };
         let result = match read() {
             Ok(None) => continue,
-            Ok(Some(frame)) => Ok(frame),
+            Ok(Some(frame)) => {
+                follow = frame.following;
+                Ok(frame)
+            }
             Err(_) if req.cancel.load(Ordering::Relaxed) => continue,
             Err(e) => Err(e),
         };
@@ -203,6 +206,7 @@ fn worker(
             }
             match result {
                 Ok(frame) => {
+                    pending.follow = frame.following;
                     pending.view.top = frame.top;
                     pending.view.left = frame.left;
                     pending.extent = frame.page.columns.saturating_sub(req.view.width);
@@ -248,8 +252,8 @@ fn display(ui: &Pad, req: &Request, frame: Frame) {
     ui.set_label(name.as_ref().into());
     ui.set_read_error(SharedString::default());
     ui.set_indexing(frame.indexing);
-    ui.set_paused(req.paused && frame.total.is_none() && !req.follow);
-    ui.set_following(req.follow);
+    ui.set_paused(req.paused && frame.total.is_none() && !frame.following);
+    ui.set_following(frame.following);
     ui.set_log(frame.log);
     ui.set_fraction(frame.fraction);
     let extent = frame.page.columns.saturating_sub(req.view.width);
