@@ -1,3 +1,44 @@
+pub fn read_error(e: &std::io::Error) -> &'static str {
+    use std::io;
+    #[cfg(windows)]
+    {
+        use std::error::Error;
+        // Opening returns the OS error directly. A failed block read adds byte offsets.
+        let code = e
+            .raw_os_error()
+            .or_else(|| e.source()?.downcast_ref::<io::Error>()?.raw_os_error());
+        // ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION.
+        if matches!(code, Some(32 | 33)) {
+            return "檔案正由其他程式占用。請等候或關閉占用檔案的程式，再按「重新載入」。";
+        }
+    }
+    match e.kind() {
+        io::ErrorKind::NotFound => "找不到檔案。請檢查路徑，或重新開啟。",
+        io::ErrorKind::PermissionDenied => "沒有讀取權限。請確認檔案權限後重新載入。",
+        io::ErrorKind::InvalidInput => "請檢查行號、檔案類型或編碼與 BOM 是否一致。",
+        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {
+            "檔案已在外部變更。請重新載入以查看最新內容。"
+        }
+        _ => "讀取失敗。請檢查磁碟和連線，再重新載入。",
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn sharing_conflicts_explain_retry_and_do_not_mask_other_failures() {
+    use std::io;
+    for code in [32, 33] {
+        let err = io::Error::from_raw_os_error(code);
+        let message = read_error(&err);
+        assert!(
+            message.contains("占用") && message.contains("重新載入"),
+            "{message}"
+        );
+    }
+    assert!(read_error(&io::ErrorKind::PermissionDenied.into()).contains("權限"));
+    assert!(read_error(&io::Error::other("disk")).contains("磁碟"));
+}
+
 pub fn mono() -> &'static str {
     if cfg!(target_os = "macos") {
         "Menlo"

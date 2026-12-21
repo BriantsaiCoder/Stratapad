@@ -230,20 +230,7 @@ fn worker(
                         ui.invoke_close_window();
                         return;
                     }
-                    let reason = match e.kind() {
-                        io::ErrorKind::NotFound => "找不到檔案。請檢查路徑，或重新開啟。",
-                        io::ErrorKind::PermissionDenied => {
-                            "沒有讀取權限。請確認檔案權限後重新載入。"
-                        }
-                        io::ErrorKind::InvalidInput => {
-                            "請檢查行號、檔案類型或編碼與 BOM 是否一致。"
-                        }
-                        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {
-                            "檔案已在外部變更。請重新載入以查看最新內容。"
-                        }
-                        _ => "讀取失敗。請檢查磁碟和連線，再重新載入。",
-                    };
-                    ui.set_read_error(reason.into());
+                    ui.set_read_error(platform::read_error(&e).into());
                     ui.set_progress("畫面未更新".into());
                     ui.set_indexing(false);
                 }
