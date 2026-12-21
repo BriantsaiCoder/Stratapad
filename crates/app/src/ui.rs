@@ -2,7 +2,7 @@ slint::slint! {
     #[edition = "1.19"]
     import { AboutSlint, Button, LineEdit, Palette } from "std-widgets.slint";
 
-    export struct Run { column: int, wide: bool, content: string }
+    export struct Run { column: int, wide: bool, control: bool, content: string }
     component Rail inherits Rectangle {
         in property <bool> across;
         in property <float> fraction;
@@ -128,6 +128,10 @@ slint::slint! {
             }
         }
         measure := Text { text: "0000000000"; font-family: root.mono; font-size: 16px; visible: false; }
+        control-measure := Text {
+            text: "␀␀␀␀␀␀␀␀␀␀"; visible: false;
+            font-family: root.mac ? root.mono : "Segoe UI Symbol"; font-size: 16px;
+        }
         VerticalLayout {
             spacing: 0px;
             Rectangle {
@@ -165,8 +169,9 @@ slint::slint! {
                     }
                     for run in root.runs(line): Text {
                         x: 96px + root.cell * run.column;
-                        font-family: run.wide ? root.cjk : root.mono;
-                        font-size: run.wide ? 2 * root.cell : 16px;
+                        font-family: run.control ? control-measure.font-family : run.wide ? root.cjk : root.mono;
+                        font-size: run.control ? 16px * (measure.preferred-width / max(1px, control-measure.preferred-width))
+                                   : run.wide ? 2 * root.cell : 16px;
                         horizontal-alignment: left;
                         vertical-alignment: center; color: Palette.foreground; text: run.content;
                     }

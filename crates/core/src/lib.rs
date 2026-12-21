@@ -14,23 +14,37 @@ pub fn columns(text: &str) -> usize {
     })
 }
 
-pub fn display_runs(text: &str) -> Vec<(usize, bool, &str)> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunKind {
+    Mono,
+    Wide,
+    Control,
+}
+
+pub fn display_runs(text: &str) -> Vec<(usize, RunKind, &str)> {
     let mut result = Vec::new();
-    let (mut start, mut origin, mut col, mut wide) = (0, 0, 0, false);
+    let (mut start, mut origin, mut col, mut kind) = (0, 0, 0, RunKind::Mono);
     for (offset, g) in text.grapheme_indices(true) {
         let width = g.width();
-        if (width == 2) != wide {
+        let next = if width == 2 {
+            RunKind::Wide
+        } else if g.starts_with(|c| matches!(c, '␀'..='␡')) {
+            RunKind::Control
+        } else {
+            RunKind::Mono
+        };
+        if next != kind {
             if offset > start {
-                result.push((origin, wide, &text[start..offset]));
+                result.push((origin, kind, &text[start..offset]));
             }
             start = offset;
             origin = col;
-            wide = width == 2;
+            kind = next;
         }
         col += width;
     }
     if start < text.len() {
-        result.push((origin, wide, &text[start..]));
+        result.push((origin, kind, &text[start..]));
     }
     result
 }
@@ -51,17 +65,34 @@ fn expand_tabs(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use RunKind::*;
 
     #[test]
     fn run_origins_follow_grapheme_widths() {
         assert_eq!(
             display_runs("A中文Be\u{301}👩‍💻x"),
             [
-                (0, false, "A"),
-                (1, true, "中文"),
-                (5, false, "Be\u{301}"),
-                (7, true, "👩‍💻"),
-                (9, false, "x")
+                (0, Mono, "A"),
+                (1, Wide, "中文"),
+                (5, Mono, "Be\u{301}"),
+                (7, Wide, "👩‍💻"),
+                (9, Mono, "x")
+            ]
+        );
+    }
+
+    #[test]
+    fn control_pictures_have_their_own_run_without_shifting_text() {
+        let runs = display_runs("X␀␁␡Y中␀Z");
+        assert_eq!(
+            runs,
+            [
+                (0, Mono, "X"),
+                (1, Control, "␀␁␡"),
+                (4, Mono, "Y"),
+                (5, Wide, "中"),
+                (7, Control, "␀"),
+                (8, Mono, "Z")
             ]
         );
     }

@@ -28,7 +28,7 @@ use std::{
     path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
 };
-use stratapad_core::Viewport;
+use stratapad_core::{RunKind, Viewport};
 use viewer::{Document, Frame};
 
 #[derive(Clone)]
@@ -384,9 +384,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         ModelRc::new(VecModel::from(
             stratapad_core::display_runs(&s)
                 .into_iter()
-                .map(|(column, wide, content)| ui::Run {
+                .map(|(column, kind, content)| ui::Run {
                     column: column as i32,
-                    wide,
+                    wide: kind == RunKind::Wide,
+                    control: kind == RunKind::Control,
                     content: content.into(),
                 })
                 .collect::<Vec<_>>(),
