@@ -275,11 +275,11 @@ fn display(ui: &Pad, req: &Request, frame: Frame) {
         )
         .into(),
     );
-    ui.set_position(frame.position(req.view, req.follow).into());
+    ui.set_position(frame.position(req.view).into());
     ui.set_progress(frame.progress.into());
     let numbers: Vec<_> = (0..frame.page.rows.len())
         .map(|i| {
-            if req.follow {
+            if frame.tail_preview {
                 String::new()
             } else {
                 (frame.top + i as u64).to_string()

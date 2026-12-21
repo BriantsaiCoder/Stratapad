@@ -70,6 +70,7 @@ pub struct Frame {
     pub total: Option<u64>,
     pub progress: String,
     pub top: u64,
+    pub tail_preview: bool,
     pub left: usize,
     pub fraction: f32,
     pub indexing: bool,
@@ -77,8 +78,8 @@ pub struct Frame {
 }
 
 impl Frame {
-    pub fn position(&self, view: Viewport, follow: bool) -> String {
-        if follow {
+    pub fn position(&self, view: Viewport) -> String {
+        if self.tail_preview {
             return "檔尾".into();
         }
         if self.page.columns > view.width && self.page.rows.len() <= 1 {
@@ -178,13 +179,18 @@ impl Document {
         }
         let index = self.index.as_ref();
         let total = index.map(LineIndex::lines);
-        if let Some(lines) = total {
+        // On rotation the previous line may not exist in the new file. Keep
+        // reading from EOF until the new index can number the final screen.
+        let tail_preview = follow || (total.is_none() && seek_to == Some(1.));
+        if tail_preview {
+            view.top = 1;
+        } else if let Some(lines) = total {
             view.top = seek_to
                 .map_or(view.top, |p| seek(p, lines, view.rows))
                 .min(seek(1., lines, view.rows));
         }
         let read = |view| {
-            if follow {
+            if tail_preview {
                 src.tail(view, cancel)
             } else {
                 src.page(index, view, cancel)
@@ -242,6 +248,7 @@ impl Document {
         Ok(Frame {
             page,
             top: view.top,
+            tail_preview,
             left,
             total,
             progress,
@@ -293,7 +300,7 @@ mod tests {
         };
         let flag = AtomicBool::new(false);
         let end = doc.frame(view, None, false, false, &flag).unwrap();
-        assert_eq!(end.position(view, false), "行 1   欄 91   水平 100.0%");
+        assert_eq!(end.position(view), "行 1   欄 91   水平 100.0%");
         assert_eq!(end.fraction, 0.);
         let paused = doc.frame(view, None, false, true, &flag).unwrap();
         assert!(!paused.indexing);
@@ -325,6 +332,47 @@ mod tests {
         fs::remove_file(path).unwrap();
         fs::remove_file(old).unwrap();
         fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn stopping_follow_after_rotation_keeps_the_new_tail_until_indexed() {
+        let path = std::env::temp_dir().join(format!("stratapad-short-{}.log", std::process::id()));
+        fs::File::create_new(&path)
+            .unwrap()
+            .write_all(b"first\nsecond\nthird")
+            .unwrap();
+        let (tx, _) = std::sync::mpsc::sync_channel(1);
+        let mut doc = Document::open(&path, None, tx).unwrap();
+        let old_position = Viewport {
+            top: 800_000,
+            rows: 2,
+            width: 20,
+            left: 0,
+        };
+        let cancel = AtomicBool::new(false);
+        let tail = doc.frame(old_position, None, true, false, &cancel).unwrap();
+        assert_eq!(tail.page.rows, ["second", "third"]);
+        let preview = doc
+            .frame(old_position, Some(1.), false, false, &cancel)
+            .unwrap();
+        assert_eq!(preview.page.rows, tail.page.rows);
+        assert!(preview.indexing);
+        assert_eq!(preview.position(old_position), "檔尾");
+        assert!(preview.tail_preview);
+        assert_eq!(preview.fraction, 1.);
+        while !doc.job.as_ref().unwrap().is_finished() {
+            std::thread::yield_now();
+        }
+        doc.advance().unwrap();
+        let indexed = doc
+            .frame(old_position, Some(1.), false, false, &cancel)
+            .unwrap();
+        assert_eq!(indexed.page.rows, tail.page.rows);
+        assert_eq!(indexed.top, 2);
+        assert!(!indexed.tail_preview);
+        assert_eq!(indexed.total, Some(3));
+        drop(doc);
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
