@@ -42,4 +42,25 @@ if ($null -ne $r.CallbackBudgetMet -or $r.CancelledPrefetch -ne 1 -or $r.Unpaire
 $r=Read-FrameTrace (@('prefetch 16666667 15000000 ready')+$new) Bench 0
 if ($r.CallbackBudgetMet -or $r.WithPrefetch.Max -ne 16 -or $r.SlowWithPrefetch[0] -ne 4 -or
     $r.PrefetchTotalMs -ne 15 -or $r.UnpairedPrefetch -ne 0) { throw 'Prefetch pairing' }
+$sent=0..119 | ForEach-Object { 1000000L + 400000L * $_ }
+$timing=Get-WheelTiming $sent $sent 24000000
+if ($timing.LongIntervals -or $timing.Under5Ms -or $timing.SendTicks.Count -ne 120 -or
+    [math]::Abs($timing.Gap.P99-1000/60) -gt 0.00001) { throw 'Wheel tick conversion' }
+$sent[1]=1600000
+$sent[2]=1700000
+$timing=Get-WheelTiming $sent $sent 24000000
+if ($timing.LongIntervals -ne 1 -or $timing.Under5Ms -ne 1 -or $timing.Gap.Max -ne 25) {
+    throw 'Lost late or catch-up sample'
+}
+try { $null=Get-WheelTiming $sent[0..118] $sent 24000000; throw 'Accepted incomplete input' }
+catch { if ($_.Exception.Message -ne 'Invalid wheel timing') { throw } }
+$returned=$sent.Clone()
+$returned[119]+=1200000
+if ((Get-WheelTiming $sent $returned 24000000).PostMessage.Max -ne 50) { throw 'Lost final post delay' }
+$returned[119]=0
+try { $null=Get-WheelTiming $sent $returned 24000000; throw 'Accepted failed post' }
+catch { if ($_.Exception.Message -ne 'Invalid wheel call') { throw } }
+$sent[1]=$sent[0]
+try { $null=Get-WheelTiming $sent $sent 24000000; throw 'Accepted duplicate tick' }
+catch { if ($_.Exception.Message -ne 'Non-monotonic wheel timing') { throw } }
 'Frame trace checks passed'

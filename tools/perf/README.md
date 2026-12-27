@@ -22,6 +22,7 @@ Get-Content -Raw "$base\report.json" | ConvertFrom-Json | Select-Object -ExpandP
 
 - Bench 走既有 --bench，每輪往下捲動 300 次，各 3 行。核對逐幀首列、最終第 901 行、慢幀及回呼間隔統計。程式因超時結束時保留 ExitCode 1 和慢幀，工具仍可成功。其他異常退出會中止。保留第一幀開檔到捲動的間隔以便交叉核對。
 - Wheel 與 Drag 請保持檢視器在最前面。Wheel 在約兩秒內向這個視窗送出 120 個滾輪訊息，核對第 361 行。InputsWithoutSeparateDraw 僅表示沒有獨立回呼的輸入數。Drag 在前景等待 1.5 秒後提供約十秒拖曳垂直捲軸，須移離首列，另記錄路徑和放開位置。兩者把首屏到首次移動的間隔另列為 OpenToMovementMs，工作時間仍從首次移動計算。人為停頓要另查。自動訊息無法取代實際手動操作。
+- Wheel 使用 Windows 高解析度計時器，以同一起點排定 60 Hz。每輪 Wheel.SendTicks、ReturnTicks 記錄 PostMessageW 呼叫前與成功後的 Stopwatch 時戳，除以 Frequency 可換算為秒。每輪另存 <code>輪次.wheel.json</code>，中斷時未取得的時間為 0。Wheel.PostMessage 列出送出呼叫耗時（ms），Wheel.Gap 為 119 個輸入間隔的分布（ms）。Wheel.LongIntervals 計算 ≥25 ms，Wheel.Under5Ms 計算 <5 ms。保留延遲與追趕樣本，不能當成程式接收時間或從回呼間隔扣除。比較時須使用相同 Wheel.Schedule，舊報告需重新量測。
 - Blank 記錄程式內第一次繪製回呼。Idle 開啟檔案後等待 12 秒，再量十秒程序 CPU（單核心為 100%）與結束時私有記憶體。須另確認已完成索引及無工作，否則只作診斷。
 - trace1 標頭依序為首次回呼 ns、視窗寬高 px、更新率 mHz、縮放、失效旗標。frame 欄位為首列及相對啟動的請求、送出、開始讀取、讀完、送達、套用完成、繪製前後時間 ns。上限共 4,096 筆，超限整輪失效。報告採最近排名百分位數，單位 ms。Work 加總準備、讀取、套用、繪製。另列等待、回呼間隔與超支。CallbackBudgetMet 只涵蓋已量測的處理和 UI 預算。FullAcceptance 固定為 Not assessed。首屏可操作性、未插樁主測、背景送畫、逐幀實際呈現與像素一致性另驗。
 

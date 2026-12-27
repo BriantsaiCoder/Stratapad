@@ -29,16 +29,51 @@ $hardware=[ordered]@{
 if ($Mode -in 'Wheel','Drag') {
     Add-Type -TypeDefinition @'
 using System;
+using System.ComponentModel;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 public static class WheelProbe {
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern SafeWaitHandle CreateWaitableTimerExW(IntPtr attr, IntPtr name, uint flags, uint access);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool SetWaitableTimer(SafeWaitHandle timer, ref long due, int period, IntPtr callback, IntPtr arg, bool resume);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern uint WaitForSingleObject(SafeWaitHandle timer, uint timeout);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr hwnd, ref long point);
-    [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr hwnd, uint msg, IntPtr wp, IntPtr lp);
-    public static void Scroll(IntPtr hwnd) {
-        long pt = (180L << 32) | 200L;
-        if (hwnd == IntPtr.Zero || GetForegroundWindow() != hwnd || !ClientToScreen(hwnd, ref pt) ||
-            !PostMessageW(hwnd, 0x20a, new IntPtr(-120 << 16), new IntPtr((int)((pt >> 16 & 0xffff0000L) | (pt & 0xffff)))))
-            throw new InvalidOperationException("Keep the test viewer in front.");
+    [DllImport("user32.dll", SetLastError=true)] static extern bool PostMessageW(IntPtr hwnd, uint msg, IntPtr wp, IntPtr lp);
+    static Win32Exception Failure(string api, int index) {
+        int code = Marshal.GetLastWin32Error();
+        return new Win32Exception(code, api + " failed (Win32 " + code + ", sent " + index + ")");
+    }
+    public static void Run(IntPtr hwnd, long[] sent, long[] returned) {
+        // High-resolution, auto-reset timer. Only request SYNCHRONIZE and TIMER_MODIFY_STATE.
+        using (var timer = CreateWaitableTimerExW(IntPtr.Zero, IntPtr.Zero, 2, 0x100002)) {
+            if (timer.IsInvalid) throw Failure("CreateWaitableTimerExW", 0);
+            long hz = Stopwatch.Frequency;
+            long start = Stopwatch.GetTimestamp();
+            for (int i = 0; i < sent.Length; i++) {
+                // Anchor deadlines to the same origin. Keep late and catch-up samples.
+                long target = start + i * hz / 60;
+                long remaining;
+                while ((remaining = target - Stopwatch.GetTimestamp()) > 0) {
+                    long due = -Math.Max(1L, remaining * 10000000L / hz);
+                    if (!SetWaitableTimer(timer, ref due, 0, IntPtr.Zero, IntPtr.Zero, false))
+                        throw Failure("SetWaitableTimer", i);
+                    uint status = WaitForSingleObject(timer, 1000);
+                    if (status == 258) throw new TimeoutException("Wheel timer timed out after " + i + " messages");
+                    if (status != 0) throw Failure("WaitForSingleObject", i);
+                }
+                long pt = (180L << 32) | 200L;
+                if (hwnd == IntPtr.Zero || GetForegroundWindow() != hwnd || !ClientToScreen(hwnd, ref pt))
+                    throw new InvalidOperationException("Lost test window after " + i + " messages");
+                IntPtr pos = new IntPtr((int)((pt >> 16 & 0xffff0000L) | (pt & 0xffff)));
+                sent[i] = Stopwatch.GetTimestamp();
+                if (!PostMessageW(hwnd, 0x20a, new IntPtr(-120 << 16), pos)) throw Failure("PostMessageW", i);
+                returned[i] = Stopwatch.GetTimestamp();
+            }
+        }
     }
 }
 '@
@@ -54,6 +89,8 @@ $reports = foreach ($round in 1..$Rounds) {
     $cost=$null
     $code=$null
     $gesture=$null
+    $sent=$null
+    $failed=$false
     try {
         # Keep the native handle alive through WaitForExit on Windows PowerShell 5.1.
         $null=$p.Handle
@@ -76,12 +113,10 @@ $reports = foreach ($round in 1..$Rounds) {
                 $p.Refresh()
                 $cost=@{PrivateBytes=$p.PrivateMemorySize64; CPUPercent=100*($p.TotalProcessorTime-$cpu).TotalMilliseconds/$clock.Elapsed.TotalMilliseconds}
             } elseif ($Mode -eq 'Wheel') {
-                $clock=[Diagnostics.Stopwatch]::StartNew()
-                foreach ($i in 0..119) {
-                    $remaining=$i*1000/60-$clock.Elapsed.TotalMilliseconds
-                    if ($remaining -gt 0) { Start-Sleep -Milliseconds ([int]$remaining) }
-                    [WheelProbe]::Scroll($p.MainWindowHandle)
-                }
+                $sent=[long[]]::new(120)
+                $returned=[long[]]::new(120)
+                $hz=[Diagnostics.Stopwatch]::Frequency
+                [WheelProbe]::Run($p.MainWindowHandle,$sent,$returned)
                 Start-Sleep -Milliseconds 700
             } elseif ($Mode -eq 'Drag') {
                 Write-Host 'Drag the vertical scrollbar for 10 seconds.'
@@ -104,18 +139,40 @@ $reports = foreach ($round in 1..$Rounds) {
         $result.Round=$round
         $result.ProcessId=$p.Id
         $result.Idle=$cost
+        if ($null -ne $sent) { $result.Wheel=Get-WheelTiming $sent $returned $hz }
         $result
     } catch {
+        $failed=$true
         if ($p.HasExited) { $code=$p.ExitCode }
         $failure=[ordered]@{Mode=$Mode; Round=$round; ExitCode=$code; Log=$log; Reason=$_.Exception.Message}
-        $failure | ConvertTo-Json | Set-Content -LiteralPath "$directory\failure.json" -Encoding UTF8
+        try { $failure | ConvertTo-Json | Set-Content -LiteralPath "$directory\failure.json" -Encoding UTF8 }
+        catch { Write-Warning "Cannot save failure.json: $($_.Exception.Message)" -WarningAction Continue }
         throw ($failure | ConvertTo-Json -Compress)
     } finally {
-        if (!$p.HasExited) {
-            $null=$p.CloseMainWindow()
-            if (!$p.WaitForExit(5000)) { $p.Kill() }
+        try {
+            try {
+                if (!$p.HasExited) {
+                    $null=$p.CloseMainWindow()
+                    if (!$p.WaitForExit(5000)) { $p.Kill() }
+                }
+            } finally { $p.Dispose() }
+        } catch {
+            if (!$failed) {
+                $failed=$true
+                throw
+            }
+            Write-Warning "Viewer cleanup failed: $($_.Exception.Message)" -WarningAction Continue
+        } finally {
+            if ($null -ne $sent) {
+                try {
+                    @{Frequency=$hz; SendTicks=$sent; ReturnTicks=$returned} | ConvertTo-Json |
+                        Set-Content -Encoding UTF8 -LiteralPath "$directory\$round.wheel.json"
+                } catch {
+                    if (!$failed) { throw }
+                    Write-Warning "Cannot save wheel timing: $($_.Exception.Message)" -WarningAction Continue
+                }
+            }
         }
-        $p.Dispose()
     }
 }
 $reports=@($reports)
@@ -131,6 +188,8 @@ if ($Baseline) { try {
     $summary.BaselineSHA256=$old.ExeSHA256
     for ($i=0;$i -lt $Rounds;$i++) {
         $r=$reports[$i]; $b=$old.Runs[$i]
+        if ($Mode -eq 'Wheel' -and (!$b.PSObject.Properties['Wheel'] -or
+            $b.Wheel.Schedule -ne $r.Wheel.Schedule)) { throw 'Incompatible wheel schedule' }
         foreach ($field in 'Width','Height','Scale','MilliHz','Cache') {
             if ($r[$field] -ne $b.$field) { throw "Incompatible baseline field: $field" }
         }

@@ -10,6 +10,27 @@ function Get-Distribution([long[]]$Values) {
     }
 }
 
+function Get-WheelTiming([long[]]$Sent, [long[]]$Returned, [long]$Frequency) {
+    if ($Sent.Count -ne 120 -or $Returned.Count -ne 120 -or $Frequency -le 0) { throw 'Invalid wheel timing' }
+    $durations=for ($i=0; $i -lt $Sent.Count; $i++) {
+        if ($Sent[$i] -le 0 -or $Returned[$i] -lt $Sent[$i] -or
+            ($i -gt 0 -and $Sent[$i] -lt $Returned[$i-1])) { throw 'Invalid wheel call' }
+        ($Returned[$i]-$Sent[$i]) * 1e9 / $Frequency
+    }
+    $gaps=for ($i=1; $i -lt $Sent.Count; $i++) {
+        $ticks=$Sent[$i]-$Sent[$i-1]
+        if ($ticks -le 0) { throw 'Non-monotonic wheel timing' }
+        $ticks * 1e9 / $Frequency
+    }
+    [ordered]@{
+        Schedule='waitable-60Hz-v1'; Frequency=$Frequency; SendTicks=$Sent; ReturnTicks=$Returned
+        PostMessage=Get-Distribution $durations
+        Gap=Get-Distribution $gaps
+        LongIntervals=@($gaps | Where-Object { $_ -ge 25000000 }).Count
+        Under5Ms=@($gaps | Where-Object { $_ -lt 5000000 }).Count
+    }
+}
+
 function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode, [switch]$LegacyNoPrefetch) {
     if ($ExitCode -eq 124) { throw 'Viewer deadline exceeded' }
     if ($ExitCode -and ($ExitCode -ne 1 -or $Mode -ne 'Bench')) { throw "Abnormal exit $ExitCode" }
