@@ -2,6 +2,12 @@ slint::slint! {
     #[edition = "1.19"]
     import { AboutSlint, Button, LineEdit, Palette } from "std-widgets.slint";
 
+    // Geometry and colors of the document rows, for the native text surface.
+    export struct Surface {
+        scale: float, top: length, width: length, rows: int, cover: length,
+        cell: length, control: length, visible: bool,
+        ink: brush, paper: brush, gutter: brush,
+    }
     export struct Run { column: int, wide: bool, control: bool, content: string }
     component Rail inherits Rectangle {
         in property <bool> across;
@@ -69,6 +75,19 @@ slint::slint! {
         out property <int> rows: max(1, floor((view.height - 18px) / root.line-height-px));
         out property <int> cols: max(1, floor((view.width - 118px) / root.cell));
         in property <float> fraction;
+        // True while the native surface shows the rows. Slint draws them otherwise.
+        in property <bool> painted;
+        out property <Surface> surface: {
+            scale: 1px / 1phx, top: view.absolute-position.y, width: view.width - 17px,
+            rows: root.rows, cover: root.read-error == "" ? 0px : 62px,
+            cell: root.cell, control: root.control-size,
+            visible: root.opened && !root.about && !root.typing,
+            ink: Palette.foreground, paper: Palette.background, gutter: Palette.alternate-background,
+        };
+        callback restyle();
+        changed surface => { root.restyle(); }
+        private property <[string]> no-lines;
+        private property <length> control-size: 16px * (measure.preferred-width / max(1px, control-measure.preferred-width));
         callback seek(float);
         callback scroll(int);
         callback pan(int);
@@ -158,7 +177,7 @@ slint::slint! {
             view := Rectangle {
                 vertical-stretch: 1; clip: true;
                 if root.opened: Rectangle { x: 0px; width: 84px; background: Palette.alternate-background; }
-                for line[index] in root.lines: Rectangle {
+                for line[index] in root.painted && root.surface.visible ? root.no-lines : root.lines: Rectangle {
                     y: Math.mod(index + root.lines.length - root.first, max(1,root.lines.length)) * root.line-height-px;
                     height: root.line-height-px;
                     Text {
@@ -170,7 +189,7 @@ slint::slint! {
                     for run in root.runs(line): Text {
                         x: 96px + root.cell * run.column;
                         font-family: run.control ? control-measure.font-family : run.wide ? root.cjk : root.mono;
-                        font-size: run.control ? 16px * (measure.preferred-width / max(1px, control-measure.preferred-width))
+                        font-size: run.control ? root.control-size
                                    : run.wide ? 2 * root.cell : 16px;
                         horizontal-alignment: left;
                         vertical-alignment: center; color: Palette.foreground; text: run.content;

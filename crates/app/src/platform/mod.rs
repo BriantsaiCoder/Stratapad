@@ -1,3 +1,5 @@
+pub mod text;
+
 pub fn read_error(e: &std::io::Error) -> &'static str {
     use std::io;
     #[cfg(windows)]
@@ -121,6 +123,21 @@ pub fn exit_on_timeout() -> ! {
     std::process::exit(124)
 }
 
+/// Native window handle for the text surface. Zero where it is unsupported.
+pub fn window_id(window: &slint::Window) -> isize {
+    use slint::winit_030::{
+        WinitWindowAccessor,
+        winit::raw_window_handle::{HasWindowHandle, RawWindowHandle},
+    };
+    window
+        .with_winit_window(|w| match w.window_handle().ok()?.as_raw() {
+            RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+            _ => None,
+        })
+        .flatten()
+        .unwrap_or(0)
+}
+
 pub fn is_mac() -> bool {
     cfg!(target_os = "macos")
 }
@@ -138,10 +155,6 @@ pub fn cjk() -> &'static str {
     reason = "System file picker with an owned UTF-16 result buffer"
 )]
 pub fn pick(window: &slint::Window) -> Result<Option<std::path::PathBuf>, ()> {
-    use slint::winit_030::{
-        WinitWindowAccessor,
-        winit::raw_window_handle::{HasWindowHandle, RawWindowHandle},
-    };
     use std::os::windows::ffi::OsStringExt;
 
     // OPENFILENAMEW uses one-byte packing only on Win32 x86.
@@ -177,13 +190,10 @@ pub fn pick(window: &slint::Window) -> Result<Option<std::path::PathBuf>, ()> {
         fn GetOpenFileNameW(dialog: *mut OpenFile) -> i32;
         fn CommDlgExtendedError() -> u32;
     }
-    let owner = window
-        .with_winit_window(|w| match w.window_handle().ok()?.as_raw() {
-            RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
-            _ => None,
-        })
-        .flatten()
-        .ok_or(())?;
+    let owner = match window_id(window) {
+        0 => return Err(()),
+        id => id,
+    };
     let mut path = vec![0u16; 32768];
     let filter: Vec<_> = "所有檔案\0*.*\0文字與記錄檔\0*.txt;*.log;*.csv\0\0"
         .encode_utf16()

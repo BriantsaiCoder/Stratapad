@@ -17,6 +17,17 @@ unsafe_code = "deny"
 [dependencies]
 stratapad-core = { path = "../core" }
 tracing = { version = "0.1.45", default-features = false, features = ["std"] }
-slint = { version = "1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-femtovg", "compat-1-2","unstable-winit-030"] }
+slint = { version = "1.19.1", default-features = false, features = ["std", "backend-winit", "compat-1-2","unstable-winit-030"] }
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt"] }
 notify = "9.0.1"
+
+[target.'cfg(not(windows))'.dependencies]
+slint = { version = "1.19.1", default-features = false, features = ["renderer-femtovg"] }
+
+# Slint paints the controls in software. Document rows use WARP directly.
+[target.'cfg(windows)'.dependencies]
+slint = { version = "1.19.1", default-features = false, features = ["renderer-software"] }
+windows = { version = "0.62.2", features = [
+    "Win32_Graphics_Direct2D_Common", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_DirectWrite", "Win32_Graphics_Dwm", "Win32_Graphics_Dxgi_Common", "Win32_System_Performance", "Win32_System_Threading", "Win32_Security",
+] }

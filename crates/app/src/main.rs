@@ -25,6 +25,7 @@ fn input_preview(
     (SharedString::from(left) + preedit.as_str(), right.into())
 }
 
+use platform::text;
 use std::{
     io,
     path::PathBuf,
@@ -114,6 +115,7 @@ fn worker(
     requests: Arc<Mutex<Request>>,
     rx: mpsc::Receiver<()>,
     wake: mpsc::SyncSender<()>,
+    painter: Option<Arc<text::Painter>>,
     probe: bool,
     #[cfg(feature = "perf-trace")] start: Instant,
 ) {
@@ -198,6 +200,7 @@ fn worker(
         }
         let queued = mailbox.clone();
         let latest = requests.clone();
+        let painter = painter.clone();
         let deliver = move |ui: Pad| {
             let arrived = Instant::now();
             let (req, started, finished, result, manual) = queued
@@ -220,7 +223,14 @@ fn worker(
                         pending.seek = None;
                     }
                     drop(pending);
-                    display(&ui, &req, frame);
+                    let rows = display(&ui, &req, frame);
+                    if let Some(painter) = &painter {
+                        painter.submit(text::Job {
+                            rows: Some(rows),
+                            sent: manual.then_some(req.sent),
+                            ..text_job(&ui)
+                        });
+                    }
                     if manual {
                         measure::update([
                             req.entered,
@@ -261,7 +271,31 @@ fn worker(
     }
 }
 
-fn display(ui: &Pad, req: &Request, frame: Frame) {
+fn text_job(ui: &Pad) -> text::Job {
+    let s = ui.get_surface();
+    let px = |v: f32| (v * s.scale).round().max(0.) as u32;
+    let rgb = |brush: slint::Brush| brush.color().as_argb_encoded() & 0xff_ffff;
+    text::Job {
+        window: platform::window_id(ui.window()),
+        style: text::Style {
+            width: px(s.width),
+            height: s.rows.max(0) as u32 * px(24.),
+            top: px(s.top),
+            cover: px(s.cover),
+            scale: s.scale,
+            cell: s.cell,
+            control: s.control,
+            ink: rgb(s.ink),
+            paper: rgb(s.paper),
+            gutter: rgb(s.gutter),
+            visible: s.visible,
+        },
+        rows: None,
+        sent: None,
+    }
+}
+
+fn display(ui: &Pad, req: &Request, frame: Frame) -> Vec<text::Row> {
     let path = req.path.as_ref().unwrap();
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     ui.set_label(name.as_ref().into());
@@ -313,6 +347,7 @@ fn display(ui: &Pad, req: &Request, frame: Frame) {
     }
     ui.set_first(first as i32);
     ui.window().with_winit_window(|win| win.request_redraw());
+    numbers.into_iter().zip(frame.page.rows).collect()
 }
 
 fn arm_exit_deadline(limit: std::time::Duration) {
@@ -388,7 +423,47 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if probe {
         arm_exit_deadline(std::time::Duration::from_secs(30));
     }
+    // Loading the text surface takes longer than creating the window.
+    let window = Arc::new(std::sync::OnceLock::<slint::Weak<Pad>>::new());
+    let owner = window.clone();
+    let seen = AtomicBool::new(false);
+    let report = measure::reporter(probe);
+    let notes = report.clone();
+    let painter = text::Painter::start(move |shown| {
+        #[cfg(feature = "perf-trace")]
+        perf::paint(start, shown.as_ref().ok());
+        let shown = shown.map_err(|e| notes("error", e)).ok();
+        if shown.is_none() {
+            // Slint already holds the current rows, so it can take over.
+            if let Some(ui) = owner.get() {
+                let _ = ui.upgrade_in_event_loop(|ui| {
+                    ui.set_painted(false);
+                    measure::painted(None);
+                });
+            }
+        } else if shown.is_some_and(|s| s.sent.is_some())
+            && (probe || !seen.swap(true, Ordering::Relaxed))
+        {
+            let _ = slint::invoke_from_event_loop(move || measure::painted(shown));
+        }
+    })
+    .map(Arc::new);
+    #[cfg(feature = "perf-trace")]
+    if painter.is_none() {
+        perf::paint(start, None);
+    }
+    measure::select_backend()?;
     let ui = Pad::new()?;
+    let _ = window.set(ui.as_weak());
+    ui.set_painted(painter.is_some());
+    if let Some(painter) = painter.clone() {
+        let handle = ui.as_weak();
+        ui.on_restyle(move || {
+            if let Some(ui) = handle.upgrade() {
+                painter.submit(text_job(&ui));
+            }
+        });
+    }
     ui.set_measuring(probe);
     ui.set_mac(platform::is_mac());
     ui.set_cjk(platform::cjk().into());
@@ -408,8 +483,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .collect::<Vec<_>>(),
         ))
     });
-    let report = measure::reporter(probe);
-    measure::attach(&ui, start, probe, report.clone())?;
+    measure::attach(&ui, start, probe, report.clone());
     let (tx, rx) = mpsc::sync_channel(1);
     let pending = Arc::new(Mutex::new(Request::initial(start)));
     let inbox = pending.clone();
@@ -443,12 +517,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Pause,
     }
     let send = tx.clone();
+    let text = painter.clone();
     let thread = std::thread::spawn(move || {
         worker(
             handle,
             inbox,
             rx,
             send,
+            text,
             probe,
             #[cfg(feature = "perf-trace")]
             start,
@@ -633,8 +709,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let hidden = ui.hide();
     drop(ui);
     join_worker(thread, probe, std::time::Duration::from_secs(2))?;
+    drop(painter);
     #[cfg(feature = "perf-trace")]
-    perf::flush()?;
+    perf::flush(start)?;
     hidden?;
     result?;
     if probe {
