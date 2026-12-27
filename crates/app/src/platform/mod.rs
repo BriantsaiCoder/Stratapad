@@ -70,6 +70,14 @@ pub fn protect_ime_shortcuts(ui: &crate::ui::Pad, dropped: impl Fn(std::path::Pa
     use slint::ComponentHandle;
     use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
 
+    let handle = ui.as_weak();
+    ui.on_bypass_ime(move || {
+        if let Some(ui) = handle.upgrade()
+            && ui.get_digits()
+        {
+            ui.window().with_winit_window(|w| w.set_ime_allowed(false));
+        }
+    });
     {
         // Microsoft Bopomofo can commit between Ctrl-down and the shortcut key.
         let handle = ui.as_weak();
@@ -79,6 +87,13 @@ pub fn protect_ime_shortcuts(ui: &crate::ui::Pad, dropped: impl Fn(std::path::Pa
                 && handle.upgrade().is_some_and(|u| !u.get_composing())
             {
                 dropped(path.clone());
+            }
+            if let WindowEvent::MouseInput { .. } = event
+                && let Some(ui) = handle.upgrade()
+                && ui.get_digits()
+            {
+                // Slint turns the input method on again for a click in the focused field.
+                slint::Timer::single_shot(Default::default(), move || ui.invoke_bypass_ime());
             }
             if !cfg!(target_os = "windows") {
                 return EventResult::Propagate;

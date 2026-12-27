@@ -106,6 +106,10 @@ slint::slint! {
         changed rows => { root.scroll(0); }
         changed cols => { root.scroll(0); }
         in property <bool> ime-control;
+        // Line numbers are plain digits, which an input method would turn into phonetic symbols.
+        out property <bool> digits: entry.has-focus;
+        callback bypass-ime();
+        changed digits => { if (root.digits) { root.bypass-ime(); } }
         out property <bool> composing: proxy.preedit-text != "" || root.ime-control;
         MenuBar {
             Menu {
