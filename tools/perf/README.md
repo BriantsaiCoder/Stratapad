@@ -18,10 +18,11 @@ Get-Content -Raw "$base\report.json" | ConvertFrom-Json | Select-Object -ExpandP
 & $run @args1 -Mode Idle
 ```
 
-每次產生獨立的 `target\perf\<GUID>`，預設五輪。可用 `-Rounds 1` 做工具自測。每輪保留 stderr 原始記錄，全部有效才寫 report.json。無法確認位置、更新率、退出原因、樣本完整性或比較環境時應重測。用同樣模式、輪數、資料、硬體、視窗和更新率的報告比較。負的時間差代表改善。另記錄 Git 版本和快取狀況。計算檔案雜湊會預熱快取，這組數據不能當成冷啟動成績。
+每次產生獨立的 `target\perf\<GUID>`，預設五輪。可用 `-Rounds 1` 做工具自測。每輪保留 stderr 原始記錄，全部有效才寫 report.json。無法確認位置、更新率、退出原因、樣本完整性或比較環境時應重測。用同樣模式、輪數、資料、硬體、視窗和更新率的報告比較。負的時間差代表改善。另記錄 Git 版本和快取狀況。計算檔案雜湊會預熱快取，這組數據不能當成冷啟動成績。加上 `-Cold` 會在每輪啟動前以不經快取的方式開啟 EXE 與語料，讓 NTFS 捨棄檔案快取，Cache 欄位會分開標示。已載入的系統 DLL 不受影響，等同開機後首次啟動須另測。
 
 - Bench 走既有 --bench，每輪往下捲動 300 次，各 3 行。核對逐幀首列、最終第 901 行、慢幀及回呼間隔統計。程式因超時結束時保留 ExitCode 1 和慢幀，工具仍可成功。其他異常退出會中止。保留第一幀開檔到捲動的間隔以便交叉核對。
 - Wheel 與 Drag 請保持檢視器在最前面。Wheel 在約兩秒內向這個視窗送出 120 個滾輪訊息，核對第 361 行。InputsWithoutSeparateDraw 僅表示沒有獨立回呼的輸入數。Drag 在前景等待 1.5 秒後提供約十秒拖曳垂直捲軸，須移離首列，另記錄路徑和放開位置。兩者把首屏到首次移動的間隔另列為 OpenToMovementMs，工作時間仍從首次移動計算。人為停頓要另查。自動訊息無法取代實際手動操作。
+- Slint 以最近一次滑鼠移動的位置判定滾輪目標。取得焦點後先把指標移進文字區，停在標題列會讓整輪沒有捲動，工具會回報 Incomplete movement。
 - Wheel 使用 Windows 高解析度計時器，以同一起點排定 60 Hz。每輪 Wheel.SendTicks、ReturnTicks 記錄 PostMessageW 呼叫前與成功後的 Stopwatch 時戳，除以 Frequency 可換算為秒。每輪另存 <code>輪次.wheel.json</code>，中斷時未取得的時間為 0。Wheel.PostMessage 列出送出呼叫耗時（ms），Wheel.Gap 為 119 個輸入間隔的分布（ms）。Wheel.LongIntervals 計算 ≥25 ms，Wheel.Under5Ms 計算 <5 ms。保留延遲與追趕樣本，不能當成程式接收時間或從回呼間隔扣除。比較時須使用相同 Wheel.Schedule，舊報告需重新量測。
 - Blank 記錄程式內第一次繪製回呼。Idle 開啟檔案後等待 12 秒，再量十秒程序 CPU（單核心為 100%）與結束時私有記憶體。須另確認已完成索引及無工作，否則只作診斷。
 - trace1 標頭依序為首次回呼 ns、視窗寬高 px、更新率 mHz、縮放、失效旗標。frame 欄位為首列及相對啟動的請求、送出、開始讀取、讀完、送達、套用完成、繪製前後時間 ns。上限共 4,096 筆，超限整輪失效。報告採最近排名百分位數，單位 ms。Work 加總準備、讀取、套用、繪製。另列等待、回呼間隔與超支。CallbackBudgetMet 只涵蓋已量測的處理和 UI 預算。FullAcceptance 固定為 Not assessed。首屏可操作性、未插樁主測、背景送畫、逐幀實際呈現與像素一致性另驗。
@@ -41,3 +42,9 @@ Get-Content -Raw "$base\report.json" | ConvertFrom-Json | Select-Object -ExpandP
 M2-B 使用 trace2，在原標頭尾端附上預讀記錄數。舊 trace1 只供無預讀的基準版本使用。每筆 prefetch 包含原請求送出時間、準備鄰列的耗時（ns）及 ready 或 cancelled。Read 計入讀取整個區塊的成本，預讀只處理已讀入資料。WithPrefetch 在 Work 上加回按送出時間配對的預讀，兩段工作可能與繪製重疊。SlowWithPrefetch 列出合計 ≥16 ms 的首列。PrefetchTotalMs 包含未配對項目。缺少記錄時拒絕樣本，UnpairedPrefetch 非零時 CallbackBudgetMet 為空值，須另查。
 
 預設要求 trace2。必須重跑沒有預讀功能的舊版基準時，核對該版來源和 EXE 雜湊後才加 `-LegacyNoPrefetch`，該輪會標記 LegacyNoPrefetch。此選項只收 trace1，不適用於任何會做預讀的版本，包括曾經沿用 trace1 的開發中版本。一般版本比較可以直接使用已確認的舊基準報告。
+
+M2-C 使用 trace3。標頭在 trace2 之後加上文字畫面筆數、其他 UI 重畫筆數、回退旗標及 displayed 筆數。每筆 paint 依序為請求送出、排入佇列、開始、結束時間（ns）、本次新畫的列數及 Present 編號。結束時間取自 WARP 完成事件，包含實際繪製與送畫，不能當成已顯示的時間。每筆 redraw 為沒有新頁面的 UI 重畫起訖。TextSurface 列出 WARP、Slint 或 SlintFallback（強制回退或執行中改由 Slint 畫文字列）。Text 計入 Work，TextQueue 為排隊時間，包含為避開合成器取用時刻、每個更新週期只送一頁而刻意等待的時間，UnshownRows 列出沒有對應文字畫面的首列，代表該次輸入在繪製前就被更新的頁面合併，另行列出而不計入單幀預算，造成的空檔仍計入長間隔，OverBudget 另列超過 2 ms 的其他 UI 重畫（OtherRedraw），SlowRedraws 列出首屏後達 8 ms 的重畫。每筆 displayed 為實際顯示的證據，依序為 Present 編號、顯示時的螢幕更新序號、時鐘讀值（ns）、該讀值比顯示晚幾個更新週期。來源為 DXGI `GetFrameStatistics`，由文字執行緒在等待下一頁時約每 0.2 ms 查詢一次，結束前再查一次。DisplayLongIntervals 以更新序號相減計算，超過 1 即為長間隔。UnobservedDisplayRows 列出沒有顯示紀錄的首列，可能是被下一頁取代或查詢沒趕上，不能直接當成漏幀。Bench 每頁約 3 ms，多數頁面本來就會被取代。設定環境變數 `STRATAPAD_SLINT_TEXT=1` 可強制走 Slint 文字列，用來驗證回退路徑。
+
+Bench 會在開檔前先查一次螢幕更新率，並把首屏文字留到結束才輸出。這兩項只存在於量測模式，合計曾在首次捲動前造成約 70 ms 停頓，舊報告的首次捲動間隔包含這段成本。
+
+近乎閒置的 VM 會被宿主降速。固定 1 ms 的計算可能拉長到 10 ms 以上，喚醒也可能晚 10 ms 以上。比較版本時應交錯執行，所有輪次都要列出，禁止用背景負載改善成績。

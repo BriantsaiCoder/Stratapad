@@ -35,7 +35,7 @@ function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode, [switc
     if ($ExitCode -eq 124) { throw 'Viewer deadline exceeded' }
     if ($ExitCode -and ($ExitCode -ne 1 -or $Mode -ne 'Bench')) { throw "Abnormal exit $ExitCode" }
     $header = @($Lines -cmatch '^trace\d+ ')
-    if ($header.Count -ne 1 -or $header[0] -cnotmatch '^trace[12] ([1-9]\d*) (\d+) (\d+) (\d+) (\d+(?:\.\d+)?) 0(?: (\d+))?$' -or
+    if ($header.Count -ne 1 -or $header[0] -cnotmatch '^trace(?:1|(?=2 (?:\S+ ){6}\d+$)2|(?=3 (?:\S+ ){10}\d+$)3) ([1-9]\d*) (\d+) (\d+) (\d+) (\d+(?:\.\d+)?) 0(?: (\d+))?(?: (\d+) (\d+) ([01]) (\d+))?$' -or
         @($Lines -ceq 'trace_end').Count -ne 1) { throw 'Missing, truncated, overflowed or unstable trace' }
     $report = [ordered]@{
         Mode = $Mode; FirstDrawMs = [long]$Matches[1] / 1e6
@@ -46,8 +46,17 @@ function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode, [switc
     $begin = [array]::IndexOf($Lines,$header[0])
     $report.LegacyNoPrefetch = $header[0].StartsWith('trace1 ')
     if ($report.LegacyNoPrefetch -ne $LegacyNoPrefetch.IsPresent) { throw 'Unexpected trace version' }
+    $layered = $header[0].StartsWith('trace3 ')
+    $painted = $layered -and $Matches[9] -eq '0'
+    $report.TextSurface = $(if ($painted) { 'WARP' } elseif ($layered) { 'SlintFallback' } else { 'Slint' })
+    $paints = @($Lines -cmatch '^paint \d')
+    $redraws = @($Lines -cmatch '^redraw ')
+    if ($layered -and ([int]$Matches[7] -ne $paints.Count -or [int]$Matches[8] -ne $redraws.Count)) { throw 'Incomplete paint trace' }
+    # Pages that DXGI frame statistics placed on a display refresh.
+    $displays = @($Lines -cmatch '^displayed ')
+    if ($layered -and [int]$Matches[10] -ne $displays.Count) { throw 'Incomplete display trace' }
     $costs = @($Lines -cmatch '^prefetch ')
-    if ($header[0].StartsWith('trace2 ') -ne $Matches.ContainsKey(6) -or [int]$Matches[6] -ne $costs.Count) {
+    if ($report.LegacyNoPrefetch -eq $Matches.ContainsKey(6) -or [int]$Matches[6] -ne $costs.Count) {
         throw 'Incomplete prefetch trace'
     }
     $report.CancelledPrefetch=0
@@ -57,13 +66,37 @@ function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode, [switc
         $prefetch.Add([long]$Matches[1],[long]$Matches[2])
         if ($Matches[3] -eq 'cancelled') { $report.CancelledPrefetch++ }
     }
+    # Background text: request, queued, begin and end times, new rows and present count.
+    $paint = @{}
+    foreach ($item in $paints) {
+        if ($item -cnotmatch '^paint \d+( \d+){5}$') { throw 'Malformed paint' }
+        [long[]]$v = $item.Split(' ')[1..6]
+        if ($v[1] -lt $v[0] -or $v[2] -lt $v[1] -or $v[3] -lt $v[2]) { throw 'Non-monotonic paint' }
+        $paint.Add($v[0],$v)
+    }
+    $display = @{}
+    $lastPresent = 0L
+    foreach ($item in $displays) {
+        if ($item -cnotmatch '^displayed [1-9]\d*( \d+){3}$') { throw 'Malformed display' }
+        [long[]]$v = $item.Split(' ')[1..4]
+        # The clock belongs to a refresh that can be later than the page's own.
+        $v[2] -= [long]($v[3] * 1e12 / $report.MilliHz)
+        if ($v[0] -le $lastPresent) { throw 'Out-of-order display' }
+        $lastPresent = $v[0]
+        $display.Add($v[0],$v)
+    }
+    # Every UI draw without a new page, so no UI work above 2 ms goes unlisted.
+    $report.OtherRedraws = @(foreach ($item in $redraws) {
+        if ($item -cnotmatch '^redraw (\d+) (\d+)$' -or [long]$Matches[2] -lt [long]$Matches[1]) { throw 'Malformed redraw' }
+        [ordered]@{AtMs=[long]$Matches[1]/1e6; Ms=([long]$Matches[2]-[long]$Matches[1])/1e6}
+    })
     $end = [array]::IndexOf($Lines,'trace_end')
     $records = @($Lines -cmatch '^frame ')
     if ($end -ne $begin + 1 + $records.Count -or !$report.Width -or !$report.Height -or !$report.MilliHz -or !$report.Scale) {
         throw 'Invalid trace bounds or monitor information'
     }
     if ($Mode -eq 'Blank') {
-        if ($records.Count -or $ExitCode -or $costs.Count) { throw 'Invalid blank run' }
+        if ($records.Count -or $ExitCode -or $costs.Count -or $paints.Count) { throw 'Invalid blank run' }
         return $report
     }
     if (!$records.Count) { throw 'Missing frames' }
@@ -74,6 +107,8 @@ function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode, [switc
         $report.PrefetchTotalMs = ($prefetch.Values | Measure-Object -Sum).Sum / 1e6
     }
     $previous = 0L
+    $shown = 0L
+    $report.UnshownRows = @()
     $lastLine = 0L
     $missed = 0L
     $long = 0
@@ -86,21 +121,31 @@ function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode, [switc
             if ($f[$i] -lt $f[$i-1]) { throw 'Non-monotonic frame' }
         }
         if ($f[8] -le $previous) { throw 'Out-of-order draw' }
+        # A page is out after both its controls and its background text.
+        $ink = $paint[$f[2]]
+        $done = $f[8]
+        if ($ink) { $done = [math]::Max($done,$ink[3]) }
         if ($previous -and $Mode -in 'Wheel','Drag','Idle' -and !$frames.Count -and $f[0] -eq 1) {
             $report.OpeningRedraws++
             $previous = $f[8]
+            $shown = $done
             continue
         }
         if ($Mode -eq 'Bench' -and $previous -and $f[0] -ne 1 + 3 * ($frames.Count + 1)) { throw 'Unexpected row' }
         if ($Mode -eq 'Wheel' -and $previous -and ($f[0] -le $lastLine -or ($f[0]-1)%3)) { throw 'Invalid wheel movement' }
         if ($previous -eq 0) {
             if ($f[0] -ne 1) { throw 'Missing opening row' }
-            $opening = $f[8]
+            if ($painted -and !$ink) { throw 'Missing opening text' }
+            $opening = $done
             $report.FirstContentMs = $opening / 1e6
         } else {
-            $gap = $f[8] - $previous
-            if ($Mode -ne 'Bench' -and !$frames.Count) {
-                $report.OpenToMovementMs = ($f[8] - $opening) / 1e6
+            $gap = $done - $shown
+            if ($painted -and !$ink) {
+                # Replaced by a newer page before the text thread took it.
+                $report.UnshownRows += $f[0]
+                $gap = $null
+            } elseif ($Mode -ne 'Bench' -and !@($frames | Where-Object Shown).Count) {
+                $report.OpenToMovementMs = ($done - $opening) / 1e6
                 $gap = $null
             } else {
                 $cycles = [math]::Floor($gap * [double]$report.MilliHz / 1e12 + .5)
@@ -108,16 +153,21 @@ function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode, [switc
             }
             $cost=[long]$prefetch[$f[2]]
             $prefetch.Remove($f[2])
-            $work=$f[2]-$f[1]+$f[4]-$f[3]+$f[6]-$f[5]+$f[8]-$f[7]
+            $text=$(if ($ink) { $ink[3]-$ink[2] } else { 0L })
+            $work=$f[2]-$f[1]+$f[4]-$f[3]+$f[6]-$f[5]+$f[8]-$f[7]+$text
             $frames.Add([pscustomobject]@{
                 Row = $f[0]; Prepare = $f[2]-$f[1]; Wake = $f[3]-$f[2]
                 Read = $f[4]-$f[3]; Delivery = $f[5]-$f[4]; Apply = $f[6]-$f[5]
                 Wait = $f[7]-$f[6]; Draw = $f[8]-$f[7]; Gap = $gap
                 Work = $work; WithPrefetch = $work+$cost
-                RequestToDraw = $f[8]-$f[1]
+                RequestToDraw = $done-$f[1]
+                Text = $text; TextQueue = $(if ($ink) { $ink[2]-$ink[1] } else { 0L })
+                Shown = !$painted -or $null -ne $ink
+                Done = $done; Display = $(if ($ink) { $display[$ink[5]] })
             })
         }
         $previous = $f[8]
+        if (!$painted -or $ink) { $shown = $done }
         $lastLine = $f[0]
     }
     $report.LastRow = $lastLine
@@ -138,7 +188,22 @@ function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode, [switc
         $report.CallbackLongPercent = 100 * $long / $gaps.Count
         $report.Gap = Get-Distribution $gaps
     }
-    if ($Mode -eq 'Wheel') { $report.InputsWithoutSeparateDraw = 120 - $frames.Count }
+    if ($display.Count) {
+        # Refresh numbers count whole display cycles, so no rounding is needed.
+        $report.Presentation = 'DXGI frame statistics'
+        $visible = @($frames | Where-Object { $null -ne $_.Display })
+        $report.DisplayedPages = $visible.Count
+        $report.UnobservedDisplayRows = @($frames | Where-Object { $_.Shown -and $null -eq $_.Display } | ForEach-Object Row)
+        $cycles = @(for ($i=1; $i -lt $visible.Count; $i++) { $visible[$i].Display[1]-$visible[$i-1].Display[1] })
+        $report.DisplayIntervals = $cycles.Count
+        $report.DisplayLongIntervals = @($cycles | Where-Object { $_ -gt 1 }).Count
+        if ($cycles.Count) {
+            $report.DisplayLongPercent = 100 * $report.DisplayLongIntervals / $cycles.Count
+            $report.DisplayMaxCycles = ($cycles | Measure-Object -Maximum).Maximum
+        }
+        if ($visible.Count) { $report.DoneToDisplay = Get-Distribution @($visible | ForEach-Object { $_.Display[2]-$_.Done }) }
+    }
+    if ($Mode -eq 'Wheel') { $report.InputsWithoutSeparateDraw = 120 - $frames.Count + $report.UnshownRows.Count }
     if ($Mode -in 'Wheel','Drag') {
         $report.FirstMovementRow = $frames[0].Row
         $report.FirstRequestToDrawMs = $frames[0].RequestToDraw / 1e6
@@ -149,7 +214,7 @@ function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode, [switc
         $report.Scope = 'Whole run movement only'
     }
     $report.OverBudget = @()
-    foreach ($key in 'Prepare','Wake','Read','Delivery','Apply','Wait','Draw','Work','WithPrefetch','RequestToDraw') {
+    foreach ($key in 'Prepare','Wake','Read','Delivery','Apply','Wait','Draw','Work','WithPrefetch','RequestToDraw','Text','TextQueue') {
         $report[$key] = Get-Distribution $frames.$key
         if ($key -in 'Prepare','Apply','Draw') {
             foreach ($frame in $frames) {
@@ -159,11 +224,17 @@ function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode, [switc
             }
         }
     }
+    foreach ($draw in $report.OtherRedraws) {
+        if ($draw.Ms -gt 2) { $report.OverBudget += @{Stage='OtherRedraw'; AtMs=$draw.AtMs; Ms=$draw.Ms} }
+    }
+    # Startup draws are listed above. Scrolling must also keep the others short.
+    $report.SlowRedraws = @($report.OtherRedraws | Where-Object { $_.Ms -ge 8 -and $_.AtMs*1e6 -gt $opening })
     $report.SlowRows = @($frames | Where-Object Work -ge 16000000 | ForEach-Object Row)
     $report.StallCandidates = @($frames | Where-Object Gap -ge 50000000 | ForEach-Object Row)
     $report.SlowWithPrefetch = @($frames | Where-Object WithPrefetch -ge 16000000 | ForEach-Object Row)
     $report.CallbackBudgetMet = !$report.SlowWithPrefetch.Count -and $report.Draw.P99 -lt 2 -and
-        $report.Prepare.Max -lt 8 -and $report.Apply.Max -lt 8 -and $report.Draw.Max -lt 8
+        $report.Prepare.Max -lt 8 -and $report.Apply.Max -lt 8 -and $report.Draw.Max -lt 8 -and
+        !$report.SlowRedraws.Count
     if ($report.UnpairedPrefetch) { $report.CallbackBudgetMet = $null }
     if ($Mode -eq 'Bench') {
         if ($report.SlowRows.Count -and $Lines -cnotcontains 'Stratapad: M0 frame processing >= 16 ms') {

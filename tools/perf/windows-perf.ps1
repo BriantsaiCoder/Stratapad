@@ -7,6 +7,7 @@ param(
     [ValidateRange(1,100)][int]$Rounds=5,
     [string]$Baseline,
     [switch]$LegacyNoPrefetch,
+    [switch]$Cold,
     [string]$OutputRoot='target\perf'
 )
 $ErrorActionPreference='Stop'
@@ -18,7 +19,7 @@ $file=Get-Item -LiteralPath $Fixture
 $directory=(New-Item -ItemType Directory -Path (Join-Path $OutputRoot ([guid]::NewGuid()))).FullName
 $hash=(Get-FileHash -LiteralPath $exePath).Hash
 $inputHash=(Get-FileHash -LiteralPath $file.FullName).Hash
-$cache='Warm-up by EXE and fixture hashing'
+$cache=$(if ($Cold) { 'Cached pages dropped before each round' } else { 'Warm-up by EXE and fixture hashing' })
 $os=Get-CimInstance Win32_OperatingSystem
 $hardware=[ordered]@{
     OS=$os.Version; Arch=$env:PROCESSOR_ARCHITECTURE; CPU=[Environment]::ProcessorCount
@@ -80,6 +81,12 @@ public static class WheelProbe {
 }
 Write-Host "Results: $directory"
 $reports = foreach ($round in 1..$Rounds) {
+    if ($Cold) {
+        # An unbuffered open makes NTFS drop the cached pages of an idle file.
+        foreach ($path in $exePath,$file.FullName) {
+            [IO.FileStream]::new($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::ReadWrite,4096,[Enum]::ToObject([IO.FileOptions],0x20000000)).Dispose()
+        }
+    }
     $log=Join-Path $directory "$round.log"
     $options=@{FilePath=$exePath; RedirectStandardError=$log; PassThru=$true}
     if ($Mode -ne 'Blank') {
