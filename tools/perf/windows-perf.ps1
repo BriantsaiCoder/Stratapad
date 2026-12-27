@@ -6,6 +6,7 @@ param(
     [string]$Fixture='testdata\local\big.log',
     [ValidateRange(1,100)][int]$Rounds=5,
     [string]$Baseline,
+    [switch]$LegacyNoPrefetch,
     [string]$OutputRoot='target\perf'
 )
 $ErrorActionPreference='Stop'
@@ -97,7 +98,7 @@ $reports = foreach ($round in 1..$Rounds) {
         $p.WaitForExit()
         if ($null -eq $p.ExitCode) { throw 'Missing process exit code' }
         $code=$p.ExitCode
-        $result=Read-FrameTrace (Get-Content -LiteralPath $log) $Mode $code
+        $result=Read-FrameTrace (Get-Content -LiteralPath $log) $Mode $code -LegacyNoPrefetch:$LegacyNoPrefetch
         $result.Cache=$cache
         $result.DragPrompt=$gesture
         $result.Round=$round

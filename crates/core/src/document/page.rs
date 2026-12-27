@@ -48,6 +48,13 @@ impl Cached {
 }
 
 impl LineIndex {
+    // Preflight before any disk read. Include delimiters in the upper bound.
+    pub(super) fn fits_block(&self, view: Viewport) -> bool {
+        let (_, skip) = self.anchor(view.top);
+        self.max_row_bytes <= 2048
+            && (skip + view.rows as u64) * self.max_row_bytes <= SAMPLE as u64
+    }
+
     /// Read one bounded block from a known line boundary. Reuse decoded rows
     /// only after comparing the exact current bytes, even when metadata matches.
     pub fn visible(&mut self, view: Viewport, cancel: &AtomicBool) -> io::Result<Page> {
@@ -62,14 +69,14 @@ impl LineIndex {
             && (1..=64).contains(&view.rows)
             && view.width <= 2048
             && (1..=self.lines).contains(&view.top)
+            && self.fits_block(view)
         {
-            let base = (view.top - 1) / STEP;
-            let at = self.checkpoints[base as usize];
+            let (at, skip) = self.anchor(view.top);
             let len = (self.source.bytes - at).min(SAMPLE as u64) as usize;
             self.window.block.resize(len, 0);
             self.source.read_block(at, &mut self.window.block, cancel)?;
             let eof = at + len as u64 == self.source.bytes;
-            let first = base * STEP + 1;
+            let first = view.top - skip;
             if let Some(page) = self.window.clip(view, first, eof) {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(cancelled());
@@ -115,7 +122,9 @@ impl Window {
         let mut page = Page::default();
         let rows = &self.block;
         // Bare CR needs the general scanner. A partial final line is never cached.
-        if memchr::memchr_iter(b'\r', rows).any(|p| rows.get(p + 1) != Some(&b'\n')) {
+        if memchr::memchr_iter(b'\r', rows)
+            .any(|p| (eof || p + 1 < rows.len()) && rows.get(p + 1) != Some(&b'\n'))
+        {
             return None;
         }
         let mut from = 0;

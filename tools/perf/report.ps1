@@ -10,7 +10,7 @@ function Get-Distribution([long[]]$Values) {
     }
 }
 
-function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode) {
+function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode, [switch]$LegacyNoPrefetch) {
     if ($ExitCode -eq 124) { throw 'Viewer deadline exceeded' }
     if ($ExitCode -and ($ExitCode -ne 1 -or $Mode -ne 'Bench')) { throw "Abnormal exit $ExitCode" }
     $header = @($Lines -cmatch '^trace\d+ ')
@@ -23,6 +23,8 @@ function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode) {
         Presentation = 'Unverified'; ExitCode = $ExitCode
     }
     $begin = [array]::IndexOf($Lines,$header[0])
+    $report.LegacyNoPrefetch = $header[0].StartsWith('trace1 ')
+    if ($report.LegacyNoPrefetch -ne $LegacyNoPrefetch.IsPresent) { throw 'Unexpected trace version' }
     $costs = @($Lines -cmatch '^prefetch ')
     if ($header[0].StartsWith('trace2 ') -ne $Matches.ContainsKey(6) -or [int]$Matches[6] -ne $costs.Count) {
         throw 'Incomplete prefetch trace'

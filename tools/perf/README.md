@@ -38,3 +38,5 @@ Get-Content -Raw "$base\report.json" | ConvertFrom-Json | Select-Object -ExpandP
 有效輪次全部收齊後先寫獨立的 report.json。指定 -Baseline 時，差值另存 comparison.json。若基準不相容則保留獨立報告，把原因另寫入 comparison-error.txt，該次比較失敗。基準檔請使用原始 report.json。
 
 M2-B 使用 trace2，在原標頭尾端附上預讀記錄數。舊 trace1 只供無預讀的基準版本使用。每筆 prefetch 包含原請求送出時間、準備鄰列的耗時（ns）及 ready 或 cancelled。Read 計入讀取整個區塊的成本，預讀只處理已讀入資料。WithPrefetch 在 Work 上加回按送出時間配對的預讀，兩段工作可能與繪製重疊。SlowWithPrefetch 列出合計 ≥16 ms 的首列。PrefetchTotalMs 包含未配對項目。缺少記錄時拒絕樣本，UnpairedPrefetch 非零時 CallbackBudgetMet 為空值，須另查。
+
+預設要求 trace2。必須重跑沒有預讀功能的舊版基準時，核對該版來源和 EXE 雜湊後才加 `-LegacyNoPrefetch`，該輪會標記 LegacyNoPrefetch。此選項只收 trace1，不適用於任何會做預讀的版本，包括曾經沿用 trace1 的開發中版本。一般版本比較可以直接使用已確認的舊基準報告。

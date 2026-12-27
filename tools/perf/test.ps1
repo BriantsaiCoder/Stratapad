@@ -5,13 +5,16 @@ function Assert-Rejected([string[]]$Bad) {
     try { $null=Read-FrameTrace $Bad Bench 0 } catch { return }
     throw 'Invalid input accepted'
 }
-$fixture = @('trace1 1 2048 1316 60000 2 0')
+$fixture = @('trace2 1 2048 1316 60000 2 0 0')
 $fixture += foreach ($i in 0..300) {
     $t=$i*16666667L
     'frame '+(1+3*$i)+' '+(@($t,$t,$t,$t,$t,$t,$t,($t+1000000)) -join ' ')
 }
 $fixture += 'trace_end','frames=300 first_row=901 ge16ms=300 work_ge16ms=0','long_intervals=0 estimated_missed_cycles=0'
 $r=Read-FrameTrace $fixture Bench 0
+$legacy = @('trace1 1 2048 1316 60000 2 0')+$fixture[1..($fixture.Count-1)]
+Assert-Rejected $legacy
+if (!(Read-FrameTrace $legacy Bench 0 -LegacyNoPrefetch).LegacyNoPrefetch) { throw 'Missing legacy marker' }
 if (!$r.CallbackBudgetMet -or $r.Frames -ne 300 -or $r.Draw.P99 -ne 1 -or $r.Work.Max -ne 1) { throw 'Good baseline rejected' }
 Assert-Rejected $fixture[0..302]
 Assert-Rejected ($fixture -replace 'frame 4 ', 'frame 5 ')
@@ -21,7 +24,7 @@ Assert-Rejected ($fixture -replace ' ge16ms=300',' ge16ms=0')
 try { $null=Read-FrameTrace @() Bench 124; throw 'Accepted deadline' }
 catch { if ($_.Exception.Message -ne 'Viewer deadline exceeded') { throw } }
 Assert-Rejected ($fixture -replace '^frame 901 .*','frame 901 2 1 0 0 0 0 0 0')
-$edge = @('trace1 1 2048 1316 60000 2 0','frame 1 0 0 0 0 0 0 0 1',
+$edge = @('trace2 1 2048 1316 60000 2 0 0','frame 1 0 0 0 0 0 0 0 1',
     'frame 4 1 8000001 8000001 14000001 14000001 14000001 14000001 16000001','trace_end')
 $r=Read-FrameTrace $edge Drag 0
 if ($r.CallbackBudgetMet -or $r.SlowRows.Count -ne 1 -or $r.OverBudget.Count -ne 1 -or $r.Draw.P99 -ne 2) { throw 'Boundary error' }

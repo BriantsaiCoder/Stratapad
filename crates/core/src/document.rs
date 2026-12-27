@@ -73,6 +73,7 @@ pub struct LineIndex {
     pub long_line: bool,
     spans: Vec<page::Span>,
     window: page::Window,
+    max_row_bytes: u64,
     lines: u64,
     pub eol: Option<Eol>,
 }
@@ -178,6 +179,11 @@ impl LineIndex {
                 "line outside document",
             ));
         }
+        let (start, remaining) = self.anchor(line);
+        self.source.advance(start, remaining, cancel)
+    }
+
+    fn anchor(&self, line: u64) -> (u64, u64) {
         let mut start = self.checkpoints[((line - 1) / STEP) as usize];
         let mut remaining = (line - 1) % STEP;
         if let Some(&(number, pos)) =
@@ -187,7 +193,7 @@ impl LineIndex {
             start = pos;
             remaining = line - number;
         }
-        self.source.advance(start, remaining, cancel)
+        (start, remaining)
     }
 }
 
@@ -355,6 +361,7 @@ impl FileSource {
         let mut encoding = self.encoding;
         let mut last = start;
         let mut spans = Vec::new();
+        let mut max_row_bytes = 0;
         let unit = if self.wide() { 2 } else { 1 };
         self.scan(
             start,
@@ -385,6 +392,7 @@ impl FileSource {
             },
             |offset, eol| {
                 let ending = if eol == Eol::CrLf { 2 * unit } else { unit };
+                max_row_bytes = max_row_bytes.max(offset - last);
                 if offset - last - ending >= SAMPLE as u64 {
                     spans.push(page::Span::new(lines, last, offset - ending, offset));
                 }
@@ -420,6 +428,7 @@ impl FileSource {
             long_line: !spans.is_empty(),
             spans,
             window: page::Window::default(),
+            max_row_bytes: max_row_bytes.max(self.bytes - last),
             lines,
             eol,
         })
@@ -705,6 +714,8 @@ mod tests {
                     (4, 0, 32, 20),
                     (7, 0, 32, 20),
                     (5, 0, 32, 20),
+                    (900, 0, 32, 20),
+                    (897, 0, 32, 20),
                     (1000, 0, 32, 20),
                     (997, 0, 32, 20),
                     (984, 0, 32, 20),
@@ -724,13 +735,13 @@ mod tests {
                     assert_eq!(result.rows, expected.rows);
                     assert_eq!(result.columns, expected.columns);
                     let attempted = index.prefetch(&flag);
-                    if !src.wide() && (top == 4 || top == 997) {
+                    if !src.wide() && (top == 4 || top == 897) {
                         assert_eq!(attempted, Some("ready"));
                         assert!(
                             index
                                 .window
                                 .rows
-                                .contains_key(&if top == 4 { 47 } else { 973 })
+                                .contains_key(&if top == 4 { 47 } else { 873 })
                         );
                     }
                     assert!(index.window.rows.len() <= rows + 48);
@@ -785,6 +796,57 @@ mod tests {
                 drop(lock);
                 assert_eq!(reader.join().unwrap(), Some(io::ErrorKind::Interrupted));
             });
+        });
+    }
+
+    #[test]
+    fn known_oversize_windows_skip_the_cache_read() {
+        for (size, top) in [(120, 550), (2049, 1)] {
+            let data = format!("{}\n", "x".repeat(size - 1)).repeat(600);
+            sample(data.as_bytes(), |path| {
+                let mut src = FileSource::open(path).unwrap();
+                Arc::get_mut(&mut src).unwrap().drive = Drive::Fixed;
+                let mut index = src.start_index().unwrap().finish(&src).unwrap();
+                let flag = AtomicBool::new(false);
+                let view = Viewport {
+                    top,
+                    left: 0,
+                    width: 30,
+                    rows: 12,
+                };
+                assert!(!index.fits_block(view));
+                assert_eq!(
+                    index.visible(view, &flag).unwrap().rows,
+                    src.page(Some(&index), view, &flag).unwrap().rows
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn visible_uses_the_same_byte_heavy_anchor_after_same_size_changes() {
+        let mut bytes = format!("{}\n", "x".repeat(2047)).repeat(512);
+        bytes.push_str("old\n");
+        sample(bytes.as_bytes(), |p| {
+            let mut src = FileSource::open(p).unwrap();
+            Arc::get_mut(&mut src).unwrap().drive = Drive::Fixed;
+            let mut index = src.start_index().unwrap().finish(&src).unwrap();
+            assert_eq!(index.gaps, [(513, 1 << 20)]);
+            assert_eq!(index.anchor(513), (1 << 20, 0));
+            let mut writer = fs::OpenOptions::new().write(true).open(p).unwrap();
+            writer.write_all("a\n".repeat(512).as_bytes()).unwrap();
+            writer.write_all(b"new\n").unwrap();
+            writer.set_modified(src.modified.unwrap()).unwrap();
+            drop(writer);
+            let flag = AtomicBool::new(false);
+            let view = Viewport {
+                top: 513,
+                left: 0,
+                width: 10,
+                rows: 1,
+            };
+            let direct = src.page(Some(&index), view, &flag).unwrap();
+            assert_eq!(index.visible(view, &flag).unwrap().rows, direct.rows);
         });
     }
 
