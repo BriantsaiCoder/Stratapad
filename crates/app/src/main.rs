@@ -253,9 +253,9 @@ fn worker(
         {
             #[cfg(feature = "perf-trace")]
             let before = Instant::now();
-            if doc.prefetch(&cancel) {
+            if let Some(_status) = doc.prefetch(&cancel) {
                 #[cfg(feature = "perf-trace")]
-                perf::prefetch(start, _sent, before);
+                perf::prefetch(start, _sent, before, _status);
             }
         }
     }

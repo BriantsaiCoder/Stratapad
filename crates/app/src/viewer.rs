@@ -166,13 +166,12 @@ impl Document {
         Ok(false)
     }
 
-    pub fn prefetch(&mut self, cancel: &AtomicBool) -> bool {
+    pub fn prefetch(&mut self, cancel: &AtomicBool) -> Option<&'static str> {
         if self.stale || self.watch.dirty.load(Ordering::Acquire) || cancel.load(Ordering::Relaxed)
         {
-            return false;
+            return None;
         }
-        // A speculative read must never replace the visible frame with an error.
-        self.index.as_mut().is_some_and(|i| i.prefetch(cancel))
+        self.index.as_mut()?.prefetch(cancel)
     }
 
     pub fn frame(

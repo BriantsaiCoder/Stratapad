@@ -37,4 +37,4 @@ Get-Content -Raw "$base\report.json" | ConvertFrom-Json | Select-Object -ExpandP
 
 有效輪次全部收齊後先寫獨立的 report.json。指定 -Baseline 時，差值另存 comparison.json。若基準不相容則保留獨立報告，把原因另寫入 comparison-error.txt，該次比較失敗。基準檔請使用原始 report.json。
 
-M2-B 追加的 prefetch 記錄位於 trace1 前，依序為原請求送出時間和預讀耗時（ns）。每次有預讀工作便記錄，包含嘗試後取消和失敗的成本。Read 為當下可視範圍讀取，Work 沿用 --bench 的原處理公式。WithPrefetch 在 Work 上加回按送出時間配對的預讀成本，SlowWithPrefetch 列出合計 ≥16 ms 的首列。這是工作量加總，部分工作會和繪製重疊。PrefetchTotalMs 包含無配對項目，UnpairedPrefetch 非零需另查，不能認定該批次已完整配對。舊組建沒有此記錄，僅限已知未實作預讀的版本作為零成本基準。
+M2-B 使用 trace2，在原標頭尾端附上預讀記錄數。舊 trace1 只供無預讀的基準版本使用。每筆 prefetch 包含原請求送出時間、準備鄰列的耗時（ns）及 ready 或 cancelled。Read 計入讀取整個區塊的成本，預讀只處理已讀入資料。WithPrefetch 在 Work 上加回按送出時間配對的預讀，兩段工作可能與繪製重疊。SlowWithPrefetch 列出合計 ≥16 ms 的首列。PrefetchTotalMs 包含未配對項目。缺少記錄時拒絕樣本，UnpairedPrefetch 非零時 CallbackBudgetMet 為空值，須另查。

@@ -6,13 +6,14 @@ use std::{cell::RefCell, io::Write, time::Instant};
 const LIMIT: usize = 4096;
 type Frame = (u64, [u128; 8]);
 
-static PREFETCH: std::sync::Mutex<Vec<(u128, u128)>> = std::sync::Mutex::new(Vec::new());
+type Prefetch = (u128, u128, &'static str);
+static PREFETCH: std::sync::Mutex<Vec<Prefetch>> = std::sync::Mutex::new(Vec::new());
 
-pub fn prefetch(start: Instant, sent: Instant, before: Instant) {
+pub fn prefetch(start: Instant, sent: Instant, before: Instant, status: &'static str) {
     let elapsed = before.elapsed().as_nanos();
     let mut log = PREFETCH.lock().expect("prefetch diagnostics");
     if log.len() <= LIMIT {
-        log.push(((sent - start).as_nanos(), elapsed));
+        log.push(((sent - start).as_nanos(), elapsed, status));
     }
 }
 
@@ -76,13 +77,14 @@ pub fn flush() -> std::io::Result<()> {
     let mut out = std::io::BufWriter::new(std::io::stderr().lock());
     let mut log = PREFETCH.lock().expect("prefetch diagnostics");
     trace.invalid |= log.len() > LIMIT;
-    for (sent, elapsed) in log.drain(..) {
-        writeln!(out, "prefetch {sent} {elapsed}")?;
+    let count = log.len();
+    for (sent, elapsed, status) in log.drain(..) {
+        writeln!(out, "prefetch {sent} {elapsed} {status}")?;
     }
     let (w, h, mhz, scale) = trace.monitor.unwrap_or_default();
     writeln!(
         out,
-        "trace1 {} {w} {h} {mhz} {scale} {}",
+        "trace2 {} {w} {h} {mhz} {scale} {} {count}",
         trace.first_draw.unwrap_or(0),
         trace.invalid as u8
     )?;

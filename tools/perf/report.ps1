@@ -13,8 +13,8 @@ function Get-Distribution([long[]]$Values) {
 function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode) {
     if ($ExitCode -eq 124) { throw 'Viewer deadline exceeded' }
     if ($ExitCode -and ($ExitCode -ne 1 -or $Mode -ne 'Bench')) { throw "Abnormal exit $ExitCode" }
-    $header = @($Lines -cmatch '^trace1 ')
-    if ($header.Count -ne 1 -or $header[0] -cnotmatch '^trace1 ([1-9]\d*) (\d+) (\d+) (\d+) (\d+(?:\.\d+)?) 0$' -or
+    $header = @($Lines -cmatch '^trace\d+ ')
+    if ($header.Count -ne 1 -or $header[0] -cnotmatch '^trace[12] ([1-9]\d*) (\d+) (\d+) (\d+) (\d+(?:\.\d+)?) 0(?: (\d+))?$' -or
         @($Lines -ceq 'trace_end').Count -ne 1) { throw 'Missing, truncated, overflowed or unstable trace' }
     $report = [ordered]@{
         Mode = $Mode; FirstDrawMs = [long]$Matches[1] / 1e6
@@ -23,22 +23,28 @@ function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode) {
         Presentation = 'Unverified'; ExitCode = $ExitCode
     }
     $begin = [array]::IndexOf($Lines,$header[0])
+    $costs = @($Lines -cmatch '^prefetch ')
+    if ($header[0].StartsWith('trace2 ') -ne $Matches.ContainsKey(6) -or [int]$Matches[6] -ne $costs.Count) {
+        throw 'Incomplete prefetch trace'
+    }
+    $report.CancelledPrefetch=0
+    $prefetch = @{}
+    foreach ($item in $costs) {
+        if ($item -cnotmatch '^prefetch (\d+) (\d+) (ready|cancelled)$') { throw 'Malformed prefetch cost' }
+        $prefetch.Add([long]$Matches[1],[long]$Matches[2])
+        if ($Matches[3] -eq 'cancelled') { $report.CancelledPrefetch++ }
+    }
     $end = [array]::IndexOf($Lines,'trace_end')
     $records = @($Lines -cmatch '^frame ')
     if ($end -ne $begin + 1 + $records.Count -or !$report.Width -or !$report.Height -or !$report.MilliHz -or !$report.Scale) {
         throw 'Invalid trace bounds or monitor information'
     }
     if ($Mode -eq 'Blank') {
-        if ($records.Count -or $ExitCode) { throw 'Invalid blank run' }
+        if ($records.Count -or $ExitCode -or $costs.Count) { throw 'Invalid blank run' }
         return $report
     }
     if (!$records.Count) { throw 'Missing frames' }
     $frames = [Collections.Generic.List[object]]::new()
-    $prefetch = @{}
-    foreach ($item in $Lines -cmatch '^prefetch ') {
-        if ($item -cnotmatch '^prefetch (\d+) (\d+)$') { throw 'Malformed prefetch cost' }
-        $prefetch.Add([long]$Matches[1],[long]$Matches[2])
-    }
     $report.PrefetchAttempts = $prefetch.Count
     if ($prefetch.Count) {
         $report.Prefetch = Get-Distribution @($prefetch.Values)
@@ -135,6 +141,7 @@ function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode) {
     $report.SlowWithPrefetch = @($frames | Where-Object WithPrefetch -ge 16000000 | ForEach-Object Row)
     $report.CallbackBudgetMet = !$report.SlowWithPrefetch.Count -and $report.Draw.P99 -lt 2 -and
         $report.Prepare.Max -lt 8 -and $report.Apply.Max -lt 8 -and $report.Draw.Max -lt 8
+    if ($report.UnpairedPrefetch) { $report.CallbackBudgetMet = $null }
     if ($Mode -eq 'Bench') {
         if ($report.SlowRows.Count -and $Lines -cnotcontains 'Stratapad: M0 frame processing >= 16 ms') {
             throw 'Missing benchmark failure reason'

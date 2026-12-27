@@ -674,7 +674,7 @@ mod tests {
                 assert_eq!(first.rows, vec![marker; view.rows]);
                 index.visible(Viewport { top: 4, ..view }, &flag).unwrap();
                 flag.store(true, Ordering::Relaxed);
-                assert!(index.prefetch(&flag));
+                assert_eq!(index.prefetch(&flag), Some("cancelled"));
                 assert!(!index.window.rows.contains_key(&16));
                 flag.store(false, Ordering::Relaxed);
                 let next = index.visible(Viewport { top: 7, ..view }, &flag).unwrap();
@@ -724,8 +724,8 @@ mod tests {
                     assert_eq!(result.rows, expected.rows);
                     assert_eq!(result.columns, expected.columns);
                     let attempted = index.prefetch(&flag);
-                    if top == 4 || top == 997 {
-                        assert!(attempted);
+                    if !src.wide() && (top == 4 || top == 997) {
+                        assert_eq!(attempted, Some("ready"));
                         assert!(
                             index
                                 .window
@@ -754,6 +754,90 @@ mod tests {
                     .write_all(b"x")
                     .unwrap();
                 assert!(index.visible(view, &flag).is_err());
+            });
+        }
+    }
+
+    #[test]
+    fn cancelled_cache_hit_cannot_return_a_page_after_waiting_for_the_file() {
+        sample(b"first\nsecond\n", |path| {
+            let mut src = FileSource::open(path).unwrap();
+            Arc::get_mut(&mut src).unwrap().drive = Drive::Fixed;
+            let mut index = src.start_index().unwrap().finish(&src).unwrap();
+            let view = Viewport {
+                top: 1,
+                left: 0,
+                width: 10,
+                rows: 2,
+            };
+            let flag = AtomicBool::new(false);
+            index.visible(view, &flag).unwrap();
+            assert!(!index.window.rows.is_empty());
+            let lock = src.file.lock().unwrap();
+            let (started, wait) = sync_channel(0);
+            std::thread::scope(|scope| {
+                let reader = scope.spawn(|| {
+                    started.send(()).unwrap();
+                    index.visible(view, &flag).err().map(|e| e.kind())
+                });
+                wait.recv().unwrap();
+                flag.store(true, Ordering::Relaxed);
+                drop(lock);
+                assert_eq!(reader.join().unwrap(), Some(io::ErrorKind::Interrupted));
+            });
+        });
+    }
+
+    #[test]
+    fn window_checks_bytes_encoding_and_wide_clipping() {
+        let flag = AtomicBool::new(false);
+        let view = Viewport {
+            top: 1,
+            left: 0,
+            width: 10,
+            rows: 2,
+        };
+        sample(b"abc\ndef\n", |path| {
+            let mut src = FileSource::open(path).unwrap();
+            Arc::get_mut(&mut src).unwrap().drive = Drive::Fixed;
+            let mut index = src.start_index().unwrap().finish(&src).unwrap();
+            assert_eq!(index.visible(view, &flag).unwrap().rows, ["abc", "def"]);
+            let mut writer = fs::OpenOptions::new().write(true).open(path).unwrap();
+            writer.write_all(b"xyz\ntuv\n").unwrap();
+            writer.set_modified(src.modified.unwrap()).unwrap();
+            drop(writer);
+            assert_eq!(index.visible(view, &flag).unwrap().rows, ["xyz", "tuv"]);
+            index.encoding = encoding_rs::BIG5;
+            index.visible(view, &flag).unwrap();
+            assert!(index.window.rows.is_empty());
+        });
+        for cluster in ["e\u{301}", "👩‍💻"] {
+            let text = format!(
+                "{}\n{}{cluster}{}\n",
+                "x".repeat(10766),
+                "中".repeat(22000),
+                "z".repeat(6000)
+            );
+            let bytes = std::iter::once(0xfeff)
+                .chain(text.encode_utf16())
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>();
+            sample(&bytes, |path| {
+                let mut src = FileSource::open(path).unwrap();
+                Arc::get_mut(&mut src).unwrap().drive = Drive::Fixed;
+                let mut index = src.start_index().unwrap().finish(&src).unwrap();
+                let view = Viewport {
+                    top: 1,
+                    left: 43999,
+                    width: 2,
+                    rows: 2,
+                };
+                index.visible(Viewport { top: 2, ..view }, &flag).unwrap();
+                let expected = src.page(Some(&index), view, &flag).unwrap();
+                let actual = index.visible(view, &flag).unwrap();
+                assert_eq!(actual.rows, expected.rows);
+                assert_eq!(actual.columns, expected.columns);
+                assert!(index.window.rows.is_empty());
             });
         }
     }

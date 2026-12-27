@@ -14,113 +14,163 @@ pub struct Viewport {
 pub struct Page {
     pub rows: Vec<String>,
     pub columns: usize,
-    widths: Vec<usize>,
 }
 
 const MARGIN: u64 = 24;
 
-/// Owned by one index, never shared between file or encoding generations.
 #[derive(Default)]
 pub(super) struct Window {
-    pub(super) rows: std::collections::BTreeMap<u64, (String, usize)>,
+    pub(super) rows: std::collections::BTreeMap<u64, Cached>,
     previous: Option<Viewport>,
-    ahead: Option<Viewport>,
+    ahead: Vec<(u64, String)>,
+    block: Vec<u8>,
+}
+
+pub(super) struct Cached {
+    original: String,
+    clipped: String,
+    columns: usize,
+}
+
+impl Cached {
+    fn new(original: String, view: Viewport) -> Self {
+        let mut page = Page {
+            rows: vec![String::new()],
+            columns: 0,
+        };
+        page.append(&original, &mut 0, view);
+        Self {
+            original,
+            clipped: page.rows.pop().unwrap_or_default(),
+            columns: page.columns,
+        }
+    }
 }
 
 impl LineIndex {
-    /// Cache clipped rows only. A page's horizontal extent depends on its visible rows.
+    /// Read one bounded block from a known line boundary. Reuse decoded rows
+    /// only after comparing the exact current bytes, even when metadata matches.
     pub fn visible(&mut self, view: Viewport, cancel: &AtomicBool) -> io::Result<Page> {
         if cancel.load(Ordering::Relaxed) {
             return Err(cancelled());
         }
-        self.window.ahead = None;
-        if self.long_line
-            || !(1..=64).contains(&view.rows)
-            || view.width > 2048
-            || view.top == 0
-            || view.top > self.lines
-            || self.source.drive != Drive::Fixed
+        self.window.ahead.clear();
+        if self.encoding == UTF_8
+            && !self.source.wide()
+            && !self.long_line
+            && self.source.drive == Drive::Fixed
+            && (1..=64).contains(&view.rows)
+            && view.width <= 2048
+            && (1..=self.lines).contains(&view.top)
         {
-            self.window = Window::default();
-            return self.source.page(Some(self), view, cancel);
+            let base = (view.top - 1) / STEP;
+            let at = self.checkpoints[base as usize];
+            let len = (self.source.bytes - at).min(SAMPLE as u64) as usize;
+            self.window.block.resize(len, 0);
+            self.source.read_block(at, &mut self.window.block, cancel)?;
+            let eof = at + len as u64 == self.source.bytes;
+            let first = base * STEP + 1;
+            if let Some(page) = self.window.clip(view, first, eof) {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(cancelled());
+                }
+                return Ok(page);
+            }
         }
+        self.window = Window::default();
+        self.source.page(Some(self), view, cancel)
+    }
+
+    /// The file worker already has these bytes. Never issue speculative disk I/O.
+    pub fn prefetch(&mut self, cancel: &AtomicBool) -> Option<&'static str> {
+        let win = &mut self.window;
+        let view = win.previous?;
+        if win.ahead.is_empty() {
+            return None;
+        }
+        for (n, raw) in win.ahead.drain(..) {
+            if cancel.load(Ordering::Relaxed) {
+                return Some("cancelled");
+            }
+            win.rows.insert(n, Cached::new(raw, view));
+        }
+        Some("ready")
+    }
+}
+
+impl Window {
+    fn clip(&mut self, view: Viewport, first: u64, eof: bool) -> Option<Page> {
         let start = view.top;
-        let end = (start + view.rows as u64).min(self.lines + 1);
-        let last = self.window.previous.replace(view).filter(|old| {
-            old.left == view.left
-                && old.width == view.width
-                && old.rows == view.rows
-                && old.top.abs_diff(start) < view.rows as u64
+        let end = start + view.rows as u64;
+        let low = start.saturating_sub(MARGIN).max(first);
+        let high = end + MARGIN;
+        let old = self.previous.replace(view).filter(|v| {
+            v.width == view.width
+                && v.left == view.left
+                && v.rows == view.rows
+                && v.top.abs_diff(start) < view.rows as u64
         });
-        let min = start.saturating_sub(MARGIN).max(1);
-        let max = (end + MARGIN).min(self.lines + 1);
-        self.window
-            .rows
-            .retain(|&n, _| last.is_some() && (min..max).contains(&n));
-        let missing = || (start..end).filter(|n| !self.window.rows.contains_key(n));
-        if let (Some(first), Some(final_row)) = (missing().next(), missing().next_back()) {
-            let stop = final_row + 1;
-            let needed = Viewport {
-                top: first,
-                rows: (stop - first) as usize,
-                ..view
-            };
-            if !self.fill(needed, cancel)? {
-                self.window = Window::default();
-                return self.source.page(Some(self), view, cancel);
-            }
-        } else {
-            self.source.check()?;
-        }
-        if let Some(old) = last
-            && let Some((&low, _)) = self.window.rows.first_key_value()
-            && let Some((&high, _)) = self.window.rows.last_key_value()
-        {
-            let (a, b) = if old.top < start {
-                (high + 1, max)
-            } else if old.top > start {
-                (min, low)
-            } else {
-                (0, 0)
-            };
-            if b > a && (b - a >= MARGIN - 6 || b == start || a == end) {
-                self.window.ahead = Some(Viewport {
-                    top: a,
-                    rows: (b - a) as usize,
-                    ..view
-                });
-            }
-        }
+        self.rows
+            .retain(|&n, _| old.is_some() && (low..high).contains(&n));
         let mut page = Page::default();
-        for (row, width) in self.window.rows.range(start..end).map(|(_, r)| r) {
-            page.rows.push(row.clone());
-            page.columns = page.columns.max(*width);
+        let rows = &self.block;
+        // Bare CR needs the general scanner. A partial final line is never cached.
+        if memchr::memchr_iter(b'\r', rows).any(|p| rows.get(p + 1) != Some(&b'\n')) {
+            return None;
         }
-        Ok(page)
-    }
-
-    fn fill(&mut self, view: Viewport, cancel: &AtomicBool) -> io::Result<bool> {
-        let page = self.source.page(Some(self), view, cancel)?;
-        if cancel.load(Ordering::Relaxed) {
-            return Err(cancelled());
+        let mut from = 0;
+        let mut ends = memchr::memchr_iter(b'\n', rows);
+        if low > first {
+            from = ends.nth((low - first - 1) as usize)? + 1;
         }
-        if page.rows.len() != view.rows || page.rows.iter().any(|row| row.capacity() > 8192) {
-            return Ok(false);
+        for n in low..high {
+            let to = match ends.next() {
+                Some(i) => i,
+                None if eof && from <= rows.len() => rows.len(),
+                None if n >= end || (eof && !page.rows.is_empty()) => break,
+                None => return None,
+            };
+            let bytes = &rows[from..to];
+            from = to + 1;
+            let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+            let visible = (start..end).contains(&n);
+            let ahead = old.is_some_and(|v| {
+                if start > v.top {
+                    n >= end
+                } else {
+                    start < v.top && n < start
+                }
+            });
+            if !visible && !ahead {
+                continue;
+            }
+            if bytes.len() > 2048 {
+                if visible {
+                    return None;
+                }
+                continue;
+            }
+            let cached = self.rows.get(&n).filter(|r| r.original.as_bytes() == bytes);
+            if visible {
+                let current = match cached {
+                    Some(row) => row,
+                    None => {
+                        self.rows.insert(
+                            n,
+                            Cached::new(std::str::from_utf8(bytes).ok()?.to_owned(), view),
+                        );
+                        self.rows.get(&n)?
+                    }
+                };
+                page.rows.push(current.clipped.clone());
+                page.columns = page.columns.max(current.columns);
+            } else if cached.is_none()
+                && let Ok(s) = std::str::from_utf8(bytes)
+            {
+                self.ahead.push((n, s.to_owned()));
+            }
         }
-        for (n, row) in (view.top..).zip(page.rows.into_iter().zip(page.widths)) {
-            self.window.rows.insert(n, row);
-        }
-        Ok(true)
-    }
-
-    /// Called by the file worker only after queuing the requested frame.
-    pub fn prefetch(&mut self, cancel: &AtomicBool) -> bool {
-        let Some(view) = self.window.ahead.take() else {
-            return false;
-        };
-        // Report attempted work even if cancelled. Missing rows are retried on demand.
-        let _ = self.fill(view, cancel);
-        true
+        Some(page)
     }
 }
 
@@ -345,9 +395,7 @@ impl FileSource {
             });
             let mut col = 0;
             page.rows.push(String::new());
-            page.widths.push(0);
             if let Some(s) = span {
-                page.widths[row] = s.cells.last().unwrap().0;
                 page.columns = page.columns.max(s.cells.last().unwrap().0);
                 let first = s.cells.partition_point(|&(c, _)| c <= view.left) - 1;
                 col = s.cells[first].0;
@@ -415,7 +463,6 @@ impl FileSource {
                     continue;
                 }
                 page.append(&text, &mut col, view);
-                page.widths[row] = col;
                 text.clear();
                 if ending.is_some() {
                     let pair = &data[n..data.len().min(n + 2 * unit)];

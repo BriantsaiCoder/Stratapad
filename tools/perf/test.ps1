@@ -32,7 +32,11 @@ if ($r.Intervals -ne 1 -or $r.LongIntervals -ne 1 -or $r.Gap.Max -ne 25 -or $r.I
 $warm = @($wheel[0..1]) + 'frame 1 1 1 1 1 1 1 1 2' + $wheel[2..4]
 $r=Read-FrameTrace $warm Wheel 0
 if ($r.OpeningRedraws -ne 1 -or $r.Frames -ne 2 -or $r.FirstContentMs -ne 0.000001 -or $r.OpenToMovementMs -ne 16) { throw 'Opening redraw' }
-$r=Read-FrameTrace (@('prefetch 16666667 15000000','prefetch 10 1000000')+$fixture) Bench 0
+$new=@('trace2 1 2048 1316 60000 2 0 1')+$fixture[1..($fixture.Count-1)]
+Assert-Rejected $new
+$r=Read-FrameTrace (@('prefetch 10 16000000 cancelled')+$new) Bench 0
+if ($null -ne $r.CallbackBudgetMet -or $r.CancelledPrefetch -ne 1 -or $r.UnpairedPrefetch -ne 1 -or $r.PrefetchTotalMs -ne 16) { throw 'Unpaired cost' }
+$r=Read-FrameTrace (@('prefetch 16666667 15000000 ready')+$new) Bench 0
 if ($r.CallbackBudgetMet -or $r.WithPrefetch.Max -ne 16 -or $r.SlowWithPrefetch[0] -ne 4 -or
-    $r.PrefetchTotalMs -ne 16 -or $r.UnpairedPrefetch -ne 1) { throw 'Prefetch pairing' }
+    $r.PrefetchTotalMs -ne 15 -or $r.UnpairedPrefetch -ne 0) { throw 'Prefetch pairing' }
 'Frame trace checks passed'
