@@ -45,11 +45,11 @@ if ($r.CallbackBudgetMet -or $r.WithPrefetch.Max -ne 16 -or $r.SlowWithPrefetch[
 # Text painted in the background counts toward the page that requested it.
 $paint=foreach ($i in 0..300) { $t=$i*16666667L; "paint $t $t $t $($t+3000000) 3 $($i+1)" }
 $layer=$paint+'redraw 5000001 14000001'+'trace3 1 2048 1316 60000 2 0 0 301 1 0 0'+$fixture[1..($fixture.Count-1)]+'paint p50/p95/p99/max_ms=3/3/3/3'
-$r=Read-FrameTrace (@('ERROR stage="error" text surface rebuilt: lost')+$layer) Bench 0
+$r=Read-FrameTrace (@('ERROR stage="error" text surface lost, rebuilding: removed')+$layer) Bench 0
 if ($r.TextRebuilds -ne 1) { throw 'Unreported rebuild' }
 $r=Read-FrameTrace $layer Bench 0
 if ($r.TextSurface -ne 'WARP' -or $r.Work.Max -ne 4 -or $r.Text.P99 -ne 3 -or $r.FirstContentMs -ne 3 -or
-    $r.RequestToDraw.Max -ne 3 -or $r.CallbackBudgetMet -or $r.SlowRedraws.Count -ne 1) { throw 'Background text' }
+    $r.RequestToDraw.Max -ne 3 -or $r.CallbackBudgetMet -or $r.SlowUi.Count -ne 1) { throw 'Background text' }
 Assert-Rejected $layer[1..($layer.Count-1)]
 Assert-Rejected ($layer -replace '^paint 0 .*','paint 0 5 4 3 1 1')
 # Refresh numbers decide display gaps. A page without one stays unobserved.
@@ -57,7 +57,7 @@ $seen=foreach ($i in 0..300) { if ($i -ne 5) { "displayed $($i+1) $(100+$i+[int]
 $glass=@($seen)+($layer -replace ' 301 1 0 0$',' 301 1 0 300')
 $r=Read-FrameTrace $glass Bench 0
 if ($r.DisplayedPages -ne 299 -or $r.UnobservedDisplayRows[0] -ne 16 -or $r.DisplayIntervals -ne 298 -or
-    $r.DisplayLongIntervals -ne 2 -or $r.DisplayMaxCycles -ne 2 -or [math]::Abs($r.DoneToDisplay.Max-6) -gt .001) { throw 'Display intervals' }
+    $r.DisplayLongIntervals -ne 2 -or $r.DisplayMaxCycles -ne 2 -or $r.DisplayMissedCycles -ne 2 -or [math]::Abs($r.DoneToDisplay.Max-6) -gt .001) { throw 'Display intervals' }
 Assert-Rejected $glass[1..($glass.Count-1)]
 Assert-Rejected ($glass -replace '^displayed 9 ','displayed 8 ')
 $slow=$layer -replace '^paint 16666667 .*','paint 16666667 16666667 16666667 31666667 3 2'
@@ -71,6 +71,13 @@ $r=Read-FrameTrace ($first+'frame 1 1 2 2 2 2 2 2 3'+$wheel[2..4]) Wheel 0
 if ($r.OpeningRedraws -ne 1 -or $r.FirstContentMs -ne 0.000009 -or $r.Frames -ne 2) { throw 'Replaced opening page' }
 $r=Read-FrameTrace (@('trace3 1 2048 1316 60000 2 0 0 0 0 1 0')+$fixture[1..($fixture.Count-1)]) Bench 0
 if ($r.TextSurface -ne 'SlintFallback' -or !$r.CallbackBudgetMet) { throw 'Text fallback' }
+# UI work on the opening page has the same limits, also when nothing scrolls afterwards.
+$heavy=@('trace2 1 2048 1316 60000 2 0 0','frame 1 0 0 0 0 0 9000000 9000000 12000000')
+$r=Read-FrameTrace ($heavy+'trace_end') Idle 0
+if ($r.OverBudget.Count -ne 2 -or $r.SlowUi.Count -ne 1 -or $r.SlowUi[0].Stage -ne 'OpeningApply') { throw 'Opening work in an idle run' }
+$r=Read-FrameTrace ($heavy+'frame 361 20000001 20000001 20000001 20000001 20000001 20000001 20000001 20000002'+
+    'frame 364 30000001 30000001 30000001 30000001 30000001 30000001 30000001 30000002'+'trace_end') Drag 0
+if ($r.CallbackBudgetMet -or $r.OverBudget.Count -ne 2) { throw 'Opening work before a movement' }
 $sent=0..119 | ForEach-Object { 1000000L + 400000L * $_ }
 $timing=Get-WheelTiming $sent $sent 24000000
 if ($timing.LongIntervals -or $timing.Under5Ms -or $timing.SendTicks.Count -ne 120 -or

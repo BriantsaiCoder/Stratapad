@@ -66,7 +66,7 @@ impl Drop for Painter {
 
 impl Painter {
     /// `shown` reports each presented page, or why the surface gave up for good.
-    /// `note` reports a surface that had to be rebuilt.
+    /// `note` reports a surface that was lost and has to be rebuilt.
     pub fn start(
         shown: impl Fn(Result<Shown, String>) + Send + 'static,
         note: impl Fn(String) + Send + 'static,
@@ -316,7 +316,7 @@ mod surface {
                 canvas.show(device, &job.style, &rows)
             };
             let result = attempt().or_else(|e| {
-                note(format!("text surface rebuilt: {e}"));
+                note(format!("text surface lost, rebuilding: {e}"));
                 // A removed device invalidates everything. Rebuild it once.
                 canvas = None;
                 device = Device::new();

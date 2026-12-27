@@ -31,6 +31,21 @@ function Get-WheelTiming([long[]]$Sent, [long[]]$Returned, [long]$Frequency) {
     }
 }
 
+# UI work that belongs to no scroll frame: the opening page and draws without a new page.
+function Add-UiBudget($Report) {
+    $Report.OverBudget = @(
+        foreach ($work in $Report.OpeningWork) {
+            foreach ($key in 'Prepare','Apply','Draw') {
+                if ($work.$key -gt 2) { @{Stage="Opening$key"; Row=1; Ms=$work.$key} }
+            }
+        }
+        foreach ($draw in $Report.OtherRedraws) {
+            if ($draw.Ms -gt 2) { @{Stage='OtherRedraw'; AtMs=$draw.AtMs; Ms=$draw.Ms} }
+        }
+    )
+    $Report.SlowUi = @($Report.OverBudget | Where-Object { $_.Ms -ge 8 })
+}
+
 function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode, [switch]$LegacyNoPrefetch) {
     if ($ExitCode -eq 124) { throw 'Viewer deadline exceeded' }
     if ($ExitCode -and ($ExitCode -ne 1 -or $Mode -ne 'Bench')) { throw "Abnormal exit $ExitCode" }
@@ -41,7 +56,7 @@ function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode, [switc
         Mode = $Mode; FirstDrawMs = [long]$Matches[1] / 1e6
         Width = [int]$Matches[2]; Height = [int]$Matches[3]
         MilliHz = [int]$Matches[4]; Scale = [double]$Matches[5]
-        Presentation = 'Unverified'; ExitCode = $ExitCode
+        Presentation = 'Unverified'; ExitCode = $ExitCode; OpeningWork = @()
     }
     $begin = [array]::IndexOf($Lines,$header[0])
     $report.LegacyNoPrefetch = $header[0].StartsWith('trace1 ')
@@ -49,7 +64,7 @@ function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode, [switc
     $layered = $header[0].StartsWith('trace3 ')
     $painted = $layered -and $Matches[9] -eq '0'
     # A lost device is rebuilt once per page and must not pass unnoticed.
-    $report.TextRebuilds = @($Lines -cmatch 'text surface rebuilt').Count
+    $report.TextRebuilds = @($Lines -cmatch 'text surface lost').Count
     $report.TextSurface = $(if ($painted) { 'WARP' } elseif ($layered) { 'SlintFallback' } else { 'Slint' })
     $paints = @($Lines -cmatch '^paint \d')
     $redraws = @($Lines -cmatch '^redraw ')
@@ -99,6 +114,7 @@ function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode, [switc
     }
     if ($Mode -eq 'Blank') {
         if ($records.Count -or $ExitCode -or $costs.Count -or $paints.Count) { throw 'Invalid blank run' }
+        Add-UiBudget $report
         return $report
     }
     if (!$records.Count) { throw 'Missing frames' }
@@ -123,6 +139,12 @@ function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode, [switc
             if ($f[$i] -lt $f[$i-1]) { throw 'Non-monotonic frame' }
         }
         if ($f[8] -le $previous) { throw 'Out-of-order draw' }
+        # Pages before the first movement are not scroll frames, but their UI work counts.
+        if (!$frames.Count -and $f[0] -eq 1) {
+            $report.OpeningWork += [ordered]@{
+                Prepare=($f[2]-$f[1])/1e6; Apply=($f[6]-$f[5])/1e6; Draw=($f[8]-$f[7])/1e6
+            }
+        }
         # A page is out after both its controls and its background text.
         $ink = $paint[$f[2]]
         $done = $f[8]
@@ -182,6 +204,7 @@ function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode, [switc
     $report.Frames = $frames.Count
     if ($Mode -eq 'Idle') {
         if ($ExitCode -or $lastLine -ne 1 -or $frames.Count) { throw 'Unexpected idle activity' }
+        Add-UiBudget $report
         return $report
     }
     if (!$frames.Count -or ($Mode -eq 'Bench' -and $frames.Count -ne 300) -or
@@ -207,6 +230,9 @@ function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode, [switc
         if ($cycles.Count) {
             $report.DisplayLongPercent = 100 * $report.DisplayLongIntervals / $cycles.Count
             $report.DisplayMaxCycles = ($cycles | Measure-Object -Maximum).Maximum
+            # Refreshes that passed without a new page, over the same intervals.
+            $report.DisplayMissedCycles = ($cycles | ForEach-Object { [math]::Max(0,$_-1) } | Measure-Object -Sum).Sum
+            $report.DisplayMissedPercent = 100 * $report.DisplayMissedCycles / $cycles.Count
         }
         if ($visible.Count) { $report.DoneToDisplay = Get-Distribution @($visible | ForEach-Object { $_.Display[2]-$_.Done }) }
     }
@@ -220,7 +246,7 @@ function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode, [switc
         $report.Gesture = 'Unverified'
         $report.Scope = 'Whole run movement only'
     }
-    $report.OverBudget = @()
+    Add-UiBudget $report
     foreach ($key in 'Prepare','Wake','Read','Delivery','Apply','Wait','Draw','Work','WithPrefetch','RequestToDraw','Text','TextQueue') {
         $report[$key] = Get-Distribution $frames.$key
         if ($key -in 'Prepare','Apply','Draw') {
@@ -231,17 +257,12 @@ function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode, [switc
             }
         }
     }
-    foreach ($draw in $report.OtherRedraws) {
-        if ($draw.Ms -gt 2) { $report.OverBudget += @{Stage='OtherRedraw'; AtMs=$draw.AtMs; Ms=$draw.Ms} }
-    }
-    # Startup draws are listed above. Scrolling must also keep the others short.
-    $report.SlowRedraws = @($report.OtherRedraws | Where-Object { $_.Ms -ge 8 -and $_.AtMs*1e6 -gt $opening })
     $report.SlowRows = @($frames | Where-Object Work -ge 16000000 | ForEach-Object Row)
     $report.StallCandidates = @($frames | Where-Object Gap -ge 50000000 | ForEach-Object Row)
     $report.SlowWithPrefetch = @($frames | Where-Object WithPrefetch -ge 16000000 | ForEach-Object Row)
     $report.CallbackBudgetMet = !$report.SlowWithPrefetch.Count -and $report.Draw.P99 -lt 2 -and
         $report.Prepare.Max -lt 8 -and $report.Apply.Max -lt 8 -and $report.Draw.Max -lt 8 -and
-        !$report.SlowRedraws.Count
+        !$report.SlowUi.Count
     if ($report.UnpairedPrefetch) { $report.CallbackBudgetMet = $null }
     if ($Mode -eq 'Bench') {
         if ($report.SlowRows.Count -and $Lines -cnotcontains 'Stratapad: M0 frame processing >= 16 ms') {

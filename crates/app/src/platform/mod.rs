@@ -73,7 +73,8 @@ pub fn protect_ime_shortcuts(ui: &crate::ui::Pad, dropped: impl Fn(std::path::Pa
     {
         // Microsoft Bopomofo can commit between Ctrl-down and the shortcut key.
         let handle = ui.as_weak();
-        ui.window().on_winit_window_event(move |_, event| {
+        let rescaled = std::cell::Cell::new(false);
+        ui.window().on_winit_window_event(move |window, event| {
             if let WindowEvent::DroppedFile(path) = event
                 && handle.upgrade().is_some_and(|u| !u.get_composing())
             {
@@ -81,6 +82,19 @@ pub fn protect_ime_shortcuts(ui: &crate::ui::Pad, dropped: impl Fn(std::path::Pa
             }
             if !cfg!(target_os = "windows") {
                 return EventResult::Propagate;
+            }
+            match event {
+                WindowEvent::ScaleFactorChanged { .. } => rescaled.set(true),
+                // A maximized window keeps its size at a new scale, so no resize fits the layout
+                // to it. The software renderer panics if the layout is larger than its buffer.
+                WindowEvent::RedrawRequested if rescaled.take() => {
+                    let size = window.size().to_logical(window.scale_factor());
+                    let resized = slint::platform::WindowEvent::Resized { size };
+                    if let Err(error) = window.dispatch_event_with_result(resized) {
+                        tracing::error!(%error, ?size, "cannot fit the layout to the window");
+                    }
+                }
+                _ => {}
             }
             let ctrl = match event {
                 WindowEvent::ModifiersChanged(mods) => mods.state().control_key(),
