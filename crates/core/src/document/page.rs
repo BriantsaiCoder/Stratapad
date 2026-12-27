@@ -408,6 +408,19 @@ impl FileSource {
         let mut base = at;
         let mut filled = prefix.len();
         buf[..filled].copy_from_slice(prefix);
+        // Only UTF-8 cache misses supply a prefix. Keep the normal decoder's
+        // four-byte lookahead and chunk boundaries if the view extends past it.
+        if !prefix.is_empty() && filled < buf.len() {
+            let safe = &prefix[..filled.saturating_sub(4)];
+            let complete = memchr::memchr2_iter(b'\r', b'\n', safe)
+                .filter(|&i| safe[i] == b'\r' || i == 0 || safe[i - 1] != b'\r')
+                .take(view.rows)
+                .count();
+            if complete < view.rows {
+                self.read_block(at + filled as u64, &mut buf[filled..], cancel)?;
+                filled = buf.len();
+            }
+        }
         let unit = if self.wide() { 2 } else { 1 };
         for row in 0..view.rows {
             let number = view.top + row as u64;

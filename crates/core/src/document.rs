@@ -825,6 +825,39 @@ mod tests {
     }
 
     #[test]
+    fn rejected_window_keeps_graphemes_after_same_size_rewrite() {
+        let original = format!("{}\n", "a".repeat(79)).repeat(3000);
+        for (skip, cluster, width) in [(0, "e\u{0301}", 1), (240, "👩‍💻", 2)] {
+            sample(original.as_bytes(), |p| {
+                let mut src = FileSource::open(p).unwrap();
+                Arc::get_mut(&mut src).unwrap().drive = Drive::Fixed;
+                let mut index = src.start_index().unwrap().finish(&src).unwrap();
+                // Put the first scalar just before the old prefix-dependent split.
+                let left = 2 * SAMPLE - 4 - skip - cluster.chars().next().unwrap().len_utf8();
+                let mut writer = fs::OpenOptions::new().write(true).open(p).unwrap();
+                writer.write_all(&original.as_bytes()[..skip]).unwrap();
+                writer.write_all(&vec![b'a'; left]).unwrap();
+                writeln!(writer, "{cluster}").unwrap();
+                writer.set_modified(src.modified.unwrap()).unwrap();
+                drop(writer);
+                let flag = AtomicBool::new(false);
+                let view = Viewport {
+                    top: 1 + (skip / 80) as u64,
+                    rows: 1,
+                    left,
+                    width,
+                };
+                assert!(index.fits_block(view));
+                let direct = src.page(Some(&index), view, &flag).unwrap();
+                let cached = index.visible(view, &flag).unwrap();
+                assert_eq!(direct.rows, [cluster]);
+                assert_eq!(cached.columns, direct.columns);
+                assert_eq!(cached.rows, direct.rows);
+            });
+        }
+    }
+
+    #[test]
     fn rejected_window_reuses_the_initial_read() {
         for (at, byte) in [(30 * 80 - 1, b'\r'), (4 * 80, 0xff)] {
             let mut data = format!("{}\n", "a".repeat(79)).repeat(3000).into_bytes();
