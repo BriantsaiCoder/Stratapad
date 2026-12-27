@@ -237,12 +237,22 @@ slint::slint! {
                         root.cy = min(view.height - root.line-height-px, floor(self.mouse-y / root.line-height-px) * root.line-height-px);
                         if (root.typing) { proxy.focus(); }
                     }
+                    // A wheel notch arrives as 60px. Touchpads send fractions of it and
+                    // a fast wheel sends several at once, so keep what is left over.
+                    property <length> turned-x;
+                    property <length> turned-y;
                     scroll-event(event) => {
                         if (event.delta-y == 0px && (!root.horizontal || event.delta-x == 0px)) { return reject; }
                         if (root.horizontal && event.delta-x != 0px) {
-                            root.pan(event.delta-x < 0px ? 16 : -16);
+                            self.turned-x += event.delta-x;
+                            let cells = round(self.turned-x / 3.75px);
+                            self.turned-x -= cells * 3.75px;
+                            if (cells != 0) { root.pan(-cells); }
                         } else {
-                            root.scroll(event.delta-y < 0px ? 3 : -3);
+                            self.turned-y += event.delta-y;
+                            let lines = round(self.turned-y / 20px);
+                            self.turned-y -= lines * 20px;
+                            if (lines != 0) { root.scroll(-lines); }
                         }
                         accept
                     }
@@ -287,10 +297,12 @@ slint::slint! {
                     fraction: root.across; seek(f) => { root.seek-across(f); }
                 }
                 if root.read-error != "": Rectangle {
-                    y: 0px; height: 62px; background: #ffefda;
+                    y: 0px; height: 62px; background: Palette.background;
+                    // Tinting the theme keeps the text and buttons readable in both.
+                    Rectangle { background: #ff8c1a33; }
                     HorizontalLayout {
                         padding: 10px; spacing: 8px;
-                        Text { text: root.read-error; wrap: word-wrap; vertical-alignment: center; color: #682f0b; horizontal-stretch: 1; }
+                        Text { text: root.read-error; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
                         Button { text: "重新載入"; clicked => { root.reload(""); } }
                         Button { text: "關閉提示"; clicked => { root.read-error = ""; nav.focus(); } }
                     }
@@ -316,7 +328,10 @@ slint::slint! {
                 alignment: center; spacing: 12px;
                 Text { text: "Stratapad   ·   M2"; horizontal-alignment: center; font-size: 22px; }
                 AboutSlint { height: 112px; }
-                Button { text: "關閉"; clicked => { root.about = false; nav.focus(); } }
+                HorizontalLayout {
+                    alignment: center;
+                    Button { text: "關閉"; clicked => { root.about = false; nav.focus(); } }
+                }
             }
         }
     }
