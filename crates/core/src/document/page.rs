@@ -51,8 +51,14 @@ impl LineIndex {
     // Preflight before any disk read. Include delimiters in the upper bound.
     pub(super) fn fits_block(&self, view: Viewport) -> bool {
         let (_, skip) = self.anchor(view.top);
-        self.max_row_bytes <= 2048
-            && (skip + view.rows as u64) * self.max_row_bytes <= SAMPLE as u64
+        let first = (view.top - 1) / STEP;
+        let last = (self.lines.min(view.top + view.rows as u64 - 1) - 1) / STEP;
+        let bound = self.row_bounds[first as usize..=last as usize]
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(u16::MAX);
+        bound <= 2048 && (skip + view.rows as u64) * u64::from(bound) <= SAMPLE as u64
     }
 
     /// Read one bounded block from a known line boundary. Reuse decoded rows
@@ -64,7 +70,6 @@ impl LineIndex {
         self.window.ahead.clear();
         if self.encoding == UTF_8
             && !self.source.wide()
-            && !self.long_line
             && self.source.drive == Drive::Fixed
             && (1..=64).contains(&view.rows)
             && view.width <= 2048

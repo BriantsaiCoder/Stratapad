@@ -73,7 +73,8 @@ pub struct LineIndex {
     pub long_line: bool,
     spans: Vec<page::Span>,
     window: page::Window,
-    max_row_bytes: u64,
+    // One conservative bound per checkpoint. Saturation still exceeds the cache limit.
+    row_bounds: Vec<u16>,
     lines: u64,
     pub eol: Option<Eol>,
 }
@@ -362,6 +363,7 @@ impl FileSource {
         let mut last = start;
         let mut spans = Vec::new();
         let mut max_row_bytes = 0;
+        let mut row_bounds = Vec::new();
         let unit = if self.wide() { 2 } else { 1 };
         self.scan(
             start,
@@ -399,6 +401,8 @@ impl FileSource {
                 last = offset;
                 counts[eol as usize] += 1;
                 if lines.is_multiple_of(STEP) {
+                    row_bounds.push(u16::try_from(max_row_bytes).unwrap_or(u16::MAX));
+                    max_row_bytes = 0;
                     checkpoints.push(offset);
                     anchor = offset;
                 } else if offset - anchor >= BLOCK as u64 {
@@ -420,6 +424,7 @@ impl FileSource {
         for span in &mut spans {
             span.measure(self, encoding, cancel)?;
         }
+        row_bounds.push(u16::try_from(max_row_bytes.max(self.bytes - last)).unwrap_or(u16::MAX));
         Ok(LineIndex {
             source: self.clone(),
             checkpoints,
@@ -428,7 +433,7 @@ impl FileSource {
             long_line: !spans.is_empty(),
             spans,
             window: page::Window::default(),
-            max_row_bytes: max_row_bytes.max(self.bytes - last),
+            row_bounds,
             lines,
             eol,
         })
@@ -796,6 +801,31 @@ mod tests {
                 drop(lock);
                 assert_eq!(reader.join().unwrap(), Some(io::ErrorKind::Interrupted));
             });
+        });
+    }
+
+    #[test]
+    fn distant_wide_row_does_not_disable_short_windows() {
+        let mut data = format!("{}\n", "a".repeat(79)).repeat(3000);
+        data.push_str(&format!("{}\n", "b".repeat(2048)));
+        sample(data.as_bytes(), |p| {
+            let mut src = FileSource::open(p).unwrap();
+            Arc::get_mut(&mut src).unwrap().drive = Drive::Fixed;
+            let mut index = src.start_index().unwrap().finish(&src).unwrap();
+            let flag = AtomicBool::new(false);
+            let view = Viewport {
+                top: 4,
+                rows: 20,
+                width: 32,
+                left: 0,
+            };
+            assert!(index.fits_block(view));
+            assert!(!index.fits_block(Viewport { top: 2998, ..view }));
+            index.visible(Viewport { top: 1, ..view }, &flag).unwrap();
+            let page = index.visible(view, &flag).unwrap();
+            assert_eq!(page.rows, src.page(Some(&index), view, &flag).unwrap().rows);
+            assert_eq!(index.prefetch(&flag), Some("ready"));
+            assert!(index.window.rows.contains_key(&24));
         });
     }
 
