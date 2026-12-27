@@ -5,7 +5,7 @@ use std::{
     io::{self, Read, Seek, SeekFrom},
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard, TryLockError,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{Receiver, SyncSender, sync_channel},
     },
@@ -31,6 +31,8 @@ pub struct FileSource {
     pub drive: Drive,
     pub first_eol: Option<Eol>,
     file: Mutex<File>,
+    // Second handle, so visible rows never queue behind an index read.
+    spare: Mutex<File>,
     modified: Option<std::time::SystemTime>,
     pub preview: String,
     encoding: &'static Encoding,
@@ -277,12 +279,19 @@ impl FileSource {
     fn wide(&self) -> bool {
         self.encoding == encoding_rs::UTF_16LE || self.encoding == encoding_rs::UTF_16BE
     }
+    /// One index job and one viewport reader can each hold a handle.
+    fn reader(&self) -> io::Result<MutexGuard<'_, File>> {
+        match self.file.try_lock() {
+            Ok(file) => Ok(file),
+            Err(TryLockError::WouldBlock) => self
+                .spare
+                .lock()
+                .map_err(|_| io::Error::other("reader unavailable")),
+            Err(TryLockError::Poisoned(_)) => Err(io::Error::other("reader unavailable")),
+        }
+    }
     fn check(&self) -> io::Result<()> {
-        let file = self
-            .file
-            .lock()
-            .map_err(|_| io::Error::other("reader unavailable"))?;
-        self.validate(&file)
+        self.validate(&*self.reader()?)
     }
     fn validate(&self, file: &File) -> io::Result<()> {
         let meta = file.metadata()?;
@@ -307,10 +316,7 @@ impl FileSource {
         if cancel.load(Ordering::Relaxed) {
             return Err(cancelled());
         }
-        let mut file = self
-            .file
-            .lock()
-            .map_err(|_| io::Error::other("reader unavailable"))?;
+        let mut file = self.reader()?;
         if cancel.load(Ordering::Relaxed) {
             return Err(cancelled());
         }
@@ -564,6 +570,8 @@ impl FileSource {
             ));
         }
         let mut file = File::open(path)?;
+        // Every read validates its own handle against this metadata.
+        let spare = File::open(path)?;
         let metadata = file.metadata()?;
         if !metadata.is_file() {
             return Err(io::Error::new(
@@ -634,6 +642,7 @@ impl FileSource {
                     _ => Some(Eol::Lf),
                 }),
             file: Mutex::new(file),
+            spare: Mutex::new(spare),
             modified: metadata.modified().ok(),
             preview,
             encoding,
@@ -809,7 +818,7 @@ mod tests {
             let flag = AtomicBool::new(false);
             index.visible(view, &flag).unwrap();
             assert!(!index.window.rows.is_empty());
-            let lock = src.file.lock().unwrap();
+            let lock = (src.file.lock().unwrap(), src.spare.lock().unwrap());
             let (started, wait) = sync_channel(0);
             std::thread::scope(|scope| {
                 let reader = scope.spawn(|| {
@@ -1469,12 +1478,33 @@ mod tests {
     }
 
     #[test]
+    fn a_busy_index_read_does_not_delay_visible_rows() {
+        sample(b"visible", |path| {
+            let doc = FileSource::open(path).unwrap();
+            let index = doc.file.lock().unwrap();
+            let (tx, rx) = sync_channel(1);
+            let reader = doc.clone();
+            let foreground = thread::spawn(move || {
+                let mut data = [0; 7];
+                let _ = tx.send(reader.read_at(0, &mut data).map(|()| data));
+            });
+            let read = rx.recv_timeout(std::time::Duration::from_secs(2));
+            drop(index);
+            foreground.join().unwrap();
+            assert_eq!(
+                &read.expect("read waited for the index").unwrap(),
+                b"visible"
+            );
+        });
+    }
+
+    #[test]
     fn closing_does_not_wait_for_a_blocked_reader() {
         use std::time::Duration;
         sample(b"reading", |path| {
             let doc = FileSource::open(path).unwrap();
             let weak = Arc::downgrade(&doc);
-            let lock = doc.file.lock().unwrap();
+            let lock = (doc.file.lock().unwrap(), doc.spare.lock().unwrap());
             let job = doc.start_index().unwrap();
             let (tx, rx) = sync_channel(1);
             let closer = thread::spawn(move || {
