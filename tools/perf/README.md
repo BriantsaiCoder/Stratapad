@@ -36,3 +36,5 @@ Get-Content -Raw "$base\report.json" | ConvertFrom-Json | Select-Object -ExpandP
 受測程式達到程序截止時間（124）或未完成記錄時，查看 failure.json 的模式、輪次、退出碼、原因及原始 log 位置。尚在執行就中止量測時，退出碼可能為空值。這些情況都不能用來比較版本。完整 300 幀且明確回報處理超支（1）的樣本仍可比較。
 
 有效輪次全部收齊後先寫獨立的 report.json。指定 -Baseline 時，差值另存 comparison.json。若基準不相容則保留獨立報告，把原因另寫入 comparison-error.txt，該次比較失敗。基準檔請使用原始 report.json。
+
+M2-B 追加的 prefetch 記錄位於 trace1 前，依序為原請求送出時間和預讀耗時（ns）。每次有預讀工作便記錄，包含嘗試後取消和失敗的成本。Read 為當下可視範圍讀取，Work 沿用 --bench 的原處理公式。WithPrefetch 在 Work 上加回按送出時間配對的預讀成本，SlowWithPrefetch 列出合計 ≥16 ms 的首列。這是工作量加總，部分工作會和繪製重疊。PrefetchTotalMs 包含無配對項目，UnpairedPrefetch 非零需另查，不能認定該批次已完整配對。舊組建沒有此記錄，僅限已知未實作預讀的版本作為零成本基準。

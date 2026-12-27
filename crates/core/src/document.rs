@@ -72,6 +72,7 @@ pub struct LineIndex {
     pub encoding: &'static Encoding,
     pub long_line: bool,
     spans: Vec<page::Span>,
+    window: page::Window,
     lines: u64,
     pub eol: Option<Eol>,
 }
@@ -418,6 +419,7 @@ impl FileSource {
             encoding,
             long_line: !spans.is_empty(),
             spans,
+            window: page::Window::default(),
             lines,
             eol,
         })
@@ -650,6 +652,109 @@ mod tests {
         fs::remove_file(path).unwrap();
         if let Err(error) = outcome {
             std::panic::resume_unwind(error);
+        }
+    }
+
+    #[test]
+    fn cancelled_read_ahead_never_populates_another_snapshot() {
+        let flag = AtomicBool::new(false);
+        let view = Viewport {
+            top: 1,
+            left: 0,
+            rows: 12,
+            width: 20,
+        };
+        for marker in ["alpha", "bravo"] {
+            sample(format!("{marker}\n").repeat(100).as_bytes(), |path| {
+                let mut src = FileSource::open(path).unwrap();
+                Arc::get_mut(&mut src).unwrap().drive = Drive::Fixed;
+                let mut index = src.start_index().unwrap().finish(&src).unwrap();
+                assert!(index.window.rows.is_empty());
+                let first = index.visible(view, &flag).unwrap();
+                assert_eq!(first.rows, vec![marker; view.rows]);
+                index.visible(Viewport { top: 4, ..view }, &flag).unwrap();
+                flag.store(true, Ordering::Relaxed);
+                assert!(index.prefetch(&flag));
+                assert!(!index.window.rows.contains_key(&16));
+                flag.store(false, Ordering::Relaxed);
+                let next = index.visible(Viewport { top: 7, ..view }, &flag).unwrap();
+                assert_eq!(next.rows, first.rows);
+                index.visible(Viewport { rows: 65, ..view }, &flag).unwrap();
+                assert!(index.window.rows.is_empty());
+            });
+        }
+    }
+
+    #[test]
+    fn window_matches_direct_pages_across_direction_and_geometry_changes() {
+        let data = (1..=1200)
+            .map(|n| format!("{n}\t中e\u{301}{}\r\n", "*".repeat(n % 53)))
+            .collect::<String>();
+        let wide = std::iter::once(0xfeff)
+            .chain(data.encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>();
+        for bytes in [data.as_bytes(), wide.as_slice()] {
+            sample(bytes, |path| {
+                let mut src = FileSource::open(path).unwrap();
+                Arc::get_mut(&mut src).unwrap().drive = Drive::Fixed;
+                let mut index = src.start_index().unwrap().finish(&src).unwrap();
+                let flag = AtomicBool::new(false);
+                for (top, left, width, rows) in [
+                    (1, 0, 32, 20),
+                    (4, 0, 32, 20),
+                    (7, 0, 32, 20),
+                    (5, 0, 32, 20),
+                    (1000, 0, 32, 20),
+                    (997, 0, 32, 20),
+                    (984, 0, 32, 20),
+                    (981, 3, 24, 20),
+                    (987, 3, 24, 18),
+                    (1198, 0, 24, 18),
+                    (1201, 0, 24, 18),
+                ] {
+                    let view = Viewport {
+                        top,
+                        left,
+                        width,
+                        rows,
+                    };
+                    let expected = src.page(Some(&index), view, &flag).unwrap();
+                    let result = index.visible(view, &flag).unwrap();
+                    assert_eq!(result.rows, expected.rows);
+                    assert_eq!(result.columns, expected.columns);
+                    let attempted = index.prefetch(&flag);
+                    if top == 4 || top == 997 {
+                        assert!(attempted);
+                        assert!(
+                            index
+                                .window
+                                .rows
+                                .contains_key(&if top == 4 { 47 } else { 973 })
+                        );
+                    }
+                    assert!(index.window.rows.len() <= rows + 48);
+                }
+                let view = Viewport {
+                    top: 1201,
+                    left: 0,
+                    width: 24,
+                    rows: 18,
+                };
+                flag.store(true, Ordering::Relaxed);
+                assert_eq!(
+                    index.visible(view, &flag).err().unwrap().kind(),
+                    io::ErrorKind::Interrupted
+                );
+                flag.store(false, Ordering::Relaxed);
+                fs::OpenOptions::new()
+                    .append(true)
+                    .open(path)
+                    .unwrap()
+                    .write_all(b"x")
+                    .unwrap();
+                assert!(index.visible(view, &flag).is_err());
+            });
         }
     }
 

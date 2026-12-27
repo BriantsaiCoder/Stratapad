@@ -34,6 +34,16 @@ function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode) {
     }
     if (!$records.Count) { throw 'Missing frames' }
     $frames = [Collections.Generic.List[object]]::new()
+    $prefetch = @{}
+    foreach ($item in $Lines -cmatch '^prefetch ') {
+        if ($item -cnotmatch '^prefetch (\d+) (\d+)$') { throw 'Malformed prefetch cost' }
+        $prefetch.Add([long]$Matches[1],[long]$Matches[2])
+    }
+    $report.PrefetchAttempts = $prefetch.Count
+    if ($prefetch.Count) {
+        $report.Prefetch = Get-Distribution @($prefetch.Values)
+        $report.PrefetchTotalMs = ($prefetch.Values | Measure-Object -Sum).Sum / 1e6
+    }
     $previous = 0L
     $lastLine = 0L
     $missed = 0L
@@ -67,11 +77,14 @@ function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode) {
                 $cycles = [math]::Floor($gap * [double]$report.MilliHz / 1e12 + .5)
                 if ($cycles -gt 1) { $missed += $cycles - 1; $long++ }
             }
+            $cost=[long]$prefetch[$f[2]]
+            $prefetch.Remove($f[2])
+            $work=$f[2]-$f[1]+$f[4]-$f[3]+$f[6]-$f[5]+$f[8]-$f[7]
             $frames.Add([pscustomobject]@{
                 Row = $f[0]; Prepare = $f[2]-$f[1]; Wake = $f[3]-$f[2]
                 Read = $f[4]-$f[3]; Delivery = $f[5]-$f[4]; Apply = $f[6]-$f[5]
                 Wait = $f[7]-$f[6]; Draw = $f[8]-$f[7]; Gap = $gap
-                Work = $f[2]-$f[1]+$f[4]-$f[3]+$f[6]-$f[5]+$f[8]-$f[7]
+                Work = $work; WithPrefetch = $work+$cost
                 RequestToDraw = $f[8]-$f[1]
             })
         }
@@ -79,6 +92,7 @@ function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode) {
         $lastLine = $f[0]
     }
     $report.LastRow = $lastLine
+    $report.UnpairedPrefetch = $prefetch.Count
     $report.Frames = $frames.Count
     if ($Mode -eq 'Idle') {
         if ($ExitCode -or $lastLine -ne 1 -or $frames.Count) { throw 'Unexpected idle activity' }
@@ -106,7 +120,7 @@ function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode) {
         $report.Scope = 'Whole run movement only'
     }
     $report.OverBudget = @()
-    foreach ($key in 'Prepare','Wake','Read','Delivery','Apply','Wait','Draw','Work','RequestToDraw') {
+    foreach ($key in 'Prepare','Wake','Read','Delivery','Apply','Wait','Draw','Work','WithPrefetch','RequestToDraw') {
         $report[$key] = Get-Distribution $frames.$key
         if ($key -in 'Prepare','Apply','Draw') {
             foreach ($frame in $frames) {
@@ -118,7 +132,8 @@ function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode) {
     }
     $report.SlowRows = @($frames | Where-Object Work -ge 16000000 | ForEach-Object Row)
     $report.StallCandidates = @($frames | Where-Object Gap -ge 50000000 | ForEach-Object Row)
-    $report.CallbackBudgetMet = !$report.SlowRows.Count -and $report.Draw.P99 -lt 2 -and
+    $report.SlowWithPrefetch = @($frames | Where-Object WithPrefetch -ge 16000000 | ForEach-Object Row)
+    $report.CallbackBudgetMet = !$report.SlowWithPrefetch.Count -and $report.Draw.P99 -lt 2 -and
         $report.Prepare.Max -lt 8 -and $report.Apply.Max -lt 8 -and $report.Draw.Max -lt 8
     if ($Mode -eq 'Bench') {
         if ($report.SlowRows.Count -and $Lines -cnotcontains 'Stratapad: M0 frame processing >= 16 ms') {

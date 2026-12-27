@@ -6,6 +6,16 @@ use std::{cell::RefCell, io::Write, time::Instant};
 const LIMIT: usize = 4096;
 type Frame = (u64, [u128; 8]);
 
+static PREFETCH: std::sync::Mutex<Vec<(u128, u128)>> = std::sync::Mutex::new(Vec::new());
+
+pub fn prefetch(start: Instant, sent: Instant, before: Instant) {
+    let elapsed = before.elapsed().as_nanos();
+    let mut log = PREFETCH.lock().expect("prefetch diagnostics");
+    if log.len() <= LIMIT {
+        log.push(((sent - start).as_nanos(), elapsed));
+    }
+}
+
 #[derive(Default)]
 struct Trace {
     first_draw: Option<u128>,
@@ -62,8 +72,13 @@ pub fn observe(
 }
 
 pub fn flush() -> std::io::Result<()> {
-    let trace = TRACE.take();
+    let mut trace = TRACE.take();
     let mut out = std::io::BufWriter::new(std::io::stderr().lock());
+    let mut log = PREFETCH.lock().expect("prefetch diagnostics");
+    trace.invalid |= log.len() > LIMIT;
+    for (sent, elapsed) in log.drain(..) {
+        writeln!(out, "prefetch {sent} {elapsed}")?;
+    }
     let (w, h, mhz, scale) = trace.monitor.unwrap_or_default();
     writeln!(
         out,

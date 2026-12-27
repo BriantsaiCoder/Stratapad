@@ -14,6 +14,114 @@ pub struct Viewport {
 pub struct Page {
     pub rows: Vec<String>,
     pub columns: usize,
+    widths: Vec<usize>,
+}
+
+const MARGIN: u64 = 24;
+
+/// Owned by one index, never shared between file or encoding generations.
+#[derive(Default)]
+pub(super) struct Window {
+    pub(super) rows: std::collections::BTreeMap<u64, (String, usize)>,
+    previous: Option<Viewport>,
+    ahead: Option<Viewport>,
+}
+
+impl LineIndex {
+    /// Cache clipped rows only. A page's horizontal extent depends on its visible rows.
+    pub fn visible(&mut self, view: Viewport, cancel: &AtomicBool) -> io::Result<Page> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(cancelled());
+        }
+        self.window.ahead = None;
+        if self.long_line
+            || !(1..=64).contains(&view.rows)
+            || view.width > 2048
+            || view.top == 0
+            || view.top > self.lines
+            || self.source.drive != Drive::Fixed
+        {
+            self.window = Window::default();
+            return self.source.page(Some(self), view, cancel);
+        }
+        let start = view.top;
+        let end = (start + view.rows as u64).min(self.lines + 1);
+        let last = self.window.previous.replace(view).filter(|old| {
+            old.left == view.left
+                && old.width == view.width
+                && old.rows == view.rows
+                && old.top.abs_diff(start) < view.rows as u64
+        });
+        let min = start.saturating_sub(MARGIN).max(1);
+        let max = (end + MARGIN).min(self.lines + 1);
+        self.window
+            .rows
+            .retain(|&n, _| last.is_some() && (min..max).contains(&n));
+        let missing = || (start..end).filter(|n| !self.window.rows.contains_key(n));
+        if let (Some(first), Some(final_row)) = (missing().next(), missing().next_back()) {
+            let stop = final_row + 1;
+            let needed = Viewport {
+                top: first,
+                rows: (stop - first) as usize,
+                ..view
+            };
+            if !self.fill(needed, cancel)? {
+                self.window = Window::default();
+                return self.source.page(Some(self), view, cancel);
+            }
+        } else {
+            self.source.check()?;
+        }
+        if let Some(old) = last
+            && let Some((&low, _)) = self.window.rows.first_key_value()
+            && let Some((&high, _)) = self.window.rows.last_key_value()
+        {
+            let (a, b) = if old.top < start {
+                (high + 1, max)
+            } else if old.top > start {
+                (min, low)
+            } else {
+                (0, 0)
+            };
+            if b > a && (b - a >= MARGIN - 6 || b == start || a == end) {
+                self.window.ahead = Some(Viewport {
+                    top: a,
+                    rows: (b - a) as usize,
+                    ..view
+                });
+            }
+        }
+        let mut page = Page::default();
+        for (row, width) in self.window.rows.range(start..end).map(|(_, r)| r) {
+            page.rows.push(row.clone());
+            page.columns = page.columns.max(*width);
+        }
+        Ok(page)
+    }
+
+    fn fill(&mut self, view: Viewport, cancel: &AtomicBool) -> io::Result<bool> {
+        let page = self.source.page(Some(self), view, cancel)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(cancelled());
+        }
+        if page.rows.len() != view.rows || page.rows.iter().any(|row| row.capacity() > 8192) {
+            return Ok(false);
+        }
+        for (n, row) in (view.top..).zip(page.rows.into_iter().zip(page.widths)) {
+            self.window.rows.insert(n, row);
+        }
+        Ok(true)
+    }
+
+    /// Called by the file worker only after queuing the requested frame.
+    pub fn prefetch(&mut self, cancel: &AtomicBool) -> bool {
+        let Some(view) = self.window.ahead.take() else {
+            return false;
+        };
+        // Report attempted work even if cancelled. Missing rows are retried on demand.
+        let _ = self.fill(view, cancel);
+        true
+    }
 }
 
 // Only rows at least SAMPLE bytes long need a horizontal index.
@@ -237,7 +345,9 @@ impl FileSource {
             });
             let mut col = 0;
             page.rows.push(String::new());
+            page.widths.push(0);
             if let Some(s) = span {
+                page.widths[row] = s.cells.last().unwrap().0;
                 page.columns = page.columns.max(s.cells.last().unwrap().0);
                 let first = s.cells.partition_point(|&(c, _)| c <= view.left) - 1;
                 col = s.cells[first].0;
@@ -305,6 +415,7 @@ impl FileSource {
                     continue;
                 }
                 page.append(&text, &mut col, view);
+                page.widths[row] = col;
                 text.clear();
                 if ending.is_some() {
                     let pair = &data[n..data.len().min(n + 2 * unit)];

@@ -166,6 +166,15 @@ impl Document {
         Ok(false)
     }
 
+    pub fn prefetch(&mut self, cancel: &AtomicBool) -> bool {
+        if self.stale || self.watch.dirty.load(Ordering::Acquire) || cancel.load(Ordering::Relaxed)
+        {
+            return false;
+        }
+        // A speculative read must never replace the visible frame with an error.
+        self.index.as_mut().is_some_and(|i| i.prefetch(cancel))
+    }
+
     pub fn frame(
         &mut self,
         mut view: Viewport,
@@ -185,8 +194,7 @@ impl Document {
         if paused || follow {
             self.job = None;
         }
-        let index = self.index.as_ref();
-        let total = index.map(LineIndex::lines);
+        let total = self.index.as_ref().map(LineIndex::lines);
         // On rotation the previous line may not exist in the new file. Keep
         // reading from EOF until the new index can number the final screen.
         let tail_preview = follow || (total.is_none() && seek_to == Some(1.));
@@ -197,11 +205,16 @@ impl Document {
                 .map_or(view.top, |p| seek(p, lines, view.rows))
                 .min(seek(1., lines, view.rows));
         }
-        let read = |view| {
+        let mut read = |view| {
             if tail_preview {
                 src.tail(view, cancel)
+            } else if !paused
+                && !src.binary()
+                && let Some(index) = self.index.as_mut()
+            {
+                index.visible(view, cancel)
             } else {
-                src.page(index, view, cancel)
+                src.page(self.index.as_ref(), view, cancel)
             }
         };
         let mut page = read(view)?;
@@ -210,6 +223,7 @@ impl Document {
             view.left = left;
             page = read(view)?;
         }
+        let index = self.index.as_ref();
         if !follow
             && !paused
             && !src.binary()

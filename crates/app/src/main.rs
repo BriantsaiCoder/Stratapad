@@ -115,6 +115,7 @@ fn worker(
     rx: mpsc::Receiver<()>,
     wake: mpsc::SyncSender<()>,
     probe: bool,
+    #[cfg(feature = "perf-trace")] start: Instant,
 ) {
     let mut document: Option<Document> = None;
     let mut generation = 0;
@@ -184,6 +185,8 @@ fn worker(
             Err(e) => Err(e),
         };
         let finished = Instant::now();
+        let ahead = (manual && result.is_ok() && !follow && !req.paused)
+            .then(|| (req.cancel.clone(), req.sent));
         let frame = (req, started, finished, result, manual);
         if mailbox
             .lock()
@@ -244,6 +247,16 @@ fn worker(
         };
         if window.upgrade_in_event_loop(deliver).is_err() {
             break;
+        }
+        if let Some((cancel, _sent)) = ahead
+            && let Some(doc) = document.as_mut()
+        {
+            #[cfg(feature = "perf-trace")]
+            let before = Instant::now();
+            if doc.prefetch(&cancel) {
+                #[cfg(feature = "perf-trace")]
+                perf::prefetch(start, _sent, before);
+            }
         }
     }
 }
@@ -430,7 +443,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Pause,
     }
     let send = tx.clone();
-    let thread = std::thread::spawn(move || worker(handle, inbox, rx, send, probe));
+    let thread = std::thread::spawn(move || {
+        worker(
+            handle,
+            inbox,
+            rx,
+            send,
+            probe,
+            #[cfg(feature = "perf-trace")]
+            start,
+        )
+    });
     let weak = ui.as_weak();
     let submit = move |action: Action| {
         let entered = Instant::now();

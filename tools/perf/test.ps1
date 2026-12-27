@@ -32,4 +32,7 @@ if ($r.Intervals -ne 1 -or $r.LongIntervals -ne 1 -or $r.Gap.Max -ne 25 -or $r.I
 $warm = @($wheel[0..1]) + 'frame 1 1 1 1 1 1 1 1 2' + $wheel[2..4]
 $r=Read-FrameTrace $warm Wheel 0
 if ($r.OpeningRedraws -ne 1 -or $r.Frames -ne 2 -or $r.FirstContentMs -ne 0.000001 -or $r.OpenToMovementMs -ne 16) { throw 'Opening redraw' }
+$r=Read-FrameTrace (@('prefetch 16666667 15000000','prefetch 10 1000000')+$fixture) Bench 0
+if ($r.CallbackBudgetMet -or $r.WithPrefetch.Max -ne 16 -or $r.SlowWithPrefetch[0] -ne 4 -or
+    $r.PrefetchTotalMs -ne 16 -or $r.UnpairedPrefetch -ne 1) { throw 'Prefetch pairing' }
 'Frame trace checks passed'
