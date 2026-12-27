@@ -11,6 +11,8 @@ function Get-Distribution([long[]]$Values) {
 }
 
 function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode) {
+    if ($ExitCode -eq 124) { throw 'Viewer deadline exceeded' }
+    if ($ExitCode -and ($ExitCode -ne 1 -or $Mode -ne 'Bench')) { throw "Abnormal exit $ExitCode" }
     $header = @($Lines -cmatch '^trace1 ')
     if ($header.Count -ne 1 -or $header[0] -cnotmatch '^trace1 ([1-9]\d*) (\d+) (\d+) (\d+) (\d+(?:\.\d+)?) 0$' -or
         @($Lines -ceq 'trace_end').Count -ne 1) { throw 'Missing, truncated, overflowed or unstable trace' }
@@ -36,6 +38,7 @@ function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode) {
     $lastLine = 0L
     $missed = 0L
     $long = 0
+    $report.OpeningRedraws = 0
     foreach ($record in $records) {
         if ($record -cne $Lines[++$begin]) { throw 'Frame outside trace' }
         if ($record -cnotmatch '^frame [1-9]\d*( \d+){8}$') { throw 'Malformed frame' }
@@ -44,6 +47,11 @@ function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode) {
             if ($f[$i] -lt $f[$i-1]) { throw 'Non-monotonic frame' }
         }
         if ($f[8] -le $previous) { throw 'Out-of-order draw' }
+        if ($previous -and $Mode -in 'Wheel','Drag','Idle' -and !$frames.Count -and $f[0] -eq 1) {
+            $report.OpeningRedraws++
+            $previous = $f[8]
+            continue
+        }
         if ($Mode -eq 'Bench' -and $previous -and $f[0] -ne 1 + 3 * ($frames.Count + 1)) { throw 'Unexpected row' }
         if ($Mode -eq 'Wheel' -and $previous -and ($f[0] -le $lastLine -or ($f[0]-1)%3)) { throw 'Invalid wheel movement' }
         if ($previous -eq 0) {
@@ -87,6 +95,15 @@ function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode) {
         $report.Gap = Get-Distribution $gaps
     }
     if ($Mode -eq 'Wheel') { $report.InputsWithoutSeparateDraw = 120 - $frames.Count }
+    if ($Mode -in 'Wheel','Drag') {
+        $report.FirstMovementRow = $frames[0].Row
+        $report.FirstRequestToDrawMs = $frames[0].RequestToDraw / 1e6
+    }
+    if ($Mode -eq 'Drag') {
+        # Row movement alone cannot identify the gesture or isolate its duration.
+        $report.Gesture = 'Unverified'
+        $report.Scope = 'Whole run movement only'
+    }
     $report.OverBudget = @()
     foreach ($key in 'Prepare','Wake','Read','Delivery','Apply','Wait','Draw','Work','RequestToDraw') {
         $report[$key] = Get-Distribution $frames.$key
@@ -107,10 +124,11 @@ function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode) {
             throw 'Missing benchmark failure reason'
         }
         $summary = @($Lines -cmatch '^frames=')
-        if ($summary.Count -ne 1 -or $summary[0] -cnotmatch '^frames=300 first_row=901 ge16ms=\d+ work_ge16ms=(\d+)$' -or
-            [int]$Matches[1] -ne $report.SlowRows.Count -or
+        $report.IntervalsGe16 = @($gaps | Where-Object { $_ -ge 16000000 }).Count
+        if ($summary.Count -ne 1 -or $summary[0] -cnotmatch '^frames=300 first_row=901 ge16ms=(\d+) work_ge16ms=(\d+)$' -or
+            [int]$Matches[1] -ne $report.IntervalsGe16 -or [int]$Matches[2] -ne $report.SlowRows.Count -or
             $Lines -cnotcontains "long_intervals=$long estimated_missed_cycles=$missed" -or
             $ExitCode -ne [int]($report.SlowRows.Count -gt 0)) { throw 'Benchmark cross-check failed' }
-    } elseif ($ExitCode) { throw "Viewer failed: $ExitCode" }
+    }
     return $report
 }

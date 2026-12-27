@@ -11,11 +11,13 @@ param(
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 . "$PSScriptRoot\report.ps1"
+if ($Mode -eq 'Drag' -and $Baseline) { throw 'Manual drag gestures are not comparable' }
 $exePath=(Get-Item -LiteralPath $Exe).FullName
 $file=Get-Item -LiteralPath $Fixture
 $directory=(New-Item -ItemType Directory -Path (Join-Path $OutputRoot ([guid]::NewGuid()))).FullName
 $hash=(Get-FileHash -LiteralPath $exePath).Hash
 $inputHash=(Get-FileHash -LiteralPath $file.FullName).Hash
+$cache='Warm-up by EXE and fixture hashing'
 $os=Get-CimInstance Win32_OperatingSystem
 $hardware=[ordered]@{
     OS=$os.Version; Arch=$env:PROCESSOR_ARCHITECTURE; CPU=[Environment]::ProcessorCount
@@ -49,6 +51,8 @@ $reports = foreach ($round in 1..$Rounds) {
     }
     $p=Start-Process @options
     $cost=$null
+    $code=$null
+    $gesture=$null
     try {
         # Keep the native handle alive through WaitForExit on Windows PowerShell 5.1.
         $null=$p.Handle
@@ -80,21 +84,31 @@ $reports = foreach ($round in 1..$Rounds) {
                 Start-Sleep -Milliseconds 700
             } elseif ($Mode -eq 'Drag') {
                 Write-Host 'Drag the vertical scrollbar for 10 seconds.'
+                $gesture=@{StartUtc=[DateTime]::UtcNow.ToString('o')}
                 foreach ($sample in 1..100) {
                     if ([WheelProbe]::GetForegroundWindow() -ne $p.MainWindowHandle) { throw 'Lost focus' }
                     Start-Sleep -Milliseconds 100
                 }
+                $gesture.EndUtc=[DateTime]::UtcNow.ToString('o')
             }
             if (!$p.CloseMainWindow()) { throw 'Window did not accept close' }
         }
         if (!$p.WaitForExit(40000)) { throw 'Viewer timed out' }
         $p.WaitForExit()
         if ($null -eq $p.ExitCode) { throw 'Missing process exit code' }
-        $result=Read-FrameTrace (Get-Content -LiteralPath $log) $Mode $p.ExitCode
+        $code=$p.ExitCode
+        $result=Read-FrameTrace (Get-Content -LiteralPath $log) $Mode $code
+        $result.Cache=$cache
+        $result.DragPrompt=$gesture
         $result.Round=$round
         $result.ProcessId=$p.Id
         $result.Idle=$cost
         $result
+    } catch {
+        if ($p.HasExited) { $code=$p.ExitCode }
+        $failure=[ordered]@{Mode=$Mode; Round=$round; ExitCode=$code; Log=$log; Reason=$_.Exception.Message}
+        $failure | ConvertTo-Json | Set-Content -LiteralPath "$directory\failure.json" -Encoding UTF8
+        throw ($failure | ConvertTo-Json -Compress)
     } finally {
         if (!$p.HasExited) {
             $null=$p.CloseMainWindow()
@@ -104,19 +118,19 @@ $reports = foreach ($round in 1..$Rounds) {
     }
 }
 $reports=@($reports)
-$summary=[ordered]@{Schema=1; Mode=$Mode; ExeSHA256=$hash; FixtureSHA256=$inputHash; Bytes=$file.Length
+$summary=[ordered]@{Schema=2; Mode=$Mode; ExeSHA256=$hash; FixtureSHA256=$inputHash; Bytes=$file.Length
     Hardware=$hardware; Runs=$reports; FullAcceptance='Not assessed'}
 if ($Baseline) {
     $old=Get-Content -LiteralPath $Baseline -Raw | ConvertFrom-Json
-    if ($old.Schema -ne 1 -or $old.Mode -ne $Mode -or $old.FixtureSHA256 -ne $inputHash -or
+    if ($old.Schema -ne $summary.Schema -or $old.Mode -ne $Mode -or $old.FixtureSHA256 -ne $inputHash -or
         $old.Runs.Count -ne $Rounds -or ($old.Hardware|ConvertTo-Json -Depth 6) -ne ($hardware|ConvertTo-Json -Depth 6)) {
         throw 'Incompatible baseline'
     }
     $summary.BaselineSHA256=$old.ExeSHA256
     for ($i=0;$i -lt $Rounds;$i++) {
         $r=$reports[$i]; $b=$old.Runs[$i]
-        foreach ($field in 'Width','Height','Scale','MilliHz') {
-            if ($r[$field] -ne $b.$field) { throw 'Different viewport or refresh rate' }
+        foreach ($field in 'Width','Height','Scale','MilliHz','Cache') {
+            if ($r[$field] -ne $b.$field) { throw "Incompatible baseline field: $field" }
         }
         $r.DrawStartDeltaMs=$r.FirstDrawMs-$b.FirstDrawMs
         if ($r.Contains('Work')) {

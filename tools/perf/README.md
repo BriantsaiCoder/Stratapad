@@ -30,3 +30,7 @@ Get-Content -Raw "$base\report.json" | ConvertFrom-Json | Select-Object -ExpandP
 只在隔離 VM 的系統管理員 PowerShell 執行 `.\tools\perf\trace.ps1 -Seconds 30`。看到啟動訊息後從一般權限視窗重跑一輪。既有 NT Kernel Logger 會阻擋啟動。若強制中斷，用 `logman query -ets` 確認，只停止確知由本輪建立的工作階段。追蹤採限量環形檔，須檢查涵蓋範圍與丟失事件。ETL 是全系統記錄，可能含機密。原始記錄、畫面及 ETL 留在測試環境，禁止上傳或提交。以程序、執行緒、時間與提交編號比對事件，無法配對的畫面保留待驗。
 
 使用 `.\tools\perf\compare-pixels.ps1 -Reference a.png -Actual b.png` 比對同尺寸、同位置、同內容的無損畫面裁切。任何 RGB 差異都會失敗。遇到遮罩或浮水印先移至無遮擋處重測。
+
+報告格式第 2 版會逐輪列出 Cache，拒絕混用舊格式或不同快取條件。OpeningRedraws 計入移動前重畫第 1 行的次數。FirstMovementRow 和 FirstRequestToDrawMs 可用來查首次捲動延遲。DragPrompt 記錄提示起訖 UTC，Drag 的時間只描述整輪觀測到的位置變化。即使在提示前滾動過，也無從僅靠首列證實拖曳，因此手勢一律標成 Unverified，禁止用 Drag 搭配 -Baseline。另以操作錄影或人工核對在提示區間內按住、拖曳和放開的位置。
+
+受測程式達到程序截止時間（124）或未完成記錄時，查看 failure.json 的模式、輪次、退出碼、原因及原始 log 位置。尚在執行就中止量測時，退出碼可能為空值。這些情況都不能用來比較版本。完整 300 幀且明確回報處理超支（1）的樣本仍可比較。
