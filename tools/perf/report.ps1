@@ -1,0 +1,116 @@
+# All comparisons use nanoseconds. Convert only when presenting results.
+function Get-Distribution([long[]]$Values) {
+    $v = @($Values | Sort-Object)
+    if (!$v.Count) { throw 'No timing samples' }
+    [ordered]@{
+        P50 = $v[[math]::Ceiling(.50 * $v.Count) - 1] / 1e6
+        P95 = $v[[math]::Ceiling(.95 * $v.Count) - 1] / 1e6
+        P99 = $v[[math]::Ceiling(.99 * $v.Count) - 1] / 1e6
+        Max = $v[-1] / 1e6
+    }
+}
+
+function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode) {
+    $header = @($Lines -cmatch '^trace1 ')
+    if ($header.Count -ne 1 -or $header[0] -cnotmatch '^trace1 ([1-9]\d*) (\d+) (\d+) (\d+) (\d+(?:\.\d+)?) 0$' -or
+        @($Lines -ceq 'trace_end').Count -ne 1) { throw 'Missing, truncated, overflowed or unstable trace' }
+    $report = [ordered]@{
+        Mode = $Mode; FirstDrawMs = [long]$Matches[1] / 1e6
+        Width = [int]$Matches[2]; Height = [int]$Matches[3]
+        MilliHz = [int]$Matches[4]; Scale = [double]$Matches[5]
+        Presentation = 'Unverified'; ExitCode = $ExitCode
+    }
+    $begin = [array]::IndexOf($Lines,$header[0])
+    $end = [array]::IndexOf($Lines,'trace_end')
+    $records = @($Lines -cmatch '^frame ')
+    if ($end -ne $begin + 1 + $records.Count -or !$report.Width -or !$report.Height -or !$report.MilliHz -or !$report.Scale) {
+        throw 'Invalid trace bounds or monitor information'
+    }
+    if ($Mode -eq 'Blank') {
+        if ($records.Count -or $ExitCode) { throw 'Invalid blank run' }
+        return $report
+    }
+    if (!$records.Count) { throw 'Missing frames' }
+    $frames = [Collections.Generic.List[object]]::new()
+    $previous = 0L
+    $lastLine = 0L
+    $missed = 0L
+    $long = 0
+    foreach ($record in $records) {
+        if ($record -cne $Lines[++$begin]) { throw 'Frame outside trace' }
+        if ($record -cnotmatch '^frame [1-9]\d*( \d+){8}$') { throw 'Malformed frame' }
+        [long[]]$f = $record.Split(' ')[1..9]
+        for ($i = 2; $i -le 8; $i++) {
+            if ($f[$i] -lt $f[$i-1]) { throw 'Non-monotonic frame' }
+        }
+        if ($f[8] -le $previous) { throw 'Out-of-order draw' }
+        if ($Mode -eq 'Bench' -and $previous -and $f[0] -ne 1 + 3 * ($frames.Count + 1)) { throw 'Unexpected row' }
+        if ($Mode -eq 'Wheel' -and $previous -and ($f[0] -le $lastLine -or ($f[0]-1)%3)) { throw 'Invalid wheel movement' }
+        if ($previous -eq 0) {
+            if ($f[0] -ne 1) { throw 'Missing opening row' }
+            $report.FirstContentMs = $f[8] / 1e6
+        } else {
+            $gap = $f[8] - $previous
+            if ($Mode -ne 'Bench' -and !$frames.Count) {
+                $report.OpenToMovementMs = $gap / 1e6
+                $gap = $null
+            } else {
+                $cycles = [math]::Floor($gap * [double]$report.MilliHz / 1e12 + .5)
+                if ($cycles -gt 1) { $missed += $cycles - 1; $long++ }
+            }
+            $frames.Add([pscustomobject]@{
+                Row = $f[0]; Prepare = $f[2]-$f[1]; Wake = $f[3]-$f[2]
+                Read = $f[4]-$f[3]; Delivery = $f[5]-$f[4]; Apply = $f[6]-$f[5]
+                Wait = $f[7]-$f[6]; Draw = $f[8]-$f[7]; Gap = $gap
+                Work = $f[2]-$f[1]+$f[4]-$f[3]+$f[6]-$f[5]+$f[8]-$f[7]
+                RequestToDraw = $f[8]-$f[1]
+            })
+        }
+        $previous = $f[8]
+        $lastLine = $f[0]
+    }
+    $report.LastRow = $lastLine
+    $report.Frames = $frames.Count
+    if ($Mode -eq 'Idle') {
+        if ($ExitCode -or $lastLine -ne 1 -or $frames.Count) { throw 'Unexpected idle activity' }
+        return $report
+    }
+    if (!$frames.Count -or ($Mode -eq 'Bench' -and $frames.Count -ne 300) -or
+        ($Mode -eq 'Wheel' -and ($lastLine -ne 361 -or $frames.Count -lt 2)) -or
+        ($Mode -eq 'Drag' -and !@($frames | Where-Object Row -gt 1).Count)) { throw 'Incomplete movement' }
+    $report.LongIntervals = $long
+    $report.EstimatedMissedCycles = $missed
+    $gaps = @($frames.Gap | Where-Object { $null -ne $_ })
+    $report.Intervals = $gaps.Count
+    if ($gaps.Count) {
+        $report.CallbackLongPercent = 100 * $long / $gaps.Count
+        $report.Gap = Get-Distribution $gaps
+    }
+    if ($Mode -eq 'Wheel') { $report.InputsWithoutSeparateDraw = 120 - $frames.Count }
+    $report.OverBudget = @()
+    foreach ($key in 'Prepare','Wake','Read','Delivery','Apply','Wait','Draw','Work','RequestToDraw') {
+        $report[$key] = Get-Distribution $frames.$key
+        if ($key -in 'Prepare','Apply','Draw') {
+            foreach ($frame in $frames) {
+                if ($frame.$key -gt 2000000) {
+                    $report.OverBudget += @{Stage=$key; Row=$frame.Row; Ms=$frame.$key/1e6}
+                }
+            }
+        }
+    }
+    $report.SlowRows = @($frames | Where-Object Work -ge 16000000 | ForEach-Object Row)
+    $report.StallCandidates = @($frames | Where-Object Gap -ge 50000000 | ForEach-Object Row)
+    $report.CallbackBudgetMet = !$report.SlowRows.Count -and $report.Draw.P99 -lt 2 -and
+        $report.Prepare.Max -lt 8 -and $report.Apply.Max -lt 8 -and $report.Draw.Max -lt 8
+    if ($Mode -eq 'Bench') {
+        if ($report.SlowRows.Count -and $Lines -cnotcontains 'Stratapad: M0 frame processing >= 16 ms') {
+            throw 'Missing benchmark failure reason'
+        }
+        $summary = @($Lines -cmatch '^frames=')
+        if ($summary.Count -ne 1 -or $summary[0] -cnotmatch '^frames=300 first_row=901 ge16ms=\d+ work_ge16ms=(\d+)$' -or
+            [int]$Matches[1] -ne $report.SlowRows.Count -or
+            $Lines -cnotcontains "long_intervals=$long estimated_missed_cycles=$missed" -or
+            $ExitCode -ne [int]($report.SlowRows.Count -gt 0)) { throw 'Benchmark cross-check failed' }
+    } elseif ($ExitCode) { throw "Viewer failed: $ExitCode" }
+    return $report
+}

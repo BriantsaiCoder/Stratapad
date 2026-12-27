@@ -189,6 +189,8 @@ pub fn attach(
                 return;
             };
             let times = TIMING.take();
+            #[cfg(feature = "perf-trace")]
+            crate::perf::observe(&w, start, times, before, now);
             if probe && (last.is_some() || times.is_some()) {
                 let current = w
                     .window()

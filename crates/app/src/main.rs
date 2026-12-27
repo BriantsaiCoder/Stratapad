@@ -1,6 +1,8 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod measure;
+#[cfg(feature = "perf-trace")]
+mod perf;
 mod platform;
 mod ui;
 mod viewer;
@@ -608,6 +610,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let hidden = ui.hide();
     drop(ui);
     join_worker(thread, probe, std::time::Duration::from_secs(2))?;
+    #[cfg(feature = "perf-trace")]
+    perf::flush()?;
     hidden?;
     result?;
     if probe {

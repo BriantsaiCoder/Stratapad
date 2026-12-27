@@ -1,0 +1,29 @@
+$ErrorActionPreference='Stop'
+Set-StrictMode -Version Latest
+. "$PSScriptRoot\report.ps1"
+function Assert-Rejected([string[]]$Bad) {
+    try { $null=Read-FrameTrace $Bad Bench 0 } catch { return }
+    throw 'Invalid input accepted'
+}
+$fixture = @('trace1 1 2048 1316 60000 2 0')
+$fixture += foreach ($i in 0..300) {
+    $t=$i*16666667L
+    'frame '+(1+3*$i)+' '+(@($t,$t,$t,$t,$t,$t,$t,($t+1000000)) -join ' ')
+}
+$fixture += 'trace_end','frames=300 first_row=901 ge16ms=300 work_ge16ms=0','long_intervals=0 estimated_missed_cycles=0'
+$r=Read-FrameTrace $fixture Bench 0
+if (!$r.CallbackBudgetMet -or $r.Frames -ne 300 -or $r.Draw.P99 -ne 1 -or $r.Work.Max -ne 1) { throw 'Good baseline rejected' }
+Assert-Rejected $fixture[0..302]
+Assert-Rejected ($fixture -replace 'frame 4 ', 'frame 5 ')
+Assert-Rejected ($fixture -replace '60000 2 0','60000 2 1')
+Assert-Rejected ($fixture -replace '^frames=300','frames=299')
+Assert-Rejected ($fixture -replace '^frame 901 .*','frame 901 2 1 0 0 0 0 0 0')
+$edge = @('trace1 1 2048 1316 60000 2 0','frame 1 0 0 0 0 0 0 0 1',
+    'frame 4 1 8000001 8000001 14000001 14000001 14000001 14000001 16000001','trace_end')
+$r=Read-FrameTrace $edge Drag 0
+if ($r.CallbackBudgetMet -or $r.SlowRows.Count -ne 1 -or $r.OverBudget.Count -ne 1 -or $r.Draw.P99 -ne 2) { throw 'Boundary error' }
+if ($r.Intervals -or $r.OpenToMovementMs -ne 16) { throw 'Warm-up was counted' }
+$wheel = @($edge[0..2]) + @('frame 361 20000001 20000001 20000001 20000001 20000001 20000001 20000001 41000001','trace_end')
+$r=Read-FrameTrace $wheel Wheel 0
+if ($r.Intervals -ne 1 -or $r.LongIntervals -ne 1 -or $r.Gap.Max -ne 25 -or $r.InputsWithoutSeparateDraw -ne 118) { throw 'Wheel intervals' }
+'Frame trace checks passed'
