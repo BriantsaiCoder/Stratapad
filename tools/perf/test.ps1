@@ -31,5 +31,5 @@ $r=Read-FrameTrace $wheel Wheel 0
 if ($r.Intervals -ne 1 -or $r.LongIntervals -ne 1 -or $r.Gap.Max -ne 25 -or $r.InputsWithoutSeparateDraw -ne 118) { throw 'Wheel intervals' }
 $warm = @($wheel[0..1]) + 'frame 1 1 1 1 1 1 1 1 2' + $wheel[2..4]
 $r=Read-FrameTrace $warm Wheel 0
-if ($r.OpeningRedraws -ne 1 -or $r.Frames -ne 2 -or $r.FirstContentMs -ne 0.000001) { throw 'Opening redraw' }
+if ($r.OpeningRedraws -ne 1 -or $r.Frames -ne 2 -or $r.FirstContentMs -ne 0.000001 -or $r.OpenToMovementMs -ne 16) { throw 'Opening redraw' }
 'Frame trace checks passed'

@@ -56,11 +56,12 @@ function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode) {
         if ($Mode -eq 'Wheel' -and $previous -and ($f[0] -le $lastLine -or ($f[0]-1)%3)) { throw 'Invalid wheel movement' }
         if ($previous -eq 0) {
             if ($f[0] -ne 1) { throw 'Missing opening row' }
-            $report.FirstContentMs = $f[8] / 1e6
+            $opening = $f[8]
+            $report.FirstContentMs = $opening / 1e6
         } else {
             $gap = $f[8] - $previous
             if ($Mode -ne 'Bench' -and !$frames.Count) {
-                $report.OpenToMovementMs = $gap / 1e6
+                $report.OpenToMovementMs = ($f[8] - $opening) / 1e6
                 $gap = $null
             } else {
                 $cycles = [math]::Floor($gap * [double]$report.MilliHz / 1e12 + .5)

@@ -34,3 +34,5 @@ Get-Content -Raw "$base\report.json" | ConvertFrom-Json | Select-Object -ExpandP
 報告格式第 2 版會逐輪列出 Cache，拒絕混用舊格式或不同快取條件。OpeningRedraws 計入移動前重畫第 1 行的次數。FirstMovementRow 和 FirstRequestToDrawMs 可用來查首次捲動延遲。DragPrompt 記錄提示起訖 UTC，Drag 的時間只描述整輪觀測到的位置變化。即使在提示前滾動過，也無從僅靠首列證實拖曳，因此手勢一律標成 Unverified，禁止用 Drag 搭配 -Baseline。另以操作錄影或人工核對在提示區間內按住、拖曳和放開的位置。
 
 受測程式達到程序截止時間（124）或未完成記錄時，查看 failure.json 的模式、輪次、退出碼、原因及原始 log 位置。尚在執行就中止量測時，退出碼可能為空值。這些情況都不能用來比較版本。完整 300 幀且明確回報處理超支（1）的樣本仍可比較。
+
+有效輪次全部收齊後先寫獨立的 report.json。指定 -Baseline 時，差值另存 comparison.json。若基準不相容則保留獨立報告，把原因另寫入 comparison-error.txt，該次比較失敗。基準檔請使用原始 report.json。

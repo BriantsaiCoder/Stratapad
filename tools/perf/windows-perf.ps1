@@ -120,7 +120,8 @@ $reports = foreach ($round in 1..$Rounds) {
 $reports=@($reports)
 $summary=[ordered]@{Schema=2; Mode=$Mode; ExeSHA256=$hash; FixtureSHA256=$inputHash; Bytes=$file.Length
     Hardware=$hardware; Runs=$reports; FullAcceptance='Not assessed'}
-if ($Baseline) {
+$summary | ConvertTo-Json -Depth 8 | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $directory 'report.json')
+if ($Baseline) { try {
     $old=Get-Content -LiteralPath $Baseline -Raw | ConvertFrom-Json
     if ($old.Schema -ne $summary.Schema -or $old.Mode -ne $Mode -or $old.FixtureSHA256 -ne $inputHash -or
         $old.Runs.Count -ne $Rounds -or ($old.Hardware|ConvertTo-Json -Depth 6) -ne ($hardware|ConvertTo-Json -Depth 6)) {
@@ -139,6 +140,9 @@ if ($Baseline) {
             $r.DrawP99DeltaMs=$r.Draw.P99-$b.Draw.P99
         }
     }
-}
-$summary | ConvertTo-Json -Depth 8 | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $directory 'report.json')
+    $summary | ConvertTo-Json -Depth 8 | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $directory 'comparison.json')
+} catch {
+    $_.Exception.Message | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $directory 'comparison-error.txt')
+    throw
+} }
 Write-Output $directory
