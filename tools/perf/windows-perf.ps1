@@ -19,7 +19,7 @@ $file=Get-Item -LiteralPath $Fixture
 $directory=(New-Item -ItemType Directory -Path (Join-Path $OutputRoot ([guid]::NewGuid()))).FullName
 $hash=(Get-FileHash -LiteralPath $exePath).Hash
 $inputHash=(Get-FileHash -LiteralPath $file.FullName).Hash
-$cache=$(if ($Cold) { 'Cached pages dropped before each round' } else { 'Warm-up by EXE and fixture hashing' })
+$cache=$(if ($Cold) { 'Cache drop requested before each round' } else { 'Warm-up by EXE and fixture hashing' })
 $os=Get-CimInstance Win32_OperatingSystem
 $hardware=[ordered]@{
     OS=$os.Version; Arch=$env:PROCESSOR_ARCHITECTURE; CPU=[Environment]::ProcessorCount

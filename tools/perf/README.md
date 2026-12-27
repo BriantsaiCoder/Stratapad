@@ -18,7 +18,7 @@ Get-Content -Raw "$base\report.json" | ConvertFrom-Json | Select-Object -ExpandP
 & $run @args1 -Mode Idle
 ```
 
-每次產生獨立的 `target\perf\<GUID>`，預設五輪。可用 `-Rounds 1` 做工具自測。每輪保留 stderr 原始記錄，全部有效才寫 report.json。無法確認位置、更新率、退出原因、樣本完整性或比較環境時應重測。用同樣模式、輪數、資料、硬體、視窗和更新率的報告比較。負的時間差代表改善。另記錄 Git 版本和快取狀況。計算檔案雜湊會預熱快取，這組數據不能當成冷啟動成績。加上 `-Cold` 會在每輪啟動前以不經快取的方式開啟 EXE 與語料，讓 NTFS 捨棄檔案快取，Cache 欄位會分開標示。已載入的系統 DLL 不受影響，等同開機後首次啟動須另測。
+每次產生獨立的 `target\perf\<GUID>`，預設五輪。可用 `-Rounds 1` 做工具自測。每輪保留 stderr 原始記錄，全部有效才寫 report.json。無法確認位置、更新率、退出原因、樣本完整性或比較環境時應重測。用同樣模式、輪數、資料、硬體、視窗和更新率的報告比較。負的時間差代表改善。另記錄 Git 版本和快取狀況。計算檔案雜湊會預熱快取，這組數據不能當成冷啟動成績。加上 `-Cold` 會在每輪啟動前以不經快取的方式開啟 EXE 與語料，要求 NTFS 捨棄檔案快取。工具不驗證結果，已載入的 EXE 映像可能仍在記憶體，Cache 欄位會分開標示。已載入的系統 DLL 不受影響，等同開機後首次啟動須另測。
 
 - Bench 走既有 --bench，每輪往下捲動 300 次，各 3 行。核對逐幀首列、最終第 901 行、慢幀及回呼間隔統計。程式因超時結束時保留 ExitCode 1 和慢幀，工具仍可成功。其他異常退出會中止。保留第一幀開檔到捲動的間隔以便交叉核對。
 - Wheel 與 Drag 請保持檢視器在最前面。Wheel 在約兩秒內向這個視窗送出 120 個滾輪訊息，核對第 361 行。InputsWithoutSeparateDraw 僅表示沒有獨立回呼的輸入數。Drag 在前景等待 1.5 秒後提供約十秒拖曳垂直捲軸，須移離首列，另記錄路徑和放開位置。兩者把首屏到首次移動的間隔另列為 OpenToMovementMs，工作時間仍從首次移動計算。人為停頓要另查。自動訊息無法取代實際手動操作。
@@ -43,7 +43,7 @@ M2-B 使用 trace2，在原標頭尾端附上預讀記錄數。舊 trace1 只供
 
 預設要求 trace2。必須重跑沒有預讀功能的舊版基準時，核對該版來源和 EXE 雜湊後才加 `-LegacyNoPrefetch`，該輪會標記 LegacyNoPrefetch。此選項只收 trace1，不適用於任何會做預讀的版本，包括曾經沿用 trace1 的開發中版本。一般版本比較可以直接使用已確認的舊基準報告。
 
-M2-C 使用 trace3。標頭在 trace2 之後加上文字畫面筆數、其他 UI 重畫筆數、回退旗標及 displayed 筆數。每筆 paint 依序為請求送出、排入佇列、開始、結束時間（ns）、本次新畫的列數及 Present 編號。結束時間取自 WARP 完成事件，包含實際繪製與送畫，不能當成已顯示的時間。每筆 redraw 為沒有新頁面的 UI 重畫起訖。TextSurface 列出 WARP、Slint 或 SlintFallback（強制回退或執行中改由 Slint 畫文字列）。Text 計入 Work，TextQueue 為排隊時間，包含為避開合成器取用時刻、每個更新週期只送一頁而刻意等待的時間，UnshownRows 列出沒有對應文字畫面的首列，代表該次輸入在繪製前就被更新的頁面合併，另行列出而不計入單幀預算，造成的空檔仍計入長間隔，OverBudget 另列超過 2 ms 的其他 UI 重畫（OtherRedraw），SlowRedraws 列出首屏後達 8 ms 的重畫。每筆 displayed 為實際顯示的證據，依序為 Present 編號、顯示時的螢幕更新序號、時鐘讀值（ns）、該讀值比顯示晚幾個更新週期。來源為 DXGI `GetFrameStatistics`，由文字執行緒在等待下一頁時約每 0.2 ms 查詢一次，結束前再查一次。DisplayLongIntervals 以更新序號相減計算，超過 1 即為長間隔。UnobservedDisplayRows 列出沒有顯示紀錄的首列，可能是被下一頁取代或查詢沒趕上，不能直接當成漏幀。Bench 每頁約 3 ms，多數頁面本來就會被取代。設定環境變數 `STRATAPAD_SLINT_TEXT=1` 可強制走 Slint 文字列，用來驗證回退路徑。
+M2-C 使用 trace3。標頭在 trace2 之後加上文字畫面筆數、其他 UI 重畫筆數、回退旗標及 displayed 筆數。每筆 paint 依序為請求送出、排入佇列、開始、結束時間（ns）、本次新畫的列數及 Present 編號。結束時間取自 WARP 完成事件，包含實際繪製與送畫，不能當成已顯示的時間。每筆 redraw 為沒有新頁面的 UI 重畫起訖。TextRebuilds 計入裝置遺失後的重建次數，正常應為 0。TextSurface 列出 WARP、Slint 或 SlintFallback（強制回退或執行中改由 Slint 畫文字列）。Text 計入 Work，TextQueue 為排隊時間，包含為避開合成器取用時刻、每個更新週期只送一頁而刻意等待的時間，UnshownRows 列出沒有對應文字畫面的首列，代表該次輸入在繪製前就被更新的頁面合併，另行列出而不計入單幀預算，造成的空檔仍計入長間隔，OverBudget 另列超過 2 ms 的其他 UI 重畫（OtherRedraw），SlowRedraws 列出首屏後達 8 ms 的重畫。每筆 displayed 為實際顯示的證據，依序為 Present 編號、顯示時的螢幕更新序號、時鐘讀值（ns）、該讀值比顯示晚幾個更新週期。來源為 DXGI `GetFrameStatistics`，由文字執行緒在等待下一頁時約每 0.2 ms 查詢一次，結束前再查一次。DisplayLongIntervals 以更新序號相減計算，超過 1 即為長間隔。UnobservedDisplayRows 列出沒有顯示紀錄的首列，可能是被下一頁取代或查詢沒趕上，不能直接當成漏幀。Bench 每頁約 3 ms，多數頁面本來就會被取代。設定環境變數 `STRATAPAD_SLINT_TEXT=1` 可強制走 Slint 文字列，用來驗證回退路徑。
 
 Bench 會在開檔前先查一次螢幕更新率，並把首屏文字留到結束才輸出。這兩項只存在於量測模式，合計曾在首次捲動前造成約 70 ms 停頓，舊報告的首次捲動間隔包含這段成本。
 

@@ -41,7 +41,7 @@ pub fn paint(start: Instant, shown: Option<&crate::platform::text::Shown>) {
 
 /// A page seen on a display refresh. The clock was read `later` refreshes after
 /// that one, `age` nanoseconds before `at`.
-#[cfg_attr(not(windows), allow(dead_code, reason = "no display statistics"))]
+#[allow(dead_code, reason = "only the Windows text surface reports it")]
 pub struct Displayed {
     pub present: u32,
     pub refresh: u32,
@@ -51,7 +51,7 @@ pub struct Displayed {
 }
 static DISPLAYED: std::sync::Mutex<Vec<Displayed>> = std::sync::Mutex::new(Vec::new());
 
-#[cfg(windows)]
+#[allow(dead_code, reason = "only the Windows text surface reports it")]
 pub fn displayed(page: Displayed) {
     let mut log = DISPLAYED.lock().expect("display diagnostics");
     if log.len() <= LIMIT && log.last().is_none_or(|last| last.present != page.present) {

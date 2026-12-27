@@ -16,6 +16,7 @@ pub struct Style {
     pub scale: f32,
     pub cell: f32,
     pub control: f32,
+    /// Colors are ARGB. The light theme uses translucent ink.
     pub ink: u32,
     pub paper: u32,
     pub gutter: u32,
@@ -65,7 +66,11 @@ impl Drop for Painter {
 
 impl Painter {
     /// `shown` reports each presented page, or why the surface gave up for good.
-    pub fn start(shown: impl Fn(Result<Shown, String>) + Send + 'static) -> Option<Self> {
+    /// `note` reports a surface that had to be rebuilt.
+    pub fn start(
+        shown: impl Fn(Result<Shown, String>) + Send + 'static,
+        note: impl Fn(String) + Send + 'static,
+    ) -> Option<Self> {
         if !cfg!(windows) || std::env::var_os("STRATAPAD_SLINT_TEXT").is_some() {
             return None;
         }
@@ -74,7 +79,7 @@ impl Painter {
         let inbox = mailbox.clone();
         let thread = std::thread::Builder::new()
             .name("text".into())
-            .spawn(move || surface::run(&rx, &inbox, &shown))
+            .spawn(move || surface::run(&rx, &inbox, &shown, &note))
             .ok()?;
         Some(Self {
             mailbox,
@@ -88,13 +93,17 @@ impl Painter {
         if job.window == 0 {
             return;
         }
+        let mut queued = Instant::now();
         let mut slot = self.mailbox.lock().expect("text mailbox");
-        if let Some((pending, _)) = slot.take() {
+        if let Some((pending, since)) = slot.take() {
+            if job.sent.is_none() && pending.sent.is_some() {
+                queued = since;
+            }
             // A progress update must not hide which request it completes.
             job.rows = job.rows.or(pending.rows);
             job.sent = job.sent.or(pending.sent);
         }
-        *slot = Some((job, Instant::now()));
+        *slot = Some((job, queued));
         drop(slot);
         if let Some(wake) = &self.wake {
             let _ = wake.try_send(());
@@ -151,6 +160,7 @@ mod surface {
         _: &mpsc::Receiver<()>,
         _: &Mutex<Option<(Job, Instant)>>,
         shown: &impl Fn(std::result::Result<Shown, String>),
+        _: &impl Fn(String),
     ) {
         shown(Err("unsupported platform".into()));
     }
@@ -167,7 +177,7 @@ mod surface {
     use stratapad_core::RunKind;
     use windows::{
         Win32::{
-            Foundation::{CloseHandle, HANDLE, HMODULE, HWND, WAIT_OBJECT_0},
+            Foundation::{CloseHandle, HANDLE, HMODULE, HWND, WAIT_OBJECT_0, WAIT_TIMEOUT},
             Graphics::{
                 Direct2D::{Common::*, *},
                 Direct3D::D3D_DRIVER_TYPE_WARP,
@@ -203,20 +213,23 @@ mod surface {
         rx.recv().is_ok()
     }
 
+    fn clock() -> i64 {
+        let mut now = 0;
+        // SAFETY: The pointer is a live stack slot. The call cannot fail.
+        let _ = unsafe { QueryPerformanceCounter(&mut now) };
+        now
+    }
+
     /// Performance counter now, at some vertical blank, and per refresh.
     fn refresh() -> Option<(i64, i64, i64)> {
         let mut timing = DWM_TIMING_INFO {
             cbSize: size_of::<DWM_TIMING_INFO>() as u32,
             ..Default::default()
         };
-        let mut now = 0;
-        // SAFETY: Both pointers are live, initialized stack values.
-        unsafe {
-            DwmGetCompositionTimingInfo(HWND::default(), &mut timing).ok()?;
-            QueryPerformanceCounter(&mut now).ok()?;
-        }
+        // SAFETY: The pointer is a live, initialized stack value.
+        unsafe { DwmGetCompositionTimingInfo(HWND::default(), &mut timing) }.ok()?;
         let (blank, period) = (timing.qpcVBlank as i64, timing.qpcRefreshPeriod as i64);
-        (period > 0).then_some((now, blank, period))
+        (period > 0).then_some((clock(), blank, period))
     }
 
     /// The compositor picks up the newest page around each vertical blank. Keep
@@ -227,7 +240,7 @@ mod surface {
             return;
         };
         let until = clear_of_blank(start, blank, period, taken);
-        while refresh().is_some_and(|(now, ..)| now < until) {
+        while clock() < until {
             idle();
         }
     }
@@ -247,13 +260,12 @@ mod surface {
     fn displayed(swap: &IDXGISwapChain1) {
         use windows::Win32::System::Performance::QueryPerformanceFrequency;
         let mut stats = DXGI_FRAME_STATISTICS::default();
-        let (mut tick, mut hz) = (0, 1);
+        let mut hz = 1;
         // SAFETY: Every pointer is a live stack slot and the swap chain is owned.
         unsafe {
             if swap.GetFrameStatistics(&mut stats).is_err() || stats.PresentCount == 0 {
                 return;
             }
-            let _ = QueryPerformanceCounter(&mut tick);
             let _ = QueryPerformanceFrequency(&mut hz);
         }
         let at = Instant::now();
@@ -264,7 +276,7 @@ mod surface {
                 .SyncRefreshCount
                 .wrapping_sub(stats.PresentRefreshCount),
             at,
-            age: ((tick - stats.SyncQPCTime) as f64 * 1e9 / hz as f64) as i64,
+            age: ((clock() - stats.SyncQPCTime) as f64 * 1e9 / hz as f64) as i64,
         });
         while at.elapsed() < Duration::from_micros(200) {
             std::hint::spin_loop();
@@ -275,6 +287,7 @@ mod surface {
         rx: &mpsc::Receiver<()>,
         mailbox: &Mutex<Option<(Job, Instant)>>,
         shown: &impl Fn(std::result::Result<Shown, String>),
+        note: &impl Fn(String),
     ) {
         // Loading WARP is independent of the window, so do it while Slint starts.
         let mut device = Device::new();
@@ -302,7 +315,8 @@ mod surface {
                 };
                 canvas.show(device, &job.style, &rows)
             };
-            let result = attempt().or_else(|_| {
+            let result = attempt().or_else(|e| {
+                note(format!("text surface rebuilt: {e}"));
                 // A removed device invalidates everything. Rebuild it once.
                 canvas = None;
                 device = Device::new();
@@ -416,8 +430,8 @@ mod surface {
 
     impl Canvas {
         fn new(device: &Device, window: isize) -> Result<Self> {
-            // SAFETY: The caller keeps the window alive until this thread ends.
-            // DirectComposition validates the handle and reports an error.
+            // SAFETY: The handle is only passed here, by value. The window can
+            // already be gone, and DirectComposition then returns an error.
             unsafe {
                 let composition: IDCompositionDevice = DCompositionCreateDevice(&device.dxgi)?;
                 let target = composition.CreateTargetForHwnd(HWND(window as _), true)?;
@@ -519,8 +533,10 @@ mod surface {
                 // WARP executes on its own workers. Wait, so the reported time
                 // covers the pixels and not only the submission.
                 device.dxgi.EnqueueSetEvent(device.done.0)?;
-                if WaitForSingleObject(device.done.0, 2000) != WAIT_OBJECT_0 {
-                    return Err(DXGI_ERROR_DEVICE_HUNG.into());
+                match WaitForSingleObject(device.done.0, 2000) {
+                    WAIT_OBJECT_0 => {}
+                    WAIT_TIMEOUT => return Err(DXGI_ERROR_DEVICE_HUNG.into()),
+                    _ => return Err(windows::core::Error::from_thread()),
                 }
                 Ok((drawn, swap.GetLastPresentCount()?))
             }
@@ -651,7 +667,7 @@ mod surface {
             // SAFETY: Called between BeginDraw and EndDraw on the owning thread.
             // Every slice and rectangle lives until its call returns.
             unsafe {
-                let brush = |rgb: u32, alpha| d2d.CreateSolidColorBrush(&color(rgb, alpha), None);
+                let brush = |argb: u32, alpha| d2d.CreateSolidColorBrush(&color(argb, alpha), None);
                 let (ink, faint) = (brush(style.ink, 1.)?, brush(style.ink, 0.7)?);
                 let (paper, gutter) = (brush(style.paper, 1.)?, brush(style.gutter, 1.)?);
                 let area = |left, right, slot: usize| D2D_RECT_F {
@@ -677,7 +693,7 @@ mod surface {
                             format,
                             &area(left, right, slot),
                             brush,
-                            D2D1_DRAW_TEXT_OPTIONS_NONE,
+                            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
                             DWRITE_MEASURING_MODE_NATURAL,
                         );
                     };
@@ -698,13 +714,13 @@ mod surface {
         }
     }
 
-    fn color(rgb: u32, a: f32) -> D2D1_COLOR_F {
-        let part = |shift: u32| (rgb >> shift & 255) as f32 / 255.;
+    fn color(argb: u32, opacity: f32) -> D2D1_COLOR_F {
+        let part = |shift: u32| (argb >> shift & 255) as f32 / 255.;
         D2D1_COLOR_F {
             r: part(16),
             g: part(8),
             b: part(0),
-            a,
+            a: part(24) * opacity,
         }
     }
 }
@@ -743,6 +759,41 @@ fn scrolling_reuses_drawn_rows_and_never_shows_a_stale_slot() {
             .len(),
         3
     );
+}
+
+#[test]
+fn a_style_update_keeps_the_page_it_overtakes() {
+    let painter = Painter {
+        mailbox: Arc::default(),
+        wake: None,
+        thread: None,
+    };
+    let job = |ink, rows: Option<&str>, sent| Job {
+        window: 1,
+        style: Style {
+            ink,
+            ..Style::default()
+        },
+        rows: rows.map(|s| vec![(String::new(), s.to_owned())]),
+        sent,
+    };
+    let sent = Some(Instant::now());
+    painter.submit(job(1, Some("page"), sent));
+    let queued = painter.mailbox.lock().unwrap().as_ref().unwrap().1;
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    painter.submit(job(2, None, None));
+    {
+        let slot = painter.mailbox.lock().unwrap();
+        let (kept, since) = slot.as_ref().unwrap();
+        assert_eq!((kept.style.ink, kept.sent, *since), (2, sent, queued));
+        assert_eq!(kept.rows.as_ref().unwrap()[0].1, "page");
+    }
+    // A newer page replaces both the rows and the waiting time.
+    painter.submit(job(3, Some("next"), Some(Instant::now())));
+    let slot = painter.mailbox.lock().unwrap();
+    let (kept, since) = slot.as_ref().unwrap();
+    assert!(kept.sent > sent && *since > queued);
+    assert_eq!(kept.rows.as_ref().unwrap()[0].1, "next");
 }
 
 #[test]

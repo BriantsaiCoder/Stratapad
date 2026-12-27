@@ -274,7 +274,7 @@ fn worker(
 fn text_job(ui: &Pad) -> text::Job {
     let s = ui.get_surface();
     let px = |v: f32| (v * s.scale).round().max(0.) as u32;
-    let rgb = |brush: slint::Brush| brush.color().as_argb_encoded() & 0xff_ffff;
+    let argb = |brush: slint::Brush| brush.color().as_argb_encoded();
     text::Job {
         window: platform::window_id(ui.window()),
         style: text::Style {
@@ -285,9 +285,9 @@ fn text_job(ui: &Pad) -> text::Job {
             scale: s.scale,
             cell: s.cell,
             control: s.control,
-            ink: rgb(s.ink),
-            paper: rgb(s.paper),
-            gutter: rgb(s.gutter),
+            ink: argb(s.ink),
+            paper: argb(s.paper),
+            gutter: argb(s.gutter),
             visible: s.visible,
         },
         rows: None,
@@ -426,10 +426,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Loading the text surface takes longer than creating the window.
     let window = Arc::new(std::sync::OnceLock::<slint::Weak<Pad>>::new());
     let owner = window.clone();
-    let seen = AtomicBool::new(false);
     let report = measure::reporter(probe);
-    let notes = report.clone();
-    let painter = text::Painter::start(move |shown| {
+    let (notes, rebuilt) = (report.clone(), report.clone());
+    let page = move |shown: Result<text::Shown, String>| {
         #[cfg(feature = "perf-trace")]
         perf::paint(start, shown.as_ref().ok());
         let shown = shown.map_err(|e| notes("error", e)).ok();
@@ -441,13 +440,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     measure::painted(None);
                 });
             }
-        } else if shown.is_some_and(|s| s.sent.is_some())
-            && (probe || !seen.swap(true, Ordering::Relaxed))
-        {
+        } else if shown.is_some_and(|s| s.sent.is_some()) && (probe || !measure::opened()) {
             let _ = slint::invoke_from_event_loop(move || measure::painted(shown));
         }
-    })
-    .map(Arc::new);
+    };
+    let painter = text::Painter::start(page, move |e| rebuilt("error", e)).map(Arc::new);
     #[cfg(feature = "perf-trace")]
     if painter.is_none() {
         perf::paint(start, None);

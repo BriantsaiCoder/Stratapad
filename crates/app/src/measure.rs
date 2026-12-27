@@ -21,6 +21,13 @@ const STEP: i32 = 3;
 // failed measurement, even if the last frame has already finished drawing.
 static OUTPUT_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+static OPENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether an ordinary run has reported its first page.
+pub fn opened() -> bool {
+    OPENED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn benchmark_line(line: std::fmt::Arguments<'_>) {
     use std::{io::Write, sync::atomic::Ordering};
     if !OUTPUT_FAILED.load(Ordering::Acquire) && writeln!(std::io::stderr(), "{line}").is_err() {
@@ -316,6 +323,7 @@ pub fn attach(
                 notes.push(line);
             } else {
                 report("first_content", line);
+                OPENED.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
         if !probe {

@@ -45,6 +45,8 @@ if ($r.CallbackBudgetMet -or $r.WithPrefetch.Max -ne 16 -or $r.SlowWithPrefetch[
 # Text painted in the background counts toward the page that requested it.
 $paint=foreach ($i in 0..300) { $t=$i*16666667L; "paint $t $t $t $($t+3000000) 3 $($i+1)" }
 $layer=$paint+'redraw 5000001 14000001'+'trace3 1 2048 1316 60000 2 0 0 301 1 0 0'+$fixture[1..($fixture.Count-1)]+'paint p50/p95/p99/max_ms=3/3/3/3'
+$r=Read-FrameTrace (@('ERROR stage="error" text surface rebuilt: lost')+$layer) Bench 0
+if ($r.TextRebuilds -ne 1) { throw 'Unreported rebuild' }
 $r=Read-FrameTrace $layer Bench 0
 if ($r.TextSurface -ne 'WARP' -or $r.Work.Max -ne 4 -or $r.Text.P99 -ne 3 -or $r.FirstContentMs -ne 3 -or
     $r.RequestToDraw.Max -ne 3 -or $r.CallbackBudgetMet -or $r.SlowRedraws.Count -ne 1) { throw 'Background text' }
@@ -63,6 +65,10 @@ Assert-Rejected $slow
 $late=@('paint 0 0 0 9 23 1','paint 20000001 20000001 20000001 41000009 3 2','trace3 1 2048 1316 60000 2 0 0 2 0 0 0')+$wheel[1..4]
 $r=Read-FrameTrace $late Wheel 0
 if ($r.UnshownRows[0] -ne 4 -or $r.Intervals -or $r.InputsWithoutSeparateDraw -ne 119) { throw 'Replaced page' }
+# The opening page counts from the first request whose text was drawn.
+$first=@('paint 2 2 2 9 23 1','paint 20000001 20000001 20000001 21000009 3 2','trace3 1 2048 1316 60000 2 0 0 2 0 0 0','frame 1 0 0 0 0 0 0 0 1')
+$r=Read-FrameTrace ($first+'frame 1 1 2 2 2 2 2 2 3'+$wheel[2..4]) Wheel 0
+if ($r.OpeningRedraws -ne 1 -or $r.FirstContentMs -ne 0.000009 -or $r.Frames -ne 2) { throw 'Replaced opening page' }
 $r=Read-FrameTrace (@('trace3 1 2048 1316 60000 2 0 0 0 0 1 0')+$fixture[1..($fixture.Count-1)]) Bench 0
 if ($r.TextSurface -ne 'SlintFallback' -or !$r.CallbackBudgetMet) { throw 'Text fallback' }
 $sent=0..119 | ForEach-Object { 1000000L + 400000L * $_ }

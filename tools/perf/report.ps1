@@ -48,6 +48,8 @@ function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode, [switc
     if ($report.LegacyNoPrefetch -ne $LegacyNoPrefetch.IsPresent) { throw 'Unexpected trace version' }
     $layered = $header[0].StartsWith('trace3 ')
     $painted = $layered -and $Matches[9] -eq '0'
+    # A lost device is rebuilt once per page and must not pass unnoticed.
+    $report.TextRebuilds = @($Lines -cmatch 'text surface rebuilt').Count
     $report.TextSurface = $(if ($painted) { 'WARP' } elseif ($layered) { 'SlintFallback' } else { 'Slint' })
     $paints = @($Lines -cmatch '^paint \d')
     $redraws = @($Lines -cmatch '^redraw ')
@@ -135,7 +137,12 @@ function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode, [switc
         if ($Mode -eq 'Wheel' -and $previous -and ($f[0] -le $lastLine -or ($f[0]-1)%3)) { throw 'Invalid wheel movement' }
         if ($previous -eq 0) {
             if ($f[0] -ne 1) { throw 'Missing opening row' }
-            if ($painted -and !$ink) { throw 'Missing opening text' }
+            if ($painted -and !$ink) {
+                # A newer opening request took over before its text was ready.
+                if ($Mode -notin 'Wheel','Drag','Idle') { throw 'Missing opening text' }
+                $report.OpeningRedraws++
+                continue
+            }
             $opening = $done
             $report.FirstContentMs = $opening / 1e6
         } else {
