@@ -88,6 +88,14 @@ impl LineIndex {
                 }
                 return Ok(page);
             }
+            // Keep the validated bytes for this request only, including when the
+            // regular scanner must handle bare CR or decoding replacements.
+            let block = std::mem::take(&mut self.window).block;
+            let start = self.source.advance(at, skip, cancel, Some(&block))?;
+            let prefix = block.get((start - at) as usize..).unwrap_or_default();
+            return self
+                .source
+                .read_page(start, Some(self), view, cancel, prefix);
         }
         self.window = Window::default();
         self.source.page(Some(self), view, cancel)
@@ -349,12 +357,12 @@ impl FileSource {
         }
         let first = *starts.last().unwrap();
         if self.bytes - first < SAMPLE as u64 {
-            return self.read_page(first, None, view, cancel);
+            return self.read_page(first, None, view, cancel, &[]);
         }
         // Long rows may exceed the unindexed preview. Skip to each known start.
         let mut page = Page::default();
         for at in starts.into_iter().rev() {
-            let line = self.read_page(at, None, Viewport { rows: 1, ..view }, cancel)?;
+            let line = self.read_page(at, None, Viewport { rows: 1, ..view }, cancel, &[])?;
             page.columns = page.columns.max(line.columns);
             page.rows.extend(line.rows);
         }
@@ -380,9 +388,9 @@ impl FileSource {
         }
         let at = match index {
             Some(i) => i.locate(view.top, cancel)?,
-            None => self.advance(self.bom as u64, view.top - 1, cancel)?,
+            None => self.advance(self.bom as u64, view.top - 1, cancel, None)?,
         };
-        self.read_page(at, index, view, cancel)
+        self.read_page(at, index, view, cancel, &[])
     }
 
     fn read_page(
@@ -391,13 +399,15 @@ impl FileSource {
         index: Option<&LineIndex>,
         view: Viewport,
         cancel: &AtomicBool,
+        prefix: &[u8],
     ) -> io::Result<Page> {
         let mut page = Page::default();
         let encoding = index.map_or(self.encoding, |i| i.encoding);
         let mut buf = vec![0; (self.bytes - at).min((SAMPLE + 4) as u64) as usize];
         let mut text = String::new();
         let mut base = at;
-        let mut filled = 0;
+        let mut filled = prefix.len();
+        buf[..filled].copy_from_slice(prefix);
         let unit = if self.wide() { 2 } else { 1 };
         for row in 0..view.rows {
             let number = view.top + row as u64;

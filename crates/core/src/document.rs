@@ -26,6 +26,8 @@ pub enum Drive {
 }
 
 pub struct FileSource {
+    #[cfg(test)]
+    reads: std::sync::atomic::AtomicUsize,
     pub drive: Drive,
     pub first_eol: Option<Eol>,
     file: Mutex<File>,
@@ -181,7 +183,7 @@ impl LineIndex {
             ));
         }
         let (start, remaining) = self.anchor(line);
-        self.source.advance(start, remaining, cancel)
+        self.source.advance(start, remaining, cancel, None)
     }
 
     fn anchor(&self, line: u64) -> (u64, u64) {
@@ -199,7 +201,13 @@ impl LineIndex {
 }
 
 impl FileSource {
-    fn advance(&self, start: u64, mut remaining: u64, cancel: &AtomicBool) -> io::Result<u64> {
+    fn advance(
+        &self,
+        start: u64,
+        mut remaining: u64,
+        cancel: &AtomicBool,
+        initial: Option<&[u8]>,
+    ) -> io::Result<u64> {
         if remaining == 0 {
             self.check()?;
             return Ok(start);
@@ -209,6 +217,7 @@ impl FileSource {
             start,
             SAMPLE,
             cancel,
+            initial,
             |_, data| Ok(data.len()),
             |pos, _| {
                 remaining -= 1;
@@ -309,6 +318,8 @@ impl FileSource {
         if cancel.load(Ordering::Relaxed) {
             return Err(cancelled());
         }
+        #[cfg(test)]
+        self.reads.fetch_add(1, Ordering::Relaxed);
         file.seek(SeekFrom::Start(start))
             .and_then(|_| read_cancel(&mut *file, data, cancel))
             .map_err(|source| {
@@ -369,6 +380,7 @@ impl FileSource {
             start,
             BLOCK,
             cancel,
+            None,
             |at, data| {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(cancelled());
@@ -446,6 +458,7 @@ impl FileSource {
         mut start: u64,
         limit: usize,
         cancel: &AtomicBool,
+        mut initial: Option<&[u8]>,
         mut block: impl FnMut(u64, &[u8]) -> io::Result<usize>,
         mut emit: impl FnMut(u64, Eol) -> bool,
     ) -> io::Result<()> {
@@ -455,8 +468,13 @@ impl FileSource {
         let mut buf = vec![0; (self.bytes - start).min(limit as u64) as usize];
         while start < self.bytes {
             let n = (self.bytes - start).min(buf.len() as u64) as usize;
-            let data = &mut buf[..n];
-            self.read_block(start, data, cancel)?;
+            let data = if let Some(first) = initial.take() {
+                debug_assert_eq!(first.len(), n);
+                first
+            } else {
+                self.read_block(start, &mut buf[..n], cancel)?;
+                &buf[..n]
+            };
             let n = block(start, data)?;
             let data = &data[..n];
             let mut hit = |at: u64, cr: bool| {
@@ -601,6 +619,8 @@ impl FileSource {
             preview = preview.replace('\0', "␀");
         }
         let doc = Arc::new(Self {
+            #[cfg(test)]
+            reads: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(windows)]
             drive: crate::file_source::drive_hint(path),
             #[cfg(not(windows))]
@@ -802,6 +822,41 @@ mod tests {
                 assert_eq!(reader.join().unwrap(), Some(io::ErrorKind::Interrupted));
             });
         });
+    }
+
+    #[test]
+    fn rejected_window_reuses_the_initial_read() {
+        for (at, byte) in [(30 * 80 - 1, b'\r'), (4 * 80, 0xff)] {
+            let mut data = format!("{}\n", "a".repeat(79)).repeat(3000).into_bytes();
+            data[at] = byte;
+            data.extend_from_slice(format!("{}\n", "b".repeat(2048)).as_bytes());
+            sample(&data, |p| {
+                let mut src = FileSource::open_as(p, "utf-8").unwrap();
+                Arc::get_mut(&mut src).unwrap().drive = Drive::Fixed;
+                let mut index = src.start_index().unwrap().finish(&src).unwrap();
+                let flag = AtomicBool::new(false);
+                for top in [4, 1] {
+                    let view = Viewport {
+                        top,
+                        rows: 20,
+                        width: 32,
+                        left: 0,
+                    };
+                    assert!(index.fits_block(view));
+                    let expected = src.page(Some(&index), view, &flag).unwrap();
+                    src.reads.store(0, Ordering::Relaxed);
+                    let actual = index.visible(view, &flag).unwrap();
+                    assert_eq!(actual.rows, expected.rows);
+                    assert_eq!(actual.columns, expected.columns);
+                    assert_eq!(
+                        src.reads.load(Ordering::Relaxed),
+                        1,
+                        "row {top}, byte {byte}"
+                    );
+                    assert_eq!(index.prefetch(&flag), None);
+                }
+            });
+        }
     }
 
     #[test]
