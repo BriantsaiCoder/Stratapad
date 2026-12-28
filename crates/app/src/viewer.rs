@@ -222,6 +222,79 @@ impl Document {
         self.index.as_mut()?.prefetch(cancel)
     }
 
+    /// Settle where the page starts and read it. Nothing else moves the view.
+    /// Returns the page, the line count if known and whether the page was
+    /// found from the end of the file.
+    fn locate(
+        &mut self,
+        view: &mut Viewport,
+        seek_to: Option<f32>,
+        back: &mut u64,
+        follow: bool,
+        paused: bool,
+        cancel: &AtomicBool,
+    ) -> io::Result<(Page, Option<u64>, bool)> {
+        let src = &self.source;
+        let mut lines = self.index.as_ref().map(LineIndex::lines).or(self.count);
+        // On rotation the previous line may not exist in the new file. Keep
+        // reading from EOF until the new index can number the final screen.
+        let tail = follow || (lines.is_none() && seek_to == Some(1.));
+        if tail {
+            view.top = 1;
+        } else if src.binary() && lines.is_none() && seek_to.is_some_and(|p| p > 0.) {
+            // No index will ever resolve a scrollbar position in a binary file.
+            lines = Some(src.count_lines(cancel)?);
+        }
+        // No index is coming that would complete a page cut by a huge row.
+        let settled = self.index.is_none() && (paused || src.binary());
+        let partial = std::mem::take(&mut self.partial);
+        // Each pass learns the line count or lowers `left`, so this ends.
+        loop {
+            if !tail && let Some(lines) = lines {
+                let last = seek(1., lines, view.rows);
+                *back = (*back).min(last - 1);
+                view.top = seek_to
+                    .map_or(view.top, |p| {
+                        seek(p, lines, view.rows).saturating_sub(*back).max(1)
+                    })
+                    .min(last);
+            }
+            let page = if tail {
+                src.tail(self.index.as_ref(), *view, *back, cancel)
+                    .map(|(page, distance)| {
+                        *back = distance;
+                        page
+                    })
+            } else if settled && (view.top > 1 || lines.is_some() || partial) {
+                src.full_page(*view, lines, cancel)
+            } else if !paused
+                && !src.binary()
+                && let Some(index) = self.index.as_mut()
+            {
+                index.visible(*view, cancel)
+            } else {
+                // Show the first page at once and complete it right after.
+                src.page(self.index.as_ref(), *view, cancel)
+            };
+            let ended = match &page {
+                Ok(page) => settled && page.rows.len() < view.rows,
+                Err(e) => e.kind() == io::ErrorKind::InvalidInput,
+            };
+            // Only the line count tells where the last full screen starts.
+            if ended && lines.is_none() && !tail && view.top > 1 {
+                lines = Some(src.count_lines(cancel)?);
+                continue;
+            }
+            let page = page?;
+            let left = view.left.min(page.columns.saturating_sub(view.width));
+            if left == view.left {
+                self.partial = settled && page.cut;
+                return Ok((page, lines, tail));
+            }
+            view.left = left;
+        }
+    }
+
     pub fn frame(
         &mut self,
         mut view: Viewport,
@@ -249,72 +322,9 @@ impl Document {
             self.job = None;
             self.waiting = false;
         }
-        let mut lines = self.index.as_ref().map(LineIndex::lines).or(self.count);
-        // On rotation the previous line may not exist in the new file. Keep
-        // reading from EOF until the new index can number the final screen.
-        let tail_preview = follow || (lines.is_none() && seek_to == Some(1.));
-        if tail_preview {
-            view.top = 1;
-        } else {
-            // No index will ever resolve a scrollbar position in a binary file.
-            if src.binary() && lines.is_none() && seek_to.is_some_and(|p| p > 0.) {
-                lines = Some(src.count_lines(cancel)?);
-            }
-            if let Some(lines) = lines {
-                let last = seek(1., lines, view.rows);
-                back = back.min(last - 1);
-                view.top = seek_to
-                    .map_or(view.top, |p| {
-                        seek(p, lines, view.rows).saturating_sub(back).max(1)
-                    })
-                    .min(last);
-            }
-        }
-        // No index is coming that would complete a page cut by a huge row.
-        let settled = self.index.is_none() && (paused || src.binary());
-        // Show the first page at once and complete it right after.
-        let fill =
-            settled && (view.top > 1 || lines.is_some() || std::mem::take(&mut self.partial));
-        let mut read = |view, lines| {
-            if tail_preview {
-                let (page, distance) = src.tail(self.index.as_ref(), view, back, cancel)?;
-                back = distance;
-                Ok(page)
-            } else if fill {
-                src.full_page(view, lines, cancel)
-            } else if !paused
-                && !src.binary()
-                && let Some(index) = self.index.as_mut()
-            {
-                index.visible(view, cancel)
-            } else {
-                src.page(self.index.as_ref(), view, cancel)
-            }
-        };
-        let mut page = read(view, lines);
-        if lines.is_none() && !tail_preview && view.top > 1 {
-            let ended = match &page {
-                Ok(page) => settled && page.rows.len() < view.rows,
-                Err(e) => e.kind() == io::ErrorKind::InvalidInput,
-            };
-            // Only the line count tells where the last full screen starts.
-            if ended {
-                let count = src.count_lines(cancel)?;
-                lines = Some(count);
-                let last = seek(1., count, view.rows);
-                if view.top > last {
-                    view.top = last;
-                    page = read(view, lines);
-                }
-            }
-        }
-        let mut page = page?;
-        let left = view.left.min(page.columns.saturating_sub(view.width));
-        if left != view.left {
-            view.left = left;
-            page = read(view, lines)?;
-        }
-        self.partial = settled && page.cut;
+        let (page, lines, tail_preview) =
+            self.locate(&mut view, seek_to, &mut back, follow, paused, cancel)?;
+        let src = &self.source;
         // From here on the reader is told when the file changes.
         src.allow_growth(follow);
         if self.index.is_none() {
@@ -378,7 +388,7 @@ impl Document {
             top: view.top,
             tail_preview,
             back,
-            left,
+            left: view.left,
             total,
             progress,
             size,
