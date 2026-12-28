@@ -698,19 +698,88 @@ mod surface {
                         );
                     };
                     text(number, &fonts.number, 0., NUMBER_RIGHT, &faint);
-                    for (column, kind, run) in stratapad_core::display_runs(line) {
+                    let runs = stratapad_core::display_runs(line);
+                    // Neighbors of one kind mean another font steps in.
+                    for group in runs.chunk_by(|a, b| a.1 == b.1) {
+                        let (column, kind, run) = group[0];
                         let format = match kind {
                             RunKind::Mono => &fonts.mono,
                             RunKind::Wide => &fonts.wide,
                             RunKind::Control => &fonts.control,
                         };
                         let left = TEXT_LEFT + style.cell * column as f32;
-                        text(run, format, left, width.max(left), &ink);
+                        if group.len() == 1 {
+                            text(run, format, left, width.max(left), &ink);
+                            continue;
+                        }
+                        let size = ((width - left).max(0.), row);
+                        let layout = align(&device.write, format, group, style.cell, size)?;
+                        let mut origin = D2D1_ELLIPSE::default().point;
+                        (origin.X, origin.Y) = (left, slot as f32 * row);
+                        let options = D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
+                        d2d.DrawTextLayout(origin, &layout, &ink, options);
                     }
                     d2d.PopAxisAlignedClip();
                 }
             }
             Ok(())
+        }
+    }
+
+    /// Lay out neighboring runs at once and start each at its own column. One
+    /// call per glyph would cost several times more.
+    fn align(
+        write: &IDWriteFactory,
+        format: &IDWriteTextFormat,
+        runs: &[(usize, RunKind, &str)],
+        cell: f32,
+        (width, height): (f32, f32),
+    ) -> Result<IDWriteTextLayout1> {
+        let text: Vec<u16> = runs.iter().flat_map(|r| r.2.encode_utf16()).collect();
+        let mut clusters = vec![DWRITE_CLUSTER_METRICS::default(); text.len()];
+        let mut count = 0;
+        // SAFETY: The text and the metrics buffer outlive the calls that use
+        // them, and a layout never has more clusters than UTF-16 units.
+        unsafe {
+            let layout: IDWriteTextLayout1 = write
+                .CreateTextLayout(&text, format, width, height)?
+                .cast()?;
+            layout.GetClusterMetrics(Some(&mut clusters), &mut count)?;
+            let mut starts = runs
+                .windows(2)
+                .scan(0, |at, pair| {
+                    *at += pair[0].2.encode_utf16().count() as u32;
+                    Some((*at, pair[1].0))
+                })
+                .peekable();
+            let (mut at, mut origin, mut used) = (0, runs[0].0, 0.);
+            let mut same = (0., DWRITE_TEXT_RANGE::default());
+            for cluster in &clusters[..count as usize] {
+                let range = DWRITE_TEXT_RANGE {
+                    startPosition: at,
+                    length: cluster.length.into(),
+                };
+                at += range.length;
+                used += cluster.width;
+                let mut column = origin;
+                while let Some((_, start)) = starts.next_if(|s| s.0 <= at) {
+                    column = start;
+                }
+                if column == origin {
+                    continue;
+                }
+                let gap = cell * (column - origin) as f32 - used;
+                (origin, used) = (column, 0.);
+                // Equal gaps share a range, so that shaping is not split.
+                if gap == same.0 && range.startPosition == same.1.startPosition + same.1.length {
+                    same.1.length += range.length;
+                } else {
+                    layout.SetCharacterSpacing(0., same.0, 0., same.1)?;
+                    same = (gap, range);
+                }
+            }
+            layout.SetCharacterSpacing(0., same.0, 0., same.1)?;
+            Ok(layout)
         }
     }
 
@@ -721,6 +790,40 @@ mod surface {
             g: part(8),
             b: part(0),
             a: part(24) * opacity,
+        }
+    }
+
+    #[test]
+    fn substituted_glyphs_leave_every_run_at_its_column() {
+        // SAFETY: DirectWrite objects are used on this thread only.
+        unsafe {
+            let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
+            for (text, font, size) in [
+                ("🎉🎉中文✅🎉", super::super::cjk(), 17.6),
+                ("ab✓✓ｱcदेx→", super::super::mono(), 16.),
+            ] {
+                let (family, locale) = (HSTRING::from(font), w!("zh-TW"));
+                let (weight, slope) = (DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL);
+                let stretch = DWRITE_FONT_STRETCH_NORMAL;
+                let format = write
+                    .CreateTextFormat(&family, None, weight, slope, stretch, size, locale)
+                    .unwrap();
+                format
+                    .SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)
+                    .unwrap();
+                let runs = stratapad_core::display_runs(text);
+                assert!(runs.len() > 3 && runs.iter().all(|r| r.1 == runs[0].1));
+                let layout = align(&write, &format, &runs, 8.8, (500., 24.)).unwrap();
+                let mut at = 0;
+                for (column, _, run) in runs {
+                    let (mut x, mut y, mut hit) = Default::default();
+                    layout
+                        .HitTestTextPosition(at, false, &mut x, &mut y, &mut hit)
+                        .unwrap();
+                    assert!((x - 8.8 * column as f32).abs() < 0.1, "{run} {column} {x}");
+                    at += run.encode_utf16().count() as u32;
+                }
+            }
         }
     }
 }
