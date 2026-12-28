@@ -76,6 +76,11 @@ Assert-Rejected $slow
 $late=@('paint 0 0 0 9 23 1','paint 20000001 20000001 20000001 41000009 3 2','trace3 1 2048 1316 60000 2 0 0 2 0 0 0')+$wheel[1..4]
 $r=Read-FrameTrace $late Wheel 0
 if ($r.UnshownRows[0] -ne 4 -or $r.Intervals -or $r.InputsWithoutSeparateDraw -ne 119) { throw 'Replaced page' }
+# People pause before scrolling, so the wait after opening is not a stall.
+$wait=@('displayed 1 100 9000000 0','displayed 2 130 509000000 0')+$late
+$wait[4]=$wait[4] -replace ' 0$',' 2'
+$r=Read-FrameTrace $wait Wheel 0
+if ($r.DisplayedPages -ne 1 -or $r.DisplayIntervals -or $r.DisplayStalls.Count) { throw 'Counted the wait before scrolling' }
 # The opening page counts from the first request whose text was drawn.
 $first=@('paint 2 2 2 9 23 1','paint 20000001 20000001 20000001 21000009 3 2','trace3 1 2048 1316 60000 2 0 0 2 0 0 0','frame 1 0 0 0 0 0 0 0 1')
 $r=Read-FrameTrace ($first+'frame 1 1 2 2 2 2 2 2 3'+$wheel[2..4]) Wheel 0
