@@ -26,6 +26,8 @@ struct Scope<'a> {
     encoding: &'static Encoding,
     // Read past huge rows, up to this last line. None stops at the first one.
     fill: Option<u64>,
+    // Rows from here on may need another encoding than the first ones.
+    look: u64,
 }
 
 const MARGIN: u64 = 24;
@@ -118,6 +120,7 @@ impl LineIndex {
             index: Some(self),
             encoding: self.encoding,
             fill: None,
+            look: u64::MAX,
         }
     }
 
@@ -406,13 +409,18 @@ impl FileSource {
         }
         let back = starts.len().saturating_sub(view.rows) as u64;
         let first = *starts.last().unwrap();
+        let mut encoding = index.map_or(self.encoding, |i| i.encoding);
+        if index.is_none() {
+            let mut next = first;
+            for &at in starts.iter().rev().take(view.rows) {
+                self.look_again(at, &mut next, &mut encoding, cancel)?;
+            }
+        }
         let scope = Scope {
             index: None,
-            encoding: match index {
-                Some(i) => i.encoding,
-                None => self.encoding_at(first, cancel)?,
-            },
+            encoding,
             fill: None,
+            look: u64::MAX,
         };
         if self.bytes - first < SAMPLE as u64 {
             return Ok((self.read_page(first, &scope, view, cancel, &[])?, back));
@@ -479,10 +487,27 @@ impl FileSource {
         let at = self.advance(self.bom as u64, view.top - 1, cancel, None)?;
         let scope = Scope {
             index: None,
-            encoding: self.encoding_at(at, cancel)?,
+            encoding: self.encoding,
             fill,
+            look: at,
         };
         self.read_page(at, &scope, view, cancel, &[])
+    }
+
+    /// One screen can span more than one sample. Look again at the first row
+    /// that starts past the middle of the last one.
+    fn look_again(
+        &self,
+        at: u64,
+        next: &mut u64,
+        encoding: &mut &'static Encoding,
+        cancel: &AtomicBool,
+    ) -> io::Result<()> {
+        if at >= *next && *encoding == UTF_8 {
+            *encoding = self.encoding_at(at, cancel)?;
+            *next = at + SAMPLE as u64 / 2;
+        }
+        Ok(())
     }
 
     /// Opening sampled only the start, where a log is often plain ASCII. Look
@@ -526,8 +551,9 @@ impl FileSource {
         let first = at;
         let Scope {
             index,
-            encoding,
+            mut encoding,
             fill,
+            mut look,
         } = *scope;
         let mut page = Page {
             encoding: Some(encoding),
@@ -554,6 +580,8 @@ impl FileSource {
         let unit = if self.wide() { 2 } else { 1 };
         for row in 0..view.rows {
             let number = view.top + row as u64;
+            self.look_again(at, &mut look, &mut encoding, cancel)?;
+            page.encoding = Some(encoding);
             let span = index.and_then(|i| {
                 i.spans
                     .binary_search_by_key(&number, |s| s.line)

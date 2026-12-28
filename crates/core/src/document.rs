@@ -703,14 +703,16 @@ impl FileSource {
             bom,
             explicit: selected.is_some(),
             bytes: metadata.len(),
-            growing: AtomicBool::new(false),
+            growing: AtomicBool::new(true),
             binary: AtomicBool::new(binary),
             indexing: AtomicBool::new(false),
             log,
             long,
             protected: metadata.permissions().readonly(),
         });
+        // A log may grow while it opens. Its first bytes stay valid.
         doc.check()?;
+        doc.allow_growth(false);
         Ok(doc)
     }
 }
@@ -1101,6 +1103,57 @@ mod tests {
         text.push('中');
         sample(text.as_bytes(), |p| {
             assert_eq!(FileSource::open(p).unwrap().preview.len(), 65535)
+        });
+    }
+
+    #[test]
+    fn a_busy_log_opens_at_any_moment() {
+        sample(b"one\n", |path| {
+            let stop = AtomicBool::new(false);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    let mut log = fs::OpenOptions::new().append(true).open(path).unwrap();
+                    while !stop.load(Ordering::Relaxed) {
+                        log.write_all(b"more\n").unwrap();
+                    }
+                });
+                let failed = (0..1000)
+                    .filter(|_| FileSource::open(path).is_err())
+                    .count();
+                stop.store(true, Ordering::Relaxed);
+                assert_eq!(failed, 0);
+            });
+            let doc = FileSource::open(path).unwrap();
+            fs::write(path, b"one\ntwo").unwrap();
+            assert!(doc.check().is_err(), "later changes are still refused");
+        });
+    }
+
+    #[test]
+    fn a_screen_longer_than_one_sample_still_finds_big5() {
+        let line = "中文測試資料".repeat(20);
+        let mut data = "plain\n".repeat(20_000).into_bytes();
+        data.extend(vec![b'A'; 100_000]);
+        for _ in 0..2 {
+            data.push(b'\n');
+            data.extend_from_slice(&encoding_rs::BIG5.encode(&line).0);
+        }
+        sample(&data, |path| {
+            let doc = FileSource::open(path).unwrap();
+            assert_eq!(doc.encoding(), UTF_8);
+            let flag = AtomicBool::new(false);
+            let view = Viewport {
+                top: 20_001,
+                left: 0,
+                rows: 3,
+                width: 240,
+            };
+            let tail = doc.tail(None, view, 0, &flag).unwrap().0;
+            let full = doc.full_page(view, Some(20_003), &flag).unwrap();
+            for page in [tail, full] {
+                assert_eq!(page.encoding, Some(encoding_rs::BIG5));
+                assert_eq!(page.rows[1..], [line.clone(), line.clone()]);
+            }
         });
     }
 
