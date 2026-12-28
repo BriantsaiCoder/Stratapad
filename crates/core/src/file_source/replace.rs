@@ -75,9 +75,6 @@ pub(crate) fn replace(old: &Path, new: &Path, backup: &Path) -> io::Result<()> {
 
 #[cfg(not(windows))]
 pub(crate) fn replace(old: &Path, new: &Path, _: &Path) -> io::Result<()> {
-    // They may have been tightened since the scratch file was created.
-    #[cfg(unix)]
-    copy_rights(old, new)?;
     std::fs::rename(new, old)
 }
 
@@ -104,43 +101,73 @@ pub(crate) fn draft(dir: &Path, old: Option<&Path>) -> io::Result<tempfile::Name
         options.read(true).write(true).create_new(true);
         options.share_mode(SHARE_DELETE).open(path)
     })?;
-    #[cfg(any(unix, windows))]
     if let Some(old) = old {
+        #[cfg(windows)]
         copy_rights(old, file.path())?;
+        #[cfg(not(windows))]
+        settle(file.as_file(), old)?;
     }
     Ok(file)
 }
 
-/// Give `new` the owner, mode and access list of `old`.
-#[cfg(unix)]
-fn copy_rights(old: &Path, new: &Path) -> io::Result<()> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
-    let meta = old.metadata()?;
-    let mut mode = meta.mode() & 0o7777;
-    if chown(new, Some(meta.uid()), Some(meta.gid())).is_err() {
-        // These rights would apply to another owner or group.
-        mode &= 0o707;
-    }
-    #[cfg(target_os = "macos")]
+/// Follow rights that changed while the content was written. ReplaceFileW
+/// takes them over by itself.
+#[cfg(windows)]
+pub(crate) fn settle(_: &File, _: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// Give `new` the owner, mode and access list of `old`. Work on the open file,
+/// because its name could lead somewhere else by now.
+#[cfg(not(windows))]
+pub(crate) fn settle(new: &File, old: &Path) -> io::Result<()> {
+    #[cfg(unix)]
     {
-        use std::{ffi::CString, ffi::c_char, ffi::c_void, os::unix::ffi::OsStrExt};
-        unsafe extern "C" {
-            fn copyfile(
-                from: *const c_char,
-                to: *const c_char,
-                state: *mut c_void,
-                parts: u32,
-            ) -> i32;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, fchown};
+        let old = File::open(old)?;
+        let meta = old.metadata()?;
+        let mut mode = meta.mode() & 0o7777;
+        if fchown(new, Some(meta.uid()), Some(meta.gid())).is_err() {
+            // These rights would apply to another owner or group.
+            mode &= 0o707;
         }
-        const ACL: u32 = 1;
-        let from = CString::new(old.as_os_str().as_bytes())?;
-        let to = CString::new(new.as_os_str().as_bytes())?;
-        // SAFETY: Both names are NUL terminated. No state is needed.
-        if unsafe { copyfile(from.as_ptr(), to.as_ptr(), std::ptr::null_mut(), ACL) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
+        #[cfg(target_os = "macos")]
+        copy_list(&old, new)?;
+        new.set_permissions(std::fs::Permissions::from_mode(mode))?;
     }
-    std::fs::set_permissions(new, std::fs::Permissions::from_mode(mode))
+    Ok(())
+}
+
+/// Replace the whole access list, with the entries inherited from the folder.
+#[cfg(target_os = "macos")]
+fn copy_list(old: &File, new: &File) -> io::Result<()> {
+    use std::{ffi::c_void, os::fd::AsRawFd};
+    unsafe extern "C" {
+        fn acl_get_fd_np(file: i32, kind: i32) -> *mut c_void;
+        fn acl_set_fd_np(file: i32, list: *mut c_void, kind: i32) -> i32;
+        fn acl_init(count: i32) -> *mut c_void;
+        fn acl_free(list: *mut c_void) -> i32;
+    }
+    const EXTENDED: i32 = 0x100;
+    // SAFETY: Both files stay open, and the list is checked, used and freed
+    // once within this function.
+    unsafe {
+        let mut list = acl_get_fd_np(old.as_raw_fd(), EXTENDED);
+        if list.is_null() {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::NotFound {
+                return Err(error);
+            }
+            list = acl_init(0);
+            if list.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        let done = acl_set_fd_np(new.as_raw_fd(), list, EXTENDED);
+        let error = io::Error::last_os_error();
+        acl_free(list);
+        if done == 0 { Ok(()) } else { Err(error) }
+    }
 }
 
 /// Give `new` the access list of `old`.
@@ -286,4 +313,28 @@ mod tests {
             .unwrap();
         assert_eq!(icacls(&path, &[]), private);
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn a_file_without_an_access_list_does_not_inherit_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |tool: &str, args: &[&str], path: &Path| {
+        let out = std::process::Command::new(tool)
+            .args(args)
+            .arg(path)
+            .output();
+        let out = out.unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let rule = "everyone allow read,file_inherit";
+    run("/bin/chmod", &["+a", rule], dir.path());
+    let old = dir.path().join("private.txt");
+    std::fs::write(&old, "secret").unwrap();
+    let listed = |path: &Path| run("/bin/ls", &["-le"], path).contains("everyone");
+    assert!(listed(&old));
+    assert!(listed(draft(dir.path(), Some(&old)).unwrap().path()));
+    run("/bin/chmod", &["-N"], &old);
+    assert!(!listed(draft(dir.path(), Some(&old)).unwrap().path()));
 }

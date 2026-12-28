@@ -3,7 +3,7 @@ use super::{
     buffer::{Piece, endings},
     *,
 };
-use crate::file_source::{draft, replace};
+use crate::file_source::{draft, replace, settle};
 use std::{
     fs::{self, Metadata},
     io::Write,
@@ -102,7 +102,8 @@ impl Snapshot {
         if cancel.load(Ordering::Relaxed) {
             return Err(cancelled().into());
         }
-        if old.is_some() {
+        if let Some(old) = old {
+            settle(file.as_file(), old)?;
             // Keeping it first turns the scratch file into an ordinary one.
             let new = file.into_temp_path().keep().map_err(|e| e.error)?;
             let new = tempfile::TempPath::try_from_path(new)?;
@@ -425,9 +426,9 @@ mod tests {
             assert_eq!(mode(draft.path()), 0o600);
             // The rights changed while the content was being written.
             fs::set_permissions(path, fs::Permissions::from_mode(0o400)).unwrap();
-            let kept = draft.into_temp_path().keep().unwrap();
-            replace(path, &kept, Path::new("")).unwrap();
-            assert_eq!(mode(path), 0o400);
+            settle(draft.as_file(), path).unwrap();
+            assert_eq!(mode(draft.path()), 0o400);
+            drop(draft);
             fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
             let (mut buffer, stamp) = open(path, "UTF-8");
             insert(&mut buffer, 0, "x");
