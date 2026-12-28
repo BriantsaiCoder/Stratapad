@@ -58,6 +58,12 @@ $glass=@($seen)+($layer -replace ' 301 1 0 0$',' 301 1 0 300')
 $r=Read-FrameTrace $glass Bench 0
 if ($r.DisplayedPages -ne 299 -or $r.UnobservedDisplayRows[0] -ne 16 -or $r.DisplayIntervals -ne 298 -or
     $r.DisplayLongIntervals -ne 2 -or $r.DisplayMaxCycles -ne 2 -or $r.DisplayMissedCycles -ne 2 -or [math]::Abs($r.DoneToDisplay.Max-6) -gt .001) { throw 'Display intervals' }
+# A paused VM also pauses refresh numbers, so the clock can show a stall that they hide.
+$stall=$glass -replace '^displayed 21 .*','displayed 21 121 392333340 0'
+$r=Read-FrameTrace $stall Bench 0
+if ($r.DisplayLongIntervals -ne 3 -or $r.DisplayMaxCycles -ne 4 -or $r.DisplayMissedCycles -ne 5 -or
+    $r.OverPages.Count -ne 1 -or $r.OverPages[0] -ne 61 -or $r.DisplayStalls[0].Row -ne 61 -or
+    [math]::Abs($r.DisplayStalls[0].Ms-66.667) -gt .001) { throw 'Lost display stall' }
 Assert-Rejected $glass[1..($glass.Count-1)]
 Assert-Rejected ($glass -replace '^displayed 9 ','displayed 8 ')
 $slow=$layer -replace '^paint 16666667 .*','paint 16666667 16666667 16666667 31666667 3 2'

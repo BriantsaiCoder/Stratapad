@@ -52,7 +52,7 @@ function Get-ControlVerdict([object[]]$Runs, [object[]]$Segments) {
     $samples = @($Segments | ForEach-Object { $_ })
     $spread = Get-Distribution $samples
     # A heavier computation would excuse more pages.
-    if ($spread.P50 -gt 3) { throw 'Control computation is not 2 ms' }
+    if ($spread.P50 -gt 3) { throw "Control computation is not 2 ms: median $($spread.P50) ms" }
     $over = @($samples | Where-Object { $_ -ge 16000000 }).Count
     $pages = ($Runs | ForEach-Object { $_.Frames } | Measure-Object -Sum).Sum
     $pagesOver = ($Runs | ForEach-Object { $_.OverPages.Count + $_.SlowUi.Count } | Measure-Object -Sum).Sum
@@ -216,7 +216,7 @@ function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode, [switc
                 RequestToDraw = $done-$f[1]
                 Text = $text; TextQueue = $(if ($ink) { $ink[2]-$ink[1] } else { 0L })
                 Shown = !$painted -or $null -ne $ink
-                Done = $done; Display = $(if ($ink) { $display[$ink[5]] })
+                Done = $done; Display = $(if ($ink) { $display[$ink[5]] }); DisplayGap = $null
             })
         }
         $previous = $f[8]
@@ -243,12 +243,16 @@ function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode, [switc
         $report.Gap = Get-Distribution $gaps
     }
     if ($display.Count) {
-        # Refresh numbers count whole display cycles, so no rounding is needed.
         $report.Presentation = 'DXGI frame statistics'
         $visible = @($frames | Where-Object { $null -ne $_.Display })
         $report.DisplayedPages = $visible.Count
         $report.UnobservedDisplayRows = @($frames | Where-Object { $_.Shown -and $null -eq $_.Display } | ForEach-Object Row)
-        $cycles = @(for ($i=1; $i -lt $visible.Count; $i++) { $visible[$i].Display[1]-$visible[$i-1].Display[1] })
+        # Refresh numbers also pause while the VM is paused. Take the clock when it shows more.
+        $cycles = @(for ($i=1; $i -lt $visible.Count; $i++) {
+            $gap = $visible[$i].DisplayGap = $visible[$i].Display[2]-$visible[$i-1].Display[2]
+            [math]::Max($visible[$i].Display[1]-$visible[$i-1].Display[1], [math]::Floor($gap * [double]$report.MilliHz / 1e12 + .5))
+        })
+        $report.DisplayStalls = @($visible | Where-Object DisplayGap -ge 50000000 | ForEach-Object { [ordered]@{Row=$_.Row; Ms=$_.DisplayGap/1e6} })
         $report.DisplayIntervals = $cycles.Count
         $report.DisplayLongIntervals = @($cycles | Where-Object { $_ -gt 1 }).Count
         if ($cycles.Count) {
@@ -287,7 +291,7 @@ function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode, [switc
     $report.SlowWithPrefetch = @($frames | Where-Object WithPrefetch -ge 16000000 | ForEach-Object Row)
     $report.OverPages = @($frames | Where-Object {
         $_.WithPrefetch -ge 16000000 -or $_.Prepare -ge 8000000 -or $_.Apply -ge 8000000 -or
-        $_.Draw -ge 8000000 -or $_.Gap -ge 50000000
+        $_.Draw -ge 8000000 -or $_.Gap -ge 50000000 -or $_.DisplayGap -ge 50000000
     } | ForEach-Object Row)
     $report.CallbackBudgetMet = !$report.SlowWithPrefetch.Count -and $report.Draw.P99 -lt 2 -and
         $report.Prepare.Max -lt 8 -and $report.Apply.Max -lt 8 -and $report.Draw.Max -lt 8 -and

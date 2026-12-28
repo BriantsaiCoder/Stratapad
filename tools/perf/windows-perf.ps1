@@ -134,8 +134,8 @@ public static class ControlProbe {
             }
             return ns;
         }, TaskCreationOptions.LongRunning)).ToArray();
-        Task.WaitAll(threads);
-        return threads.SelectMany(t => t.Result).ToArray();
+        // GetResult reports the timer error itself instead of an aggregate.
+        return threads.SelectMany(t => t.GetAwaiter().GetResult()).ToArray();
     }
 }
 '@
@@ -251,9 +251,13 @@ $summary=[ordered]@{Schema=2; Mode=$Mode; ExeSHA256=$hash; FixtureSHA256=$inputH
 if ($Control) {
     $segments.Add([ControlProbe]::Run(10))
     ConvertTo-Json $segments -Compress | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $directory 'control.json')
-    $summary.Control=Get-ControlVerdict $reports $segments
 }
 $summary | ConvertTo-Json -Depth 8 | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $directory 'report.json')
+if ($Control) {
+    # Keep the rounds above even when the control itself is rejected.
+    $summary.Control=Get-ControlVerdict $reports $segments
+    $summary | ConvertTo-Json -Depth 8 | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $directory 'report.json')
+}
 if ($Baseline) { try {
     $old=Get-Content -LiteralPath $Baseline -Raw | ConvertFrom-Json
     if ($old.Schema -ne $summary.Schema -or $old.Mode -ne $Mode -or $old.FixtureSHA256 -ne $inputHash -or
