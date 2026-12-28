@@ -32,10 +32,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 use stratapad_core::{RunKind, Viewport};
-use viewer::{Document, Frame};
-
-/// Where a page starts: line, column, distance from the end and scrollbar.
-type Place = (u64, usize, u64, Option<f32>);
+use viewer::{Document, Frame, Spot};
 
 #[derive(Clone)]
 struct Request {
@@ -45,11 +42,10 @@ struct Request {
     generation: u64,
     follow: bool,
     paused: bool,
-    seek: Option<f32>,
-    // Lines above the end while the total is still unknown.
-    back: u64,
-    // The page on screen, kept for reads that fail.
-    shown: Place,
+    // `view.top` is unused here, because only a read can settle the line.
+    spot: Spot,
+    // The page on screen and its column, kept for reads that fail.
+    shown: (Spot, usize),
     // No page of the current path has been shown yet.
     fresh: bool,
     // No page of the current open has reached the screen yet.
@@ -75,9 +71,8 @@ impl Request {
             generation: 0,
             follow: false,
             paused: false,
-            seek: None,
-            back: 0,
-            shown: (1, 0, 0, None),
+            spot: Spot::Line(1),
+            shown: (Spot::Line(1), 0),
             fresh: false,
             unseen: false,
             failed: false,
@@ -101,19 +96,13 @@ impl Request {
         self.encoding = None;
         self.fresh = true;
         self.follow = false;
-        self.view.top = 1;
-        self.view.left = 0;
-        self.seek = None;
-        self.back = 0;
-        self.shown = self.place();
+        self.shown = (Spot::Line(1), 0);
+        self.restore();
         self.reopen();
-    }
-    fn place(&self) -> Place {
-        (self.view.top, self.view.left, self.back, self.seek)
     }
     /// Forget movement that never reached the screen.
     fn restore(&mut self) {
-        (self.view.top, self.view.left, self.back, self.seek) = self.shown;
+        (self.spot, self.view.left) = self.shown;
     }
     /// Read the same path again and stay where the reader was.
     fn reopen(&mut self) {
@@ -125,20 +114,23 @@ impl Request {
     }
     fn scroll(&mut self, delta: i32) {
         self.delta = self.delta.saturating_add(delta);
-        if self.seek == Some(1.) && self.total.is_none() {
-            self.back = self.back.saturating_add_signed(-i64::from(delta));
-        } else {
-            self.seek = None;
-            let top = self.view.top.saturating_add_signed(i64::from(delta));
-            self.view.top = top.max(1);
-        }
+        let delta = i64::from(delta);
+        self.spot = match self.spot {
+            Spot::End(back) if self.total.is_none() => {
+                Spot::End(back.saturating_add_signed(-delta))
+            }
+            spot => {
+                let top = spot.line(self.total, self.view.rows).unwrap_or(1);
+                Spot::Line(top.saturating_add_signed(delta).max(1))
+            }
+        };
     }
     fn seek(&mut self, fraction: f32) {
-        self.seek = Some(fraction);
-        self.back = 0;
-        self.view.top = self
-            .total
-            .map_or(1, |total| viewer::seek(fraction, total, self.view.rows));
+        self.spot = if fraction >= 1. {
+            Spot::End(0)
+        } else {
+            Spot::Part(fraction)
+        };
     }
     fn take_pending(&mut self) -> Option<Self> {
         if self.closed {
@@ -202,6 +194,21 @@ fn ready(
     }
 }
 
+/// A page or an error on its way to the window, and whether it answers an input.
+type Delivery = (Request, Instant, Instant, io::Result<Frame>, bool);
+
+/// Replace a page that is still waiting. Return whether one was. Index progress
+/// can overtake the page that answers an input, and then answers it as well.
+fn post(slot: &mut Option<Delivery>, mut next: Delivery) -> bool {
+    let Some((req, _, _, _, manual)) = slot.take() else {
+        *slot = Some(next);
+        return false;
+    };
+    next.4 |= manual && req.revision == next.0.revision;
+    *slot = Some(next);
+    true
+}
+
 fn worker(
     window: slint::Weak<Pad>,
     requests: Arc<Mutex<Request>>,
@@ -258,15 +265,8 @@ fn worker(
                 document = Some(Document::open(path, req.encoding.as_deref(), wake.clone())?);
             }
             let doc = document.as_mut().unwrap();
-            doc.frame(
-                req.view,
-                req.seek,
-                req.back,
-                follow,
-                req.paused,
-                &req.cancel,
-            )
-            .map(Some)
+            doc.frame(req.view, req.spot, follow, req.paused, &req.cancel)
+                .map(Some)
         };
         let result = match read() {
             Ok(None) => continue,
@@ -289,13 +289,8 @@ fn worker(
         let finished = Instant::now();
         let ahead = (manual && result.is_ok() && !follow && !req.paused)
             .then(|| (req.cancel.clone(), req.sent));
-        let frame = (req, started, finished, result, manual);
-        if mailbox
-            .lock()
-            .expect("frame mutex")
-            .replace(frame)
-            .is_some()
-        {
+        let next = (req, started, finished, result, manual);
+        if post(&mut mailbox.lock().expect("frame mutex"), next) {
             continue;
         }
         let queued = mailbox.clone();
@@ -316,16 +311,12 @@ fn worker(
                 Ok(frame) => {
                     pending.fresh = false;
                     pending.unseen = false;
-                    pending.back = frame.back;
                     pending.follow = frame.following;
-                    pending.view.top = frame.top;
+                    pending.spot = frame.spot;
                     pending.view.left = frame.left;
                     pending.extent = frame.page.columns.saturating_sub(req.view.width);
                     pending.total = frame.total;
-                    if frame.total.is_some() {
-                        pending.seek = None;
-                    }
-                    pending.shown = pending.place();
+                    pending.shown = (frame.spot, frame.left);
                     // Index progress must not wipe a message about the input.
                     if std::mem::take(&mut pending.failed) || manual {
                         ui.set_read_error(SharedString::default());
@@ -434,14 +425,12 @@ fn display(ui: &Pad, req: &Request, frame: Frame) -> Vec<text::Row> {
     );
     ui.set_position(frame.position(req.view).into());
     ui.set_progress(frame.progress.into());
+    let top = match frame.spot {
+        Spot::End(_) => None,
+        spot => Some(spot.line(None, 0).unwrap_or(1)),
+    };
     let numbers: Vec<_> = (0..frame.page.rows.len())
-        .map(|i| {
-            if frame.tail_preview {
-                String::new()
-            } else {
-                (frame.top + i as u64).to_string()
-            }
-        })
+        .map(|i| top.map_or_else(String::new, |top| (top + i as u64).to_string()))
         .collect();
     show_rows(ui, &numbers, &frame.page.rows, req.delta);
     numbers.into_iter().zip(frame.page.rows).collect()
@@ -719,17 +708,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     return false;
                 }
                 req.follow = false;
-                req.view.top = line;
-                req.seek = None;
+                req.spot = Spot::Line(line);
             }
             Action::Follow => {
                 req.follow = !req.follow;
                 req.paused = false;
                 req.seek(1.);
-                if req.follow {
-                    // A binary replacement ends following at its first page.
-                    req.seek = None;
-                }
                 req.view.left = 0;
             }
             Action::Pause => {
@@ -1024,14 +1008,13 @@ mod tests {
     fn a_new_open_does_not_inherit_the_previous_position_or_mode() {
         let mut req = Request::initial(Instant::now());
         req.follow = true;
-        req.seek = Some(1.);
-        req.view.top = 501;
+        req.spot = Spot::Line(501);
         req.view.left = 42;
-        let state = |req: &Request| (req.follow, req.seek, req.view.top, req.view.left);
+        let state = |req: &Request| (req.follow, req.spot, req.view.left);
         req.reopen();
-        assert_eq!(state(&req), (true, Some(1.), 501, 42), "reload stays put");
+        assert_eq!(state(&req), (true, Spot::Line(501), 42), "reload stays put");
         req.open("next.log".into());
-        assert_eq!(state(&req), (false, None, 1, 0));
+        assert_eq!(state(&req), (false, Spot::Line(1), 0));
     }
 
     #[test]
@@ -1060,23 +1043,68 @@ mod tests {
     fn a_failed_read_returns_to_the_page_on_screen() {
         let mut req = Request::initial(Instant::now());
         req.open("a.log".into());
-        req.view.top = 500;
-        req.shown = req.place();
+        req.spot = Spot::Line(500);
+        req.shown = (req.spot, 0);
         for _ in 0..10 {
             req.scroll(-19);
         }
         req.restore();
-        assert_eq!(req.view.top, 500);
-        req.seek(1.);
-        req.shown = req.place();
-        req.scroll(-19);
-        req.restore();
-        assert_eq!((req.seek, req.back), (Some(1.), 0));
-        req.scroll(-3);
+        assert_eq!(req.spot, Spot::Line(500));
         req.open("missing.log".into());
         req.scroll(19);
         req.restore();
-        assert_eq!((req.seek, req.back, req.view.top), (None, 0, 1));
+        assert_eq!(req.spot, Spot::Line(1));
+    }
+
+    #[test]
+    fn progress_that_overtakes_an_answer_counts_as_the_answer() {
+        let now = Instant::now();
+        let page = |revision, manual| {
+            let mut req = Request::initial(now);
+            req.revision = revision;
+            let gone = Err(io::ErrorKind::NotFound.into());
+            (req, now, now, gone, manual)
+        };
+        let mut slot = None;
+        assert!(!post(&mut slot, page(1, true)));
+        assert!(post(&mut slot, page(1, false)));
+        assert!(slot.as_ref().unwrap().4);
+        assert!(post(&mut slot, page(2, false)));
+        assert!(!slot.unwrap().4, "another input is not answered yet");
+    }
+
+    #[test]
+    fn a_rejected_move_away_from_the_followed_end_keeps_the_end() {
+        let path = std::env::temp_dir().join(format!("stratapad-stop-{}.log", std::process::id()));
+        std::fs::write(&path, "1\n2\n3\n4\n5").unwrap();
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let mut req = Request::initial(Instant::now());
+        req.open(path.clone());
+        req.view = Viewport {
+            rows: 2,
+            width: 9,
+            ..req.view
+        };
+        let show = |req: &mut Request| {
+            let mut doc = Document::open(&path, None, tx.clone()).unwrap();
+            let frame = doc
+                .frame(req.view, req.spot, req.follow, true, &req.cancel)
+                .unwrap();
+            req.shown = (frame.spot, frame.left);
+            req.spot = frame.spot;
+            frame.page.rows
+        };
+        req.follow = true;
+        assert_eq!(show(&mut req), ["4", "5"]);
+        for away in [Spot::End(0), Spot::Part(0.5), Spot::Line(2)] {
+            req.follow = false;
+            req.spot = away;
+            // The writer was faster, so the read failed.
+            req.restore();
+            req.reopen();
+            assert_eq!(show(&mut req), ["4", "5"], "{away:?}");
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -1086,15 +1114,14 @@ mod tests {
         req.scroll(-3);
         req.scroll(-3);
         req.scroll(1);
-        assert_eq!((req.seek, req.back), (Some(1.), 5));
+        assert_eq!(req.spot, Spot::End(5));
         req.scroll(9);
-        assert_eq!(req.back, 0);
+        assert_eq!(req.spot, Spot::End(0));
         // The line total arrived, so ordinary line numbers take over.
         req.total = Some(100);
         req.view.rows = 10;
-        req.seek(1.);
         req.scroll(-3);
-        assert_eq!((req.seek, req.view.top), (None, 88));
+        assert_eq!(req.spot, Spot::Line(88));
     }
 
     #[test]

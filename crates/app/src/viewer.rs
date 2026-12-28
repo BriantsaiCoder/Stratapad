@@ -13,6 +13,29 @@ pub fn seek(fraction: f32, lines: u64, rows: usize) -> u64 {
     1 + (f64::from(fraction.clamp(0., 1.)) * travel as f64).round() as u64
 }
 
+/// Where a page starts. The request, the frame and the page on screen all use
+/// it, so a position has one meaning wherever it is kept.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Spot {
+    Line(u64),
+    /// This many lines above the last full screen.
+    End(u64),
+    /// A scrollbar position. It becomes a line once the total is known.
+    Part(f32),
+}
+
+impl Spot {
+    /// The first line on screen, if the line total is not needed or known.
+    pub fn line(self, lines: Option<u64>, rows: usize) -> Option<u64> {
+        let at = |p| lines.map(|n| seek(p, n, rows));
+        match self {
+            Self::Line(n) => Some(n),
+            Self::End(back) => at(1.).map(|last| last.saturating_sub(back).max(1)),
+            Self::Part(p) => at(p),
+        }
+    }
+}
+
 struct Watch {
     watcher: Option<RecommendedWatcher>,
     dirty: Arc<AtomicBool>,
@@ -88,9 +111,7 @@ pub struct Frame {
     pub eol: &'static str,
     pub total: Option<u64>,
     pub progress: String,
-    pub top: u64,
-    pub tail_preview: bool,
-    pub back: u64,
+    pub spot: Spot,
     pub left: usize,
     pub fraction: f32,
     pub indexing: bool,
@@ -100,26 +121,21 @@ pub struct Frame {
 
 impl Frame {
     pub fn position(&self, view: Viewport) -> String {
-        if self.tail_preview {
-            return match self.back {
-                0 => "檔尾".into(),
-                n => format!("檔尾前 {n} 行"),
-            };
-        }
+        let top = match self.spot {
+            Spot::End(0) => return "檔尾".into(),
+            Spot::End(n) => return format!("檔尾前 {n} 行"),
+            Spot::Line(n) => n,
+            Spot::Part(_) => 1,
+        };
         if self.page.columns > view.width && self.page.rows.len() <= 1 {
             let progress = 100. * self.left as f64 / (self.page.columns - view.width) as f64;
-            return format!(
-                "行 {}   欄 {}   水平 {progress:.1}%",
-                self.top,
-                self.left + 1
-            );
+            return format!("行 {top}   欄 {}   水平 {progress:.1}%", self.left + 1);
         }
         if self.total.is_none() {
-            return format!("行 {}   欄 {}", self.top, self.left + 1);
+            return format!("行 {top}   欄 {}", self.left + 1);
         }
         format!(
-            "行 {}   欄 {}    {:.1}%",
-            self.top,
+            "行 {top}   欄 {}    {:.1}%",
             self.left + 1,
             self.fraction * 100.
         )
@@ -223,25 +239,21 @@ impl Document {
     }
 
     /// Settle where the page starts and read it. Nothing else moves the view.
-    /// Returns the page, the line count if known and whether the page was
-    /// found from the end of the file.
+    /// Returns the page and the line count if known.
     fn locate(
         &mut self,
         view: &mut Viewport,
-        seek_to: Option<f32>,
-        back: &mut u64,
+        spot: &mut Spot,
         follow: bool,
         paused: bool,
         cancel: &AtomicBool,
-    ) -> io::Result<(Page, Option<u64>, bool)> {
+    ) -> io::Result<(Page, Option<u64>)> {
         let src = &self.source;
         let mut lines = self.index.as_ref().map(LineIndex::lines).or(self.count);
         // On rotation the previous line may not exist in the new file. Keep
         // reading from EOF until the new index can number the final screen.
-        let tail = follow || (lines.is_none() && seek_to == Some(1.));
-        if tail {
-            view.top = 1;
-        } else if src.binary() && lines.is_none() && seek_to.is_some_and(|p| p > 0.) {
+        let tail = follow || lines.is_none() && matches!(spot, Spot::End(_));
+        if !tail && src.binary() && lines.is_none() && matches!(spot, Spot::Part(p) if *p > 0.) {
             // No index will ever resolve a scrollbar position in a binary file.
             lines = Some(src.count_lines(cancel)?);
         }
@@ -250,19 +262,19 @@ impl Document {
         let partial = std::mem::take(&mut self.partial);
         // Each pass learns the line count or lowers `left`, so this ends.
         loop {
-            if !tail && let Some(lines) = lines {
-                let last = seek(1., lines, view.rows);
-                *back = (*back).min(last - 1);
-                view.top = seek_to
-                    .map_or(view.top, |p| {
-                        seek(p, lines, view.rows).saturating_sub(*back).max(1)
-                    })
-                    .min(last);
+            if !tail && let Some(n) = lines {
+                let last = seek(1., n, view.rows);
+                *spot = Spot::Line(spot.line(lines, view.rows).map_or(1, |top| top.min(last)));
             }
+            view.top = spot.line(None, view.rows).unwrap_or(1);
             let page = if tail {
-                src.tail(self.index.as_ref(), *view, *back, cancel)
+                let back = match *spot {
+                    Spot::End(back) => back,
+                    _ => 0,
+                };
+                src.tail(self.index.as_ref(), *view, back, cancel)
                     .map(|(page, distance)| {
-                        *back = distance;
+                        *spot = Spot::End(distance);
                         page
                     })
             } else if settled && (view.top > 1 || lines.is_some() || partial) {
@@ -289,7 +301,7 @@ impl Document {
             let left = view.left.min(page.columns.saturating_sub(view.width));
             if left == view.left {
                 self.partial = settled && page.cut;
-                return Ok((page, lines, tail));
+                return Ok((page, lines));
             }
             view.left = left;
         }
@@ -298,8 +310,7 @@ impl Document {
     pub fn frame(
         &mut self,
         mut view: Viewport,
-        seek_to: Option<f32>,
-        mut back: u64,
+        mut spot: Spot,
         follow: bool,
         paused: bool,
         cancel: &AtomicBool,
@@ -311,19 +322,18 @@ impl Document {
         // A replacement can be binary even when its predecessor was a text log.
         let stop_follow = follow && src.binary();
         if stop_follow {
-            view.top = 1;
+            spot = Spot::Line(1);
             view.left = 0;
         }
         let follow = follow && !stop_follow;
         if follow {
-            back = 0;
+            spot = Spot::End(0);
         }
         if paused || follow {
             self.job = None;
             self.waiting = false;
         }
-        let (page, lines, tail_preview) =
-            self.locate(&mut view, seek_to, &mut back, follow, paused, cancel)?;
+        let (page, lines) = self.locate(&mut view, &mut spot, follow, paused, cancel)?;
         let src = &self.source;
         // From here on the reader is told when the file changes.
         src.allow_growth(follow);
@@ -359,12 +369,13 @@ impl Document {
                 self.progress.saturating_mul(100) / src.bytes().max(1)
             )
         };
-        let fraction = if follow {
-            1.
-        } else if let Some(n) = total {
-            (view.top - 1) as f32 / n.saturating_sub(view.rows as u64).max(1) as f32
-        } else {
-            seek_to.unwrap_or(0.)
+        let fraction = match spot {
+            Spot::End(_) => 1.,
+            Spot::Part(p) => p,
+            // The scrollbar stays put while only the count is known.
+            Spot::Line(top) => lines.map_or(0., |n| {
+                (top - 1) as f32 / n.saturating_sub(view.rows as u64).max(1) as f32
+            }),
         };
         let size = if src.bytes() < 1024 {
             format!("{} B", src.bytes())
@@ -385,9 +396,7 @@ impl Document {
             .unwrap_or(src.encoding());
         Ok(Frame {
             page,
-            top: view.top,
-            tail_preview,
-            back,
+            spot,
             left: view.left,
             total,
             progress,
@@ -439,10 +448,10 @@ mod tests {
             width: 10,
         };
         let flag = AtomicBool::new(false);
-        let end = doc.frame(view, None, 0, false, false, &flag).unwrap();
+        let end = doc.frame(view, Spot::Line(1), false, false, &flag).unwrap();
         assert_eq!(end.position(view), "行 1   欄 91   水平 100.0%");
         assert_eq!(end.fraction, 0.);
-        let paused = doc.frame(view, None, 0, false, true, &flag).unwrap();
+        let paused = doc.frame(view, Spot::Line(1), false, true, &flag).unwrap();
         assert!(!paused.indexing);
         assert_eq!(paused.page.rows, ["AAAAAAAAAA"]);
         drop(doc);
@@ -486,16 +495,18 @@ mod tests {
         let (tx, _) = std::sync::mpsc::sync_channel(1);
         let mut doc = Document::open(&path, None, tx).unwrap();
         let view = Viewport {
-            top: 800_000,
+            top: 1,
             rows: 2,
             width: 20,
             left: 0,
         };
         let cancel = AtomicBool::new(false);
-        let frame = doc.frame(view, None, 0, true, false, &cancel).unwrap();
+        let frame = doc
+            .frame(view, Spot::Line(800_000), true, false, &cancel)
+            .unwrap();
         assert_eq!(frame.mode, "二進位");
-        assert!(!frame.log && !frame.following && !frame.indexing && !frame.tail_preview);
-        assert_eq!(frame.top, 1);
+        assert!(!frame.log && !frame.following && !frame.indexing);
+        assert_eq!(frame.spot, Spot::Line(1));
         assert_eq!(frame.page.rows, ["a␀b", "second"]);
         assert!(frame.progress.contains("停止跟隨"));
         drop(doc);
@@ -516,7 +527,9 @@ mod tests {
         };
         let busy = doc.source.start_index().unwrap();
         let cancel = AtomicBool::new(false);
-        let page = doc.frame(view, None, 0, false, false, &cancel).unwrap();
+        let page = doc
+            .frame(view, Spot::Line(1), false, false, &cancel)
+            .unwrap();
         assert_eq!(page.page.rows, ["one", "two"]);
         assert!(page.indexing);
         drop(busy);
@@ -532,8 +545,8 @@ mod tests {
     fn unindexed_scrolling_stops_at_the_last_full_screen() {
         let path = std::env::temp_dir().join(format!("stratapad-end-{}.log", std::process::id()));
         let cancel = AtomicBool::new(false);
-        let view = |top| Viewport {
-            top,
+        let view = Viewport {
+            top: 1,
             rows: 3,
             width: 20,
             left: 0,
@@ -545,20 +558,22 @@ mod tests {
             let mut doc = Document::open(&path, None, tx).unwrap();
             for top in [9, 11, 800_000] {
                 let end = doc
-                    .frame(view(top), None, 0, false, paused, &cancel)
+                    .frame(view, Spot::Line(top), false, paused, &cancel)
                     .unwrap();
-                assert_eq!((end.top, end.page.rows), (8, rows(8..=10)));
+                assert_eq!((end.spot, end.page.rows), (Spot::Line(8), rows(8..=10)));
             }
-            let near = doc.frame(view(6), None, 0, false, paused, &cancel).unwrap();
-            assert_eq!((near.top, near.page.rows), (6, rows(6..=8)));
+            let near = doc
+                .frame(view, Spot::Line(6), false, paused, &cancel)
+                .unwrap();
+            assert_eq!((near.spot, near.page.rows), (Spot::Line(6), rows(6..=8)));
         }
         let (tx, _) = std::sync::mpsc::sync_channel(1);
         fs::write(&path, "a\0\n2\n3\n4\n5\n6\n7\n8\n9\n10").unwrap();
         let mut doc = Document::open(&path, None, tx).unwrap();
         let mid = doc
-            .frame(view(1), Some(0.5), 0, false, false, &cancel)
+            .frame(view, Spot::Part(0.5), false, false, &cancel)
             .unwrap();
-        assert_eq!((mid.top, mid.page.rows), (5, rows(5..=7)));
+        assert_eq!((mid.spot, mid.page.rows), (Spot::Line(5), rows(5..=7)));
         assert_eq!(mid.total, Some(10));
         assert_eq!(mid.progress, "未建文字索引");
         drop(doc);
@@ -569,8 +584,8 @@ mod tests {
     fn rows_below_a_huge_row_stay_reachable() {
         let path = std::env::temp_dir().join(format!("stratapad-huge-{}.log", std::process::id()));
         let cancel = AtomicBool::new(false);
-        let view = |top| Viewport {
-            top,
+        let view = Viewport {
+            top: 1,
             rows: 20,
             width: 20,
             left: 0,
@@ -587,18 +602,22 @@ mod tests {
             let mut doc = Document::open(&path, None, tx).unwrap();
             let show = |doc: &mut Document, top| {
                 let f = doc
-                    .frame(view(top), None, 0, false, paused, &cancel)
+                    .frame(view, Spot::Line(top), false, paused, &cancel)
                     .unwrap();
-                (f.top, f.page.rows.len(), f.page.rows.last().cloned())
+                (f.spot, f.page.rows.len(), f.page.rows.last().cloned())
             };
             // The first page appears without reading past the huge row, and
             // the rest follows without any input.
             assert_eq!(show(&mut doc, 1).1, 5);
             assert!(doc.advance().unwrap());
-            assert_eq!(show(&mut doc, 1), (1, 20, Some("20".into())));
+            assert_eq!(show(&mut doc, 1), (Spot::Line(1), 20, Some("20".into())));
             assert!(!doc.advance().unwrap());
             for top in [21, 31, 800_000, 21] {
-                assert_eq!(show(&mut doc, top), (21, 20, Some("40".into())), "{top}");
+                assert_eq!(
+                    show(&mut doc, top),
+                    (Spot::Line(21), 20, Some("40".into())),
+                    "{top}"
+                );
             }
         }
         fs::remove_file(path).unwrap();
@@ -608,8 +627,8 @@ mod tests {
     fn following_decodes_late_legacy_text_and_survives_appends() {
         let path = std::env::temp_dir().join(format!("stratapad-late-{}.log", std::process::id()));
         let cancel = AtomicBool::new(false);
-        let view = |top| Viewport {
-            top,
+        let view = Viewport {
+            top: 1,
             rows: 2,
             width: 20,
             left: 0,
@@ -621,11 +640,13 @@ mod tests {
         let (tx, _) = std::sync::mpsc::sync_channel(1);
         let mut doc = Document::open(&path, None, tx).unwrap();
         let expected = (vec!["測試站".to_owned(), "晶圓".to_owned()], "Big5");
-        let tail = doc.frame(view(1), None, 0, true, false, &cancel).unwrap();
+        let tail = doc
+            .frame(view, Spot::Line(1), true, false, &cancel)
+            .unwrap();
         assert_eq!((tail.page.rows, tail.encoding), expected);
         // Cancelled indexing leaves the same guess to each page.
         let page = doc
-            .frame(view(20_001), None, 0, false, true, &cancel)
+            .frame(view, Spot::Line(20_001), false, true, &cancel)
             .unwrap();
         assert_eq!((page.page.rows, page.encoding), expected);
         // The writer never waits for the reader.
@@ -635,13 +656,16 @@ mod tests {
             .unwrap()
             .write_all(b"\nmore")
             .unwrap();
-        let tail = doc.frame(view(1), None, 0, true, false, &cancel).unwrap();
+        let tail = doc
+            .frame(view, Spot::Line(1), true, false, &cancel)
+            .unwrap();
         assert_eq!((tail.page.rows, tail.encoding), expected);
-        doc.frame(view(1), None, 0, false, true, &cancel).unwrap();
-        let strict = doc.frame(view(1), None, 0, false, true, &cancel);
+        doc.frame(view, Spot::Line(1), false, true, &cancel)
+            .unwrap();
+        let strict = doc.frame(view, Spot::Line(1), false, true, &cancel);
         assert_eq!(strict.err().unwrap().kind(), io::ErrorKind::InvalidData);
         fs::write(&path, b"short").unwrap();
-        let short = doc.frame(view(1), None, 0, true, false, &cancel);
+        let short = doc.frame(view, Spot::Line(1), true, false, &cancel);
         assert_eq!(short.err().unwrap().kind(), io::ErrorKind::InvalidData);
         drop(doc);
         fs::remove_file(path).unwrap();
@@ -661,9 +685,11 @@ mod tests {
             left: 0,
         };
         let cancel = AtomicBool::new(false);
-        let first = doc.frame(view, None, 0, false, true, &cancel).unwrap();
+        let first = doc
+            .frame(view, Spot::Line(1), false, true, &cancel)
+            .unwrap();
         assert_eq!(first.page.rows, ["one", "two"]);
-        let next = doc.frame(view, None, 0, false, true, &cancel);
+        let next = doc.frame(view, Spot::Line(1), false, true, &cancel);
         assert_eq!(next.err().unwrap().kind(), io::ErrorKind::InvalidData);
         drop(doc);
         fs::remove_file(path).unwrap();
@@ -701,9 +727,9 @@ mod tests {
         };
         let cancel = AtomicBool::new(false);
         let first = doc
-            .frame(view, Some(1.), 500, false, true, &cancel)
+            .frame(view, Spot::End(500), false, true, &cancel)
             .unwrap();
-        assert_eq!((first.top, first.back), (1, 2));
+        assert_eq!(first.spot, Spot::Line(1));
         drop(doc);
         fs::remove_file(path).unwrap();
     }
@@ -721,49 +747,48 @@ mod tests {
             .unwrap();
         let (tx, _) = std::sync::mpsc::sync_channel(1);
         let mut doc = Document::open(&path, None, tx).unwrap();
-        let old_position = Viewport {
-            top: 800_000,
+        let view = Viewport {
+            top: 1,
             rows: 2,
             width: 20,
             left: 0,
         };
         let cancel = AtomicBool::new(false);
         let tail = doc
-            .frame(old_position, None, 0, true, false, &cancel)
+            .frame(view, Spot::Line(800_000), true, false, &cancel)
             .unwrap();
         assert_eq!(tail.page.rows, ["second", "third"]);
         let preview = doc
-            .frame(old_position, Some(1.), 0, false, false, &cancel)
+            .frame(view, Spot::End(0), false, false, &cancel)
             .unwrap();
         assert_eq!(preview.page.rows, tail.page.rows);
         assert!(preview.indexing);
-        assert_eq!(preview.position(old_position), "檔尾");
-        assert!(preview.tail_preview);
+        assert_eq!(preview.position(view), "檔尾");
+        assert_eq!(preview.spot, Spot::End(0));
         assert_eq!(preview.fraction, 1.);
         let up = doc
-            .frame(old_position, Some(1.), 9, false, false, &cancel)
+            .frame(view, Spot::End(9), false, false, &cancel)
             .unwrap();
         assert_eq!(up.page.rows, ["first", "second"]);
         let up_rows = up.page.rows.clone();
         assert_eq!(
-            (up.back, up.position(old_position)),
-            (1, "檔尾前 1 行".into())
+            (up.spot, up.position(view)),
+            (Spot::End(1), "檔尾前 1 行".into())
         );
         while !doc.job.as_ref().unwrap().is_finished() {
             std::thread::yield_now();
         }
         doc.advance().unwrap();
         let indexed = doc
-            .frame(old_position, Some(1.), 0, false, false, &cancel)
+            .frame(view, Spot::End(0), false, false, &cancel)
             .unwrap();
         assert_eq!(indexed.page.rows, tail.page.rows);
-        assert_eq!(indexed.top, 2);
-        assert!(!indexed.tail_preview);
+        assert_eq!(indexed.spot, Spot::Line(2));
         assert_eq!(indexed.total, Some(3));
         let up = doc
-            .frame(old_position, Some(1.), 1, false, false, &cancel)
+            .frame(view, Spot::End(1), false, false, &cancel)
             .unwrap();
-        assert_eq!((up.top, up.page.rows), (1, up_rows));
+        assert_eq!((up.spot, up.page.rows), (Spot::Line(1), up_rows));
         drop(doc);
         fs::remove_file(path).unwrap();
     }
@@ -785,21 +810,21 @@ mod tests {
             width: 20,
             left: 0,
         };
-        let first = doc.frame(view, None, 0, false, false, &flag).unwrap();
+        let first = doc.frame(view, Spot::Line(1), false, false, &flag).unwrap();
         assert!(first.indexing);
         assert_eq!(first.page.rows, ["one", "two"]);
         while !doc.job.as_ref().unwrap().is_finished() {
             std::thread::yield_now();
         }
         doc.advance().unwrap();
-        let last = doc.frame(view, Some(1.), 0, false, false, &flag).unwrap();
-        assert_eq!(last.top, 2);
+        let last = doc.frame(view, Spot::End(0), false, false, &flag).unwrap();
+        assert_eq!(last.spot, Spot::Line(2));
         assert_eq!(last.total, Some(3));
         assert_eq!(last.page.rows, ["two", "three"]);
         fs::write(&path, b"one\ntwo\nthree\nfour").unwrap();
         assert!(doc.changed(&path, true));
         doc = Document::open(&path, None, tx).unwrap();
-        let tail = doc.frame(view, None, 0, true, false, &flag).unwrap();
+        let tail = doc.frame(view, Spot::Line(1), true, false, &flag).unwrap();
         assert!(!tail.indexing);
         assert_eq!(tail.page.rows, ["three", "four"]);
         drop(doc);
