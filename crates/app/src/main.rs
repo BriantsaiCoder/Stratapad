@@ -43,6 +43,10 @@ struct Request {
     follow: bool,
     paused: bool,
     seek: Option<f32>,
+    // Lines above the end while the total is still unknown.
+    back: u64,
+    // No page of the current path has been shown yet.
+    fresh: bool,
     delta: i32,
     entered: Instant,
     sent: Instant,
@@ -63,6 +67,8 @@ impl Request {
             follow: false,
             paused: false,
             seek: None,
+            back: 0,
+            fresh: false,
             delta: 0,
             entered: start,
             sent: start,
@@ -78,15 +84,39 @@ impl Request {
             cancel: Arc::default(),
         }
     }
+    fn open(&mut self, path: PathBuf) {
+        self.path = Some(path);
+        self.encoding = None;
+        self.fresh = true;
+        self.follow = false;
+        self.view.top = 1;
+        self.view.left = 0;
+        self.seek = None;
+        self.reopen();
+    }
+    /// Read the same path again and stay where the reader was.
     fn reopen(&mut self) {
         self.generation += 1;
         self.paused = false;
         self.total = None;
         self.extent = 0;
-        self.follow = false;
-        self.view.top = 1;
-        self.view.left = 0;
-        self.seek = None;
+    }
+    fn scroll(&mut self, delta: i32) {
+        self.delta = self.delta.saturating_add(delta);
+        if self.seek == Some(1.) && self.total.is_none() {
+            self.back = self.back.saturating_add_signed(-i64::from(delta));
+        } else {
+            self.seek = None;
+            let top = self.view.top.saturating_add_signed(i64::from(delta));
+            self.view.top = top.max(1);
+        }
+    }
+    fn seek(&mut self, fraction: f32) {
+        self.seek = Some(fraction);
+        self.back = 0;
+        self.view.top = self
+            .total
+            .map_or(1, |total| viewer::seek(fraction, total, self.view.rows));
     }
     fn take_pending(&mut self) -> Option<Self> {
         if self.closed {
@@ -160,6 +190,11 @@ fn worker(
             if let Some(doc) = document.as_mut() {
                 if doc.changed(path, timed) {
                     if !follow {
+                        // Say it once. A dismissed message returns only when
+                        // the reader asks for content that is gone.
+                        if doc.reported && !manual {
+                            return Ok(None);
+                        }
                         return Err(io::ErrorKind::InvalidData.into());
                     }
                     document = None;
@@ -174,8 +209,15 @@ fn worker(
                 document = Some(Document::open(path, req.encoding.as_deref(), wake.clone())?);
             }
             let doc = document.as_mut().unwrap();
-            doc.frame(req.view, req.seek, follow, req.paused, &req.cancel)
-                .map(Some)
+            doc.frame(
+                req.view,
+                req.seek,
+                req.back,
+                follow,
+                req.paused,
+                &req.cancel,
+            )
+            .map(Some)
         };
         let result = match read() {
             Ok(None) => continue,
@@ -186,6 +228,9 @@ fn worker(
             Err(_) if req.cancel.load(Ordering::Relaxed) => continue,
             Err(e) => Err(e),
         };
+        if let (Err(e), Some(doc)) = (&result, &mut document) {
+            doc.reported |= e.kind() == io::ErrorKind::InvalidData;
+        }
         let finished = Instant::now();
         let ahead = (manual && result.is_ok() && !follow && !req.paused)
             .then(|| (req.cancel.clone(), req.sent));
@@ -214,6 +259,8 @@ fn worker(
             }
             match result {
                 Ok(frame) => {
+                    pending.fresh = false;
+                    pending.back = frame.back;
                     pending.follow = frame.following;
                     pending.view.top = frame.top;
                     pending.view.left = frame.left;
@@ -249,8 +296,18 @@ fn worker(
                         ui.invoke_close_window();
                         return;
                     }
+                    if req.fresh {
+                        // Never leave another file's text under the new error.
+                        let rows = clear(&ui, &req);
+                        if let Some(painter) = &painter {
+                            painter.submit(text::Job {
+                                rows: Some(rows),
+                                ..text_job(&ui)
+                            });
+                        }
+                    }
                     ui.set_read_error(platform::read_error(&e).into());
-                    ui.set_progress("畫面未更新".into());
+                    ui.set_progress(if req.fresh { "" } else { "畫面未更新" }.into());
                     ui.set_indexing(false);
                 }
             }
@@ -296,9 +353,7 @@ fn text_job(ui: &Pad) -> text::Job {
 }
 
 fn display(ui: &Pad, req: &Request, frame: Frame) -> Vec<text::Row> {
-    let path = req.path.as_ref().unwrap();
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    ui.set_label(name.as_ref().into());
+    show_name(ui, req);
     ui.set_read_error(SharedString::default());
     ui.set_indexing(frame.indexing);
     ui.set_paused(req.paused && frame.total.is_none() && !frame.following);
@@ -326,14 +381,38 @@ fn display(ui: &Pad, req: &Request, frame: Frame) -> Vec<text::Row> {
             }
         })
         .collect();
+    show_rows(ui, &numbers, &frame.page.rows, req.delta);
+    numbers.into_iter().zip(frame.page.rows).collect()
+}
+
+fn show_name(ui: &Pad, req: &Request) {
+    let path = req.path.as_ref().unwrap();
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    ui.set_label(name.as_ref().into());
+}
+
+fn clear(ui: &Pad, req: &Request) -> Vec<text::Row> {
+    show_name(ui, req);
+    ui.set_paused(false);
+    ui.set_following(false);
+    ui.set_log(false);
+    ui.set_fraction(0.);
+    ui.set_horizontal(false);
+    ui.set_status(SharedString::default());
+    ui.set_position(SharedString::default());
+    show_rows(ui, &[], &[], 0);
+    Vec::new()
+}
+
+fn show_rows(ui: &Pad, numbers: &[String], lines: &[String], delta: i32) {
     let mut first = ui.get_first() as usize;
     for (mut model, rows, number) in [
-        (ui.get_numbers(), &numbers, true),
-        (ui.get_lines(), &frame.page.rows, false),
+        (ui.get_numbers(), numbers, true),
+        (ui.get_lines(), lines, false),
     ] {
         let replace = model.row_count() != rows.len();
         let mut start = first;
-        refresh(&mut model, &mut start, rows, req.delta);
+        refresh(&mut model, &mut start, rows, delta);
         if replace {
             if number {
                 ui.set_numbers(model);
@@ -347,7 +426,6 @@ fn display(ui: &Pad, req: &Request, frame: Frame) -> Vec<text::Row> {
     }
     ui.set_first(first as i32);
     ui.window().with_winit_window(|win| win.request_redraw());
-    numbers.into_iter().zip(frame.page.rows).collect()
 }
 
 fn arm_exit_deadline(limit: std::time::Duration) {
@@ -365,8 +443,9 @@ fn join_worker(
     probe: bool,
     grace: std::time::Duration,
 ) -> Result<(), &'static str> {
-    // The benchmark already has a deadline covering the whole process.
-    if !probe && !thread.is_finished() {
+    // The benchmark already has a deadline covering the whole process. Here it
+    // also covers the text surface, which is released after this returns.
+    if !probe {
         arm_exit_deadline(grace);
     }
     thread.join().map_err(|_| "file worker panicked")
@@ -541,9 +620,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         req.view.width = ui.get_cols().clamp(1, 2048) as usize;
         match action {
             Action::Open(path) => {
-                req.path = Some(std::path::absolute(&path).unwrap_or(path));
-                req.encoding = None;
-                req.reopen();
+                req.open(std::path::absolute(&path).unwrap_or(path));
             }
             Action::Reload(label) => {
                 if !label.is_empty() {
@@ -555,9 +632,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if req.follow {
                     return false;
                 }
-                req.seek = None;
-                req.delta = req.delta.saturating_add(delta);
-                req.view.top = req.view.top.saturating_add_signed(i64::from(delta)).max(1);
+                req.scroll(delta);
             }
             Action::Move(_) => {}
             Action::Pan(delta) => {
@@ -570,10 +645,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Action::Seek(p) => {
                 req.follow = false;
                 req.paused = false;
-                req.seek = Some(p);
-                req.view.top = req
-                    .total
-                    .map_or(1, |total| viewer::seek(p, total, req.view.rows));
+                req.seek(p);
             }
             Action::Across(p) => {
                 req.view.left = (req.extent as f64 * f64::from(p.clamp(0., 1.))).round() as usize
@@ -591,7 +663,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Action::Follow => {
                 req.follow = !req.follow;
                 req.paused = false;
-                req.seek = (!req.follow).then_some(1.);
+                req.seek(1.);
+                if req.follow {
+                    // A binary replacement ends following at its first page.
+                    req.seek = None;
+                }
                 req.view.left = 0;
             }
             Action::Pause => {
@@ -855,10 +931,15 @@ mod tests {
             }
             // Model blocking I/O after the event loop has stopped.
             let worker = thread::spawn(|| thread::sleep(Duration::from_secs(2)));
+            if mode == "surface" {
+                // The file worker is done, but the text surface is stuck.
+                join_worker(thread::spawn(|| ()), probe, limit).unwrap();
+                thread::sleep(Duration::from_secs(2));
+            }
             join_worker(worker, probe, limit).unwrap();
             std::process::exit(99);
         }
-        for mode in ["ordinary", "bench"] {
+        for mode in ["ordinary", "bench", "surface"] {
             let output = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
@@ -880,11 +961,29 @@ mod tests {
         req.seek = Some(1.);
         req.view.top = 501;
         req.view.left = 42;
+        let state = |req: &Request| (req.follow, req.seek, req.view.top, req.view.left);
         req.reopen();
-        assert_eq!(
-            (req.follow, req.seek, req.view.top, req.view.left),
-            (false, None, 1, 0)
-        );
+        assert_eq!(state(&req), (true, Some(1.), 501, 42), "reload stays put");
+        req.open("next.log".into());
+        assert_eq!(state(&req), (false, None, 1, 0));
+    }
+
+    #[test]
+    fn scrolling_from_an_unnumbered_end_moves_relative_to_the_end() {
+        let mut req = Request::initial(Instant::now());
+        req.seek(1.);
+        req.scroll(-3);
+        req.scroll(-3);
+        req.scroll(1);
+        assert_eq!((req.seek, req.back), (Some(1.), 5));
+        req.scroll(9);
+        assert_eq!(req.back, 0);
+        // The line total arrived, so ordinary line numbers take over.
+        req.total = Some(100);
+        req.view.rows = 10;
+        req.seek(1.);
+        req.scroll(-3);
+        assert_eq!((req.seek, req.view.top), (None, 88));
     }
 
     #[test]

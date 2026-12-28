@@ -259,7 +259,12 @@ pub fn pick(_: &slint::Window) -> Result<Option<std::path::PathBuf>, ()> {
         .output()
         .map_err(|_| ())?;
     if !output.status.success() {
-        return Ok(None);
+        // AppleScript reports a user cancellation as error -128.
+        return if String::from_utf8_lossy(&output.stderr).contains("(-128)") {
+            Ok(None)
+        } else {
+            Err(())
+        };
     }
     let mut path = output.stdout;
     if path.last() == Some(&b'\n') {
