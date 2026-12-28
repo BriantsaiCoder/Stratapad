@@ -46,11 +46,30 @@ pub struct FileSource {
     protected: bool,
 }
 
-fn detect(bytes: &[u8], eof: bool) -> &'static Encoding {
-    if std::str::from_utf8(bytes)
-        .err()
-        .is_none_or(|err| !eof && err.error_len().is_none())
-    {
+/// Each multibyte UTF-8 character has exactly one byte in this range.
+fn multibyte(valid: &[u8]) -> usize {
+    valid.iter().filter(|&&b| b >= 0xc0).count()
+}
+
+/// `seen` counts valid multibyte characters already read before `bytes`.
+fn detect(bytes: &[u8], eof: bool, seen: usize) -> &'static Encoding {
+    let (mut good, mut bad) = (seen, 0);
+    let mut rest = bytes;
+    while let Err(err) = std::str::from_utf8(rest) {
+        good += multibyte(&rest[..err.valid_up_to()]);
+        let Some(len) = err.error_len() else {
+            // A writer can stop inside its last character.
+            bad += usize::from(eof && good == 0);
+            rest = &[];
+            break;
+        };
+        bad += 1;
+        rest = &rest[err.valid_up_to() + len..];
+    }
+    good += multibyte(rest);
+    // Text in a legacy encoding rarely forms valid UTF-8 sequences, so a few
+    // damaged bytes must not change how the rest of the file is read.
+    if bad == 0 || good > 4 * bad {
         return UTF_8;
     }
     let mut detector = EncodingDetector::new(Iso2022JpDetection::Deny);
@@ -377,6 +396,7 @@ impl FileSource {
         let mut lines = 1u64;
         let mut counts = [0u64; 3];
         let mut encoding = self.encoding;
+        let mut seen = 0;
         let mut last = start;
         let mut spans = Vec::new();
         let mut max_row_bytes = 0;
@@ -397,6 +417,10 @@ impl FileSource {
                 }
                 if !self.explicit && self.bom == 0 && encoding == UTF_8 {
                     let valid = Encoding::utf8_valid_up_to(data);
+                    // Enough evidence to outweigh any single damaged sample.
+                    if seen <= 4 * SAMPLE {
+                        seen += multibyte(&data[..valid]);
+                    }
                     if valid < data.len() {
                         // Reread up to three trailing bytes with the next block.
                         let pos = at + valid as u64;
@@ -405,7 +429,8 @@ impl FileSource {
                         }
                         let mut sample = vec![0; (self.bytes - pos).min(SAMPLE as u64) as usize];
                         self.read_block(pos, &mut sample, cancel)?;
-                        encoding = detect(&sample, pos + sample.len() as u64 == self.bytes);
+                        let eof = pos + sample.len() as u64 == self.bytes;
+                        encoding = detect(&sample, eof, seen);
                     }
                 }
                 Ok(data.len())
@@ -455,6 +480,24 @@ impl FileSource {
             lines,
             eol,
         })
+    }
+
+    /// Count lines without keeping positions, for files that have no text index.
+    pub fn count_lines(&self, cancel: &AtomicBool) -> io::Result<u64> {
+        let mut lines = 1;
+        self.scan(
+            self.bom as u64,
+            BLOCK,
+            cancel,
+            None,
+            |_, data| Ok(data.len()),
+            |_, _| {
+                lines += 1;
+                true
+            },
+        )?;
+        self.check()?;
+        Ok(lines)
     }
 
     // A pending CR is paired only with an immediately adjacent LF, even
@@ -592,7 +635,7 @@ impl FileSource {
         })?;
         let eof = metadata.len() == bytes.len() as u64;
         let (encoding, bom) = Encoding::for_bom(&bytes)
-            .unwrap_or_else(|| (selected.unwrap_or_else(|| detect(&bytes, eof)), 0));
+            .unwrap_or_else(|| (selected.unwrap_or_else(|| detect(&bytes, eof, 0)), 0));
         if selected.is_some_and(|e| e != encoding) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -629,10 +672,7 @@ impl FileSource {
         let doc = Arc::new(Self {
             #[cfg(test)]
             reads: std::sync::atomic::AtomicUsize::new(0),
-            #[cfg(windows)]
             drive: crate::file_source::drive_hint(path),
-            #[cfg(not(windows))]
-            drive: Drive::Unknown,
             first_eol: preview
                 .find(['\r', '\n'])
                 .and_then(|at| match &preview.as_bytes()[at..] {
@@ -1050,6 +1090,54 @@ mod tests {
     }
 
     #[test]
+    fn isolated_damage_keeps_utf8_but_not_over_real_big5() {
+        let line = "這是一份測試紀錄\n".as_bytes();
+        let mut cut = line.repeat(3);
+        cut.truncate(cut.len() - 2);
+        let mut late = b"plain ascii\n".repeat(SAMPLE / 8);
+        late.extend_from_slice(&line.repeat(3));
+        let mut damaged = [line, b"\xff\n", line].concat();
+        let short = damaged.clone();
+        damaged.splice(0..0, late.iter().copied());
+        late.truncate(late.len() - 2);
+        for data in [&short, &cut, &late, &damaged] {
+            sample(data, |p| {
+                let doc = FileSource::open(p).unwrap();
+                assert_eq!(doc.encoding(), UTF_8);
+                let idx = doc.start_index().unwrap().finish(&doc).unwrap();
+                assert_eq!(idx.encoding, UTF_8);
+            });
+        }
+        let (big5, _, _) = encoding_rs::BIG5.encode("這是一份測試紀錄\n");
+        let mut data = b"plain ascii\n".repeat(SAMPLE / 8);
+        data.extend_from_slice(&big5);
+        sample(&data, |p| {
+            let doc = FileSource::open(p).unwrap();
+            let idx = doc.start_index().unwrap().finish(&doc).unwrap();
+            assert_eq!(idx.encoding, encoding_rs::BIG5);
+        });
+    }
+
+    #[test]
+    fn binary_first_page_does_not_read_a_huge_row_to_its_end() {
+        let mut data = vec![0; 8 * BLOCK];
+        data.extend_from_slice(b"\nend");
+        sample(&data, |p| {
+            let doc = FileSource::open(p).unwrap();
+            doc.reads.store(0, Ordering::Relaxed);
+            let view = Viewport {
+                top: 1,
+                left: 0,
+                rows: 20,
+                width: 80,
+            };
+            let page = doc.page(None, view, &AtomicBool::new(false)).unwrap();
+            assert_eq!(page.rows, ["␀".repeat(80)]);
+            assert!(doc.reads.load(Ordering::Relaxed) <= 2 * BLOCK / SAMPLE);
+        });
+    }
+
+    #[test]
     fn explicit_encoding_survives_index_and_validates_bom() {
         sample(&[0xa4, 0xa4, b'\n'], |p| {
             let doc = FileSource::open_as(p, "UTF-8").unwrap();
@@ -1164,18 +1252,33 @@ mod tests {
                 };
                 let flag = AtomicBool::new(false);
                 let doc = FileSource::open(path).unwrap();
-                assert_eq!(doc.tail(view, &flag).unwrap().rows, ["xxxx", "fina", ""]);
                 assert_eq!(
-                    doc.tail(Viewport { rows: 2, ..view }, &flag).unwrap().rows,
+                    doc.tail(view, 0, &flag).unwrap().0.rows,
+                    ["xxxx", "fina", ""]
+                );
+                assert_eq!(
+                    doc.tail(Viewport { rows: 2, ..view }, 0, &flag)
+                        .unwrap()
+                        .0
+                        .rows,
                     ["fina", ""]
                 );
+                for (back, expected) in [(1, 1), (9, 2)] {
+                    let (page, back) = doc.tail(Viewport { rows: 2, ..view }, back, &flag).unwrap();
+                    let rows = [["xxxx", "fina"], ["befo", "xxxx"]];
+                    assert_eq!(
+                        (back, page.rows),
+                        (expected, rows[back as usize - 1].map(String::from).to_vec())
+                    );
+                }
                 fs::write(path, b"new\nend").unwrap();
-                assert!(doc.tail(view, &flag).is_err());
+                assert!(doc.tail(view, 0, &flag).is_err());
                 assert_eq!(
                     FileSource::open(path)
                         .unwrap()
-                        .tail(view, &flag)
+                        .tail(view, 0, &flag)
                         .unwrap()
+                        .0
                         .rows,
                     ["new", "end"]
                 );

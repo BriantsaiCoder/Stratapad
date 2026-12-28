@@ -320,8 +320,9 @@ impl Page {
 }
 
 impl FileSource {
-    /// Find the last screen without building an index for each append.
-    pub fn tail(&self, view: Viewport, cancel: &AtomicBool) -> io::Result<Page> {
+    /// Find the screen that ends `back` lines before the end, without an index.
+    /// Return that distance too, because the start of the file can limit it.
+    pub fn tail(&self, view: Viewport, back: u64, cancel: &AtomicBool) -> io::Result<(Page, u64)> {
         if !(1..=512).contains(&view.rows) || view.width > 2048 {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -329,9 +330,10 @@ impl FileSource {
         let start = self.bom as u64;
         let mut end = self.bytes - (self.bytes - start) % unit;
         let mut buf = vec![0; SAMPLE];
+        let need = usize::try_from(back).map_or(usize::MAX, |n| n.saturating_add(view.rows));
         let mut starts = Vec::with_capacity(view.rows);
         let mut lf = false;
-        while end > start && starts.len() < view.rows {
+        while end > start && starts.len() < need {
             let size = (end - start).min(SAMPLE as u64) as usize;
             end -= size as u64;
             self.read_block(end, &mut buf[..size], cancel)?;
@@ -345,28 +347,29 @@ impl FileSource {
                 };
                 if ch == 10 || (ch == 13 && !lf) {
                     starts.push(end + pos as u64 + unit);
-                    if starts.len() == view.rows {
+                    if starts.len() == need {
                         break;
                     }
                 }
                 lf = ch == 10;
             }
         }
-        if starts.len() < view.rows {
+        if starts.len() < need {
             starts.push(start);
         }
+        let back = starts.len().saturating_sub(view.rows) as u64;
         let first = *starts.last().unwrap();
         if self.bytes - first < SAMPLE as u64 {
-            return self.read_page(first, None, view, cancel, &[]);
+            return Ok((self.read_page(first, None, view, cancel, &[])?, back));
         }
         // Long rows may exceed the unindexed preview. Skip to each known start.
         let mut page = Page::default();
-        for at in starts.into_iter().rev() {
+        for at in starts.into_iter().rev().take(view.rows) {
             let line = self.read_page(at, None, Viewport { rows: 1, ..view }, cancel, &[])?;
             page.columns = page.columns.max(line.columns);
             page.rows.extend(line.rows);
         }
-        Ok(page)
+        Ok((page, back))
     }
 
     /// Read just the visible rows. Use the same path before and after indexing.
@@ -402,6 +405,7 @@ impl FileSource {
         prefix: &[u8],
     ) -> io::Result<Page> {
         let mut page = Page::default();
+        let first = at;
         let encoding = index.map_or(self.encoding, |i| i.encoding);
         let mut buf = vec![0; (self.bytes - at).min((SAMPLE + 4) as u64) as usize];
         let mut text = String::new();
@@ -513,8 +517,11 @@ impl FileSource {
                 if eof {
                     return Ok(page);
                 }
-                // Limit unindexed preview reads on a single enormous line.
-                if col >= view.left.saturating_add(view.width) && index.is_none() && !self.binary()
+                // Limit unindexed reads on an enormous line. Binary files stay
+                // unindexed, so look further there for the rows below it.
+                if col >= view.left.saturating_add(view.width)
+                    && index.is_none()
+                    && (!self.binary() || at - first >= BLOCK as u64)
                 {
                     return Ok(page);
                 }
