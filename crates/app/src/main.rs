@@ -28,7 +28,7 @@ fn input_preview(
 use platform::text;
 use std::{
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
 use stratapad_core::{RunKind, Viewport};
@@ -52,6 +52,8 @@ struct Request {
     shown: Place,
     // No page of the current path has been shown yet.
     fresh: bool,
+    // No page of the current open has reached the screen yet.
+    unseen: bool,
     // The banner reports a failed read, not a mistake in the input.
     failed: bool,
     delta: i32,
@@ -77,6 +79,7 @@ impl Request {
             back: 0,
             shown: (1, 0, 0, None),
             fresh: false,
+            unseen: false,
             failed: false,
             delta: 0,
             entered: start,
@@ -115,6 +118,7 @@ impl Request {
     /// Read the same path again and stay where the reader was.
     fn reopen(&mut self) {
         self.generation += 1;
+        self.unseen = true;
         self.paused = false;
         self.total = None;
         self.extent = 0;
@@ -166,6 +170,38 @@ fn outdated(e: &io::Error) -> bool {
     )
 }
 
+/// Whether a page has to be read. `renew` opens a changed file again instead of
+/// reporting it: following wants the new content, and a page that has not
+/// reached the screen would be lost under the message.
+fn ready(
+    document: &mut Option<Document>,
+    path: &Path,
+    timed: bool,
+    manual: bool,
+    renew: bool,
+) -> io::Result<bool> {
+    let Some(doc) = document else {
+        return Ok(true);
+    };
+    let changed = doc.changed(path, timed);
+    let progress = if changed {
+        Err(io::ErrorKind::InvalidData.into())
+    } else {
+        doc.advance()
+    };
+    match progress {
+        Ok(progress) => Ok(manual || progress),
+        Err(e) if renew && outdated(&e) => {
+            *document = None;
+            Ok(true)
+        }
+        // Say it once. A dismissed message returns only when the reader asks
+        // for content that is gone.
+        Err(_) if changed && doc.reported && !manual => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 fn worker(
     window: slint::Weak<Pad>,
     requests: Arc<Mutex<Request>>,
@@ -213,23 +249,10 @@ fn worker(
         }
         let started = received.max(req.sent);
         let mut read = || -> io::Result<Option<Frame>> {
-            if let Some(doc) = document.as_mut() {
-                if doc.changed(path, timed) {
-                    if !follow {
-                        // Say it once. A dismissed message returns only when
-                        // the reader asks for content that is gone.
-                        if doc.reported && !manual {
-                            return Ok(None);
-                        }
-                        return Err(io::ErrorKind::InvalidData.into());
-                    }
-                    document = None;
-                } else {
-                    let progress = doc.advance()?;
-                    if !manual && (!progress || probe) {
-                        return Ok(None);
-                    }
-                }
+            if !ready(&mut document, path, timed, manual, follow || req.unseen)?
+                || probe && document.is_some() && !manual
+            {
+                return Ok(None);
             }
             if document.is_none() {
                 document = Some(Document::open(path, req.encoding.as_deref(), wake.clone())?);
@@ -292,6 +315,7 @@ fn worker(
             match result {
                 Ok(frame) => {
                     pending.fresh = false;
+                    pending.unseen = false;
                     pending.back = frame.back;
                     pending.follow = frame.following;
                     pending.view.top = frame.top;
@@ -1010,6 +1034,28 @@ mod tests {
         assert_eq!(state(&req), (false, None, 1, 0));
     }
 
+    #[test]
+    fn a_change_before_the_page_is_shown_reads_the_file_again() {
+        let path =
+            std::env::temp_dir().join(format!("stratapad-unseen-{}.log", std::process::id()));
+        std::fs::write(&path, "one\n").unwrap();
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let mut req = Request::initial(Instant::now());
+        req.open(path.clone());
+        assert!(req.unseen);
+        let mut document = Some(Document::open(&path, None, tx).unwrap());
+        std::fs::write(&path, "one\ntwo\n").unwrap();
+        // The page is on screen: keep it and tell the reader once.
+        let e = ready(&mut document, &path, true, false, false).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        document.as_mut().unwrap().reported = true;
+        assert!(!ready(&mut document, &path, true, false, false).unwrap());
+        assert!(ready(&mut document, &path, true, true, false).is_err());
+        // Nothing is on screen: the message would replace the pending page.
+        assert!(ready(&mut document, &path, true, false, req.unseen).unwrap());
+        assert!(document.is_none());
+        std::fs::remove_file(path).unwrap();
+    }
     #[test]
     fn a_failed_read_returns_to_the_page_on_screen() {
         let mut req = Request::initial(Instant::now());
