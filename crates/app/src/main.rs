@@ -1318,10 +1318,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     ui.show()?;
-    let weak = ui.as_weak();
-    platform::hold_sign_out(ui.window(), move || {
-        unsaved() || weak.upgrade().is_some_and(|ui| ui.get_saving())
-    });
     let dropped = move |path| {
         if !probe {
             request(After::Open(path));
@@ -1354,6 +1350,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             measure::select_monitor(&ui);
         }
         platform::fit_window(ui.window());
+        let saving = move || weak.upgrade().is_some_and(|ui| ui.get_saving());
+        platform::hold_sign_out(ui.window(), move || unsaved() || saving());
         if let Some(path) = path {
             submit(Action::Open(path));
         }
