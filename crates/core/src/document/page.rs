@@ -23,11 +23,29 @@ pub struct Page {
 /// What the caller already knows about the rows it wants.
 struct Scope<'a> {
     index: Option<&'a LineIndex>,
-    encoding: &'static Encoding,
     // Read past huge rows, up to this last line. None stops at the first one.
     fill: Option<u64>,
+    look: Look,
+}
+
+/// How to decode the rows of one screen that no index has settled yet.
+#[derive(Clone, Copy)]
+struct Look {
+    encoding: &'static Encoding,
     // Rows from here on may need another encoding than the first ones.
-    look: u64,
+    next: u64,
+    // Valid multibyte characters read so far. They outweigh a damaged sample.
+    seen: usize,
+}
+
+impl Look {
+    fn settled(encoding: &'static Encoding) -> Self {
+        Self {
+            encoding,
+            next: u64::MAX,
+            seen: 0,
+        }
+    }
 }
 
 const MARGIN: u64 = 24;
@@ -118,9 +136,8 @@ impl LineIndex {
     fn scope(&self) -> Scope<'_> {
         Scope {
             index: Some(self),
-            encoding: self.encoding,
             fill: None,
-            look: u64::MAX,
+            look: Look::settled(self.encoding),
         }
     }
 
@@ -409,25 +426,24 @@ impl FileSource {
         }
         let back = starts.len().saturating_sub(view.rows) as u64;
         let first = *starts.last().unwrap();
-        let mut encoding = index.map_or(self.encoding, |i| i.encoding);
+        let mut look = self.look(first);
         if index.is_none() {
-            let mut next = first;
             for &at in starts.iter().rev().take(view.rows) {
-                self.look_again(at, &mut next, &mut encoding, cancel)?;
+                self.look_again(at, &mut look, cancel)?;
             }
         }
+        let encoding = index.map_or(look.encoding, |i| i.encoding);
         let scope = Scope {
             index: None,
-            encoding,
             fill: None,
-            look: u64::MAX,
+            look: Look::settled(encoding),
         };
         if self.bytes - first < SAMPLE as u64 {
             return Ok((self.read_page(first, &scope, view, cancel, &[])?, back));
         }
         // Long rows may exceed the unindexed preview. Skip to each known start.
         let mut page = Page {
-            encoding: Some(scope.encoding),
+            encoding: Some(encoding),
             ..Page::default()
         };
         for at in starts.into_iter().rev().take(view.rows) {
@@ -487,42 +503,39 @@ impl FileSource {
         let at = self.advance(self.bom as u64, view.top - 1, cancel, None)?;
         let scope = Scope {
             index: None,
-            encoding: self.encoding,
             fill,
-            look: at,
+            look: self.look(at),
         };
         self.read_page(at, &scope, view, cancel, &[])
     }
 
-    /// One screen can span more than one sample. Look again at the first row
-    /// that starts past the middle of the last one.
-    fn look_again(
-        &self,
-        at: u64,
-        next: &mut u64,
-        encoding: &mut &'static Encoding,
-        cancel: &AtomicBool,
-    ) -> io::Result<()> {
-        if at >= *next && *encoding == UTF_8 {
-            *encoding = self.encoding_at(at, cancel)?;
-            *next = at + SAMPLE as u64 / 2;
+    fn look(&self, next: u64) -> Look {
+        Look {
+            encoding: self.encoding,
+            next,
+            seen: multibyte(self.preview.as_bytes()),
         }
-        Ok(())
     }
 
-    /// Opening sampled only the start, where a log is often plain ASCII. Look
+    /// One screen can span more than one sample. Look again at the first row
+    /// that starts past the middle of the last one.
+    ///
+    /// Opening sampled only the start, where a log is often plain ASCII, so look
     /// at the bytes around `at` before trusting that guess there.
-    fn encoding_at(&self, at: u64, cancel: &AtomicBool) -> io::Result<&'static Encoding> {
-        let start = self.bom as u64;
+    fn look_again(&self, at: u64, look: &mut Look, cancel: &AtomicBool) -> io::Result<()> {
+        if at < look.next || look.encoding != UTF_8 {
+            return Ok(());
+        }
+        look.next = at + SAMPLE as u64 / 2;
         // Bytes of a binary file are no evidence for any encoding.
         if self.explicit
             || self.binary()
             || self.bom > 0
             || self.encoding != UTF_8
-            || at == start
+            || at == self.bom as u64
             || self.bytes <= SAMPLE as u64
         {
-            return Ok(self.encoding);
+            return Ok(());
         }
         let from = at.min(self.bytes - SAMPLE as u64);
         let mut buf = vec![0; SAMPLE];
@@ -536,8 +549,9 @@ impl FileSource {
                 buf.iter().take(3).take_while(tail).count()
             })
         };
-        let seen = multibyte(self.preview.as_bytes());
-        Ok(detect(&buf[skip..], false, seen))
+        look.encoding = detect(&buf[skip..], false, look.seen);
+        look.seen += multibyte(&buf[skip..]);
+        Ok(())
     }
 
     fn read_page(
@@ -551,12 +565,11 @@ impl FileSource {
         let first = at;
         let Scope {
             index,
-            mut encoding,
             fill,
             mut look,
         } = *scope;
         let mut page = Page {
-            encoding: Some(encoding),
+            encoding: Some(look.encoding),
             ..Page::default()
         };
         let mut buf = vec![0; (self.bytes - at).min((SAMPLE + 4) as u64) as usize];
@@ -580,7 +593,8 @@ impl FileSource {
         let unit = if self.wide() { 2 } else { 1 };
         for row in 0..view.rows {
             let number = view.top + row as u64;
-            self.look_again(at, &mut look, &mut encoding, cancel)?;
+            self.look_again(at, &mut look, cancel)?;
+            let encoding = look.encoding;
             page.encoding = Some(encoding);
             let span = index.and_then(|i| {
                 i.spans

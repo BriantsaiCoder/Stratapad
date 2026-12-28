@@ -1158,6 +1158,41 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_character_late_on_a_long_screen_keeps_utf8() {
+        let mut data = "plain\n".repeat(20_000).into_bytes();
+        for n in 0..40 {
+            let text: &[u8] = match n {
+                0..5 => "測試站".as_bytes(),
+                35 => &"測".as_bytes()[..2],
+                _ => b"",
+            };
+            data.extend_from_slice(text);
+            data.resize(data.len() + 3000, b'a');
+            data.push(b'\n');
+        }
+        data.pop();
+        sample(&data, |path| {
+            let doc = FileSource::open(path).unwrap();
+            let flag = AtomicBool::new(false);
+            let view = Viewport {
+                top: 20_001,
+                left: 0,
+                rows: 40,
+                width: 40,
+            };
+            let index = doc.start_index().unwrap().finish(&doc).unwrap();
+            let want = doc.page(Some(&index), view, &flag).unwrap();
+            assert!(want.rows[0].starts_with("測試站"));
+            let tail = doc.tail(None, view, 0, &flag).unwrap().0;
+            let full = doc.full_page(view, Some(20_040), &flag).unwrap();
+            for page in [tail, full] {
+                assert_eq!(page.encoding, Some(UTF_8));
+                assert_eq!(page.rows, want.rows);
+            }
+        });
+    }
+
+    #[test]
     fn isolated_damage_keeps_utf8_but_not_over_real_big5() {
         let line = "這是一份測試紀錄\n".as_bytes();
         let mut cut = line.repeat(3);
