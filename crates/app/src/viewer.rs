@@ -1,4 +1,4 @@
-use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher, event::ModifyKind};
 use std::{
     path::Path,
     sync::{
@@ -39,7 +39,7 @@ impl Spot {
 struct Watch {
     watcher: Option<RecommendedWatcher>,
     dirty: Arc<AtomicBool>,
-    // Events were lost, so only the file itself can tell.
+    // Events were lost or may concern attributes, so only the file can tell.
     unsure: Arc<AtomicBool>,
 }
 
@@ -60,7 +60,10 @@ impl Watch {
                     {
                         return;
                     }
-                    flags.0.store(true, Ordering::Release);
+                    let renamed = matches!(e.kind, EventKind::Modify(ModifyKind::Name(_)));
+                    let unsure = e.kind.is_modify() && !renamed;
+                    let flag = if unsure { &flags.1 } else { &flags.0 };
+                    flag.store(true, Ordering::Release);
                 }
                 _ => flags.1.store(true, Ordering::Release),
             }
@@ -143,13 +146,13 @@ impl Frame {
 impl Document {
     pub fn open(path: &Path, label: Option<&str>, wake: SyncSender<()>) -> io::Result<Self> {
         let watch = Watch::new(path, wake);
+        let modified = path.metadata()?.modified().ok();
         let source = match label {
             Some(label) => FileSource::open_as(path, label)?,
             None => FileSource::open(path)?,
         };
         // A busy log grows before its first page is read.
         source.allow_growth(true);
-        let modified = path.metadata()?.modified().ok();
         Ok(Self {
             source,
             watch,
@@ -229,7 +232,10 @@ impl Document {
     }
 
     pub fn prefetch(&mut self, cancel: &AtomicBool) -> Option<&'static str> {
-        if self.stale || self.watch.dirty.load(Ordering::Acquire) || cancel.load(Ordering::Relaxed)
+        let told = [&self.watch.dirty, &self.watch.unsure];
+        if self.stale
+            || told.iter().any(|flag| flag.load(Ordering::Acquire))
+            || cancel.load(Ordering::Relaxed)
         {
             return None;
         }
@@ -265,6 +271,10 @@ impl Document {
                 *spot = Spot::Line(spot.line(lines, view.rows).map_or(1, |top| top.min(last)));
             }
             view.top = spot.line(None, view.rows).unwrap_or(1);
+            if paused && matches!(spot, Spot::Part(_)) {
+                // No index will come to resolve it, so tell what is shown.
+                *spot = Spot::Line(view.top);
+            }
             let page = if tail {
                 let back = match *spot {
                     Spot::End(back) => back,
@@ -452,6 +462,11 @@ mod tests {
         let paused = doc.frame(view, Spot::Line(1), false, true, &flag).unwrap();
         assert!(!paused.indexing);
         assert_eq!(paused.page.rows, ["AAAAAAAAAA"]);
+        // Without an index the scrollbar returns to the page that is shown.
+        let stuck = doc
+            .frame(view, Spot::Part(0.5), false, true, &flag)
+            .unwrap();
+        assert_eq!((stuck.spot, stuck.fraction), (Spot::Line(1), 0.));
         drop(doc);
         fs::remove_file(path).unwrap();
     }
@@ -466,16 +481,27 @@ mod tests {
         // The same file under another letter case, as a shell may pass it.
         let watch = Watch::new(&dir.join("測試.LOG"), tx);
         assert!(watch.watcher.is_some());
+        let seen = |flag: &AtomicBool| {
+            (0..30).any(|_| {
+                let _ = rx.recv_timeout(Duration::from_millis(100));
+                flag.swap(false, Ordering::AcqRel)
+            })
+        };
+        // Attributes change without the content.
+        let normal = fs::metadata(&path).unwrap().permissions();
+        let mut locked = normal.clone();
+        locked.set_readonly(true);
+        fs::set_permissions(&path, locked).unwrap();
+        assert!(seen(&watch.unsure) && !watch.changed());
+        fs::set_permissions(&path, normal).unwrap();
         let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
         f.write_all(b"\nfirst").unwrap();
         drop(f);
-        rx.recv_timeout(Duration::from_secs(3)).unwrap();
-        assert!(watch.changed());
+        assert!(seen(&watch.unsure) && !watch.changed());
         let old = dir.join("old");
         fs::rename(&path, &old).unwrap();
         fs::write(&path, b"after rotation").unwrap();
-        rx.recv_timeout(Duration::from_secs(3)).unwrap();
-        assert!(watch.changed());
+        assert!(seen(&watch.dirty));
         drop(watch);
         fs::remove_file(path).unwrap();
         fs::remove_file(old).unwrap();
