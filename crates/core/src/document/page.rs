@@ -14,6 +14,18 @@ pub struct Viewport {
 pub struct Page {
     pub rows: Vec<String>,
     pub columns: usize,
+    /// Reading stopped at a huge row. The file continues below the last row.
+    pub cut: bool,
+    /// How the rows were decoded, when no index has settled it.
+    pub encoding: Option<&'static Encoding>,
+}
+
+/// What the caller already knows about the rows it wants.
+struct Scope<'a> {
+    index: Option<&'a LineIndex>,
+    encoding: &'static Encoding,
+    // Read past huge rows, up to this last line. None stops at the first one.
+    fill: Option<u64>,
 }
 
 const MARGIN: u64 = 24;
@@ -36,7 +48,7 @@ impl Cached {
     fn new(original: String, view: Viewport) -> Self {
         let mut page = Page {
             rows: vec![String::new()],
-            columns: 0,
+            ..Page::default()
         };
         page.append(&original, &mut 0, view);
         Self {
@@ -95,10 +107,18 @@ impl LineIndex {
             let prefix = block.get((start - at) as usize..).unwrap_or_default();
             return self
                 .source
-                .read_page(start, Some(self), view, cancel, prefix);
+                .read_page(start, &self.scope(), view, cancel, prefix);
         }
         self.window = Window::default();
         self.source.page(Some(self), view, cancel)
+    }
+
+    fn scope(&self) -> Scope<'_> {
+        Scope {
+            index: Some(self),
+            encoding: self.encoding,
+            fill: None,
+        }
     }
 
     /// The file worker already has these bytes. Never issue speculative disk I/O.
@@ -227,26 +247,22 @@ impl Span {
         while at < self.end {
             let len = buf.len().min((self.end - at) as usize);
             file.read_block(at, &mut buf[..len], cancel)?;
-            let mut size = len;
+            let more = at + len as u64 != self.end;
+            // Avoid cutting a multibyte character at a checkpoint.
+            let mut size = if more {
+                complete(enc, &buf[..len])
+            } else {
+                len
+            };
             let mut text = enc.decode_without_bom_handling(&buf[..size]);
-            if at + len as u64 != self.end {
-                // Avoid cutting a multibyte character at a checkpoint.
-                for trim in 1..=4 {
-                    if !text.1 {
-                        break;
-                    }
-                    let candidate = enc.decode_without_bom_handling(&buf[..len - trim]);
-                    if !candidate.1 {
-                        size = len - trim;
-                        text = candidate;
-                    }
-                }
+            if more {
                 // Keep a complete grapheme for the next chunk, including any
                 // combining marks or joiners that haven't been read yet.
-                if !text.1
-                    && (enc == UTF_8 || file.wide())
+                // The byte length of a damaged one is unknown.
+                if (enc == UTF_8 || file.wide())
                     && let Some((split, last)) = text.0.grapheme_indices(true).next_back()
                     && split > 0
+                    && !last.contains('\u{fffd}')
                 {
                     size -= if file.wide() {
                         last.encode_utf16().count() * 2
@@ -268,6 +284,31 @@ impl Span {
         }
         Ok(())
     }
+}
+
+/// Length of `data` without a character that is cut off at its end.
+pub(super) fn complete(enc: &'static Encoding, data: &[u8]) -> usize {
+    // Unicode encodings recover within one character, others need all bytes.
+    let short = enc == UTF_8 || enc == encoding_rs::UTF_16LE || enc == encoding_rs::UTF_16BE;
+    let from = if short {
+        data.len().saturating_sub(4)
+    } else {
+        0
+    };
+    let mut text = String::new();
+    let mut whole = |n: &usize| {
+        let mut decoder = enc.new_decoder_without_bom_handling();
+        text.reserve(decoder.max_utf8_buffer_length(n - from).unwrap());
+        let _ = decoder.decode_to_string(&data[from..*n], &mut text, false);
+        text.clear();
+        // Only an unfinished character is left for the final call to report.
+        let _ = decoder.decode_to_string(&[], &mut text, true);
+        std::mem::take(&mut text).is_empty()
+    };
+    (from.max(data.len().saturating_sub(3))..=data.len())
+        .rev()
+        .find(&mut whole)
+        .unwrap_or(data.len())
 }
 
 fn cell_width(g: &str, col: usize) -> usize {
@@ -322,7 +363,13 @@ impl Page {
 impl FileSource {
     /// Find the screen that ends `back` lines before the end, without an index.
     /// Return that distance too, because the start of the file can limit it.
-    pub fn tail(&self, view: Viewport, back: u64, cancel: &AtomicBool) -> io::Result<(Page, u64)> {
+    pub fn tail(
+        &self,
+        index: Option<&LineIndex>,
+        view: Viewport,
+        back: u64,
+        cancel: &AtomicBool,
+    ) -> io::Result<(Page, u64)> {
         if !(1..=512).contains(&view.rows) || view.width > 2048 {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -359,13 +406,24 @@ impl FileSource {
         }
         let back = starts.len().saturating_sub(view.rows) as u64;
         let first = *starts.last().unwrap();
+        let scope = Scope {
+            index: None,
+            encoding: match index {
+                Some(i) => i.encoding,
+                None => self.encoding_at(first, cancel)?,
+            },
+            fill: None,
+        };
         if self.bytes - first < SAMPLE as u64 {
-            return Ok((self.read_page(first, None, view, cancel, &[])?, back));
+            return Ok((self.read_page(first, &scope, view, cancel, &[])?, back));
         }
         // Long rows may exceed the unindexed preview. Skip to each known start.
-        let mut page = Page::default();
+        let mut page = Page {
+            encoding: Some(scope.encoding),
+            ..Page::default()
+        };
         for at in starts.into_iter().rev().take(view.rows) {
-            let line = self.read_page(at, None, Viewport { rows: 1, ..view }, cancel, &[])?;
+            let line = self.read_page(at, &scope, Viewport { rows: 1, ..view }, cancel, &[])?;
             page.columns = page.columns.max(line.columns);
             page.rows.extend(line.rows);
         }
@@ -389,24 +447,92 @@ impl FileSource {
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let at = match index {
-            Some(i) => i.locate(view.top, cancel)?,
-            None => self.advance(self.bom as u64, view.top - 1, cancel, None)?,
+        match index {
+            Some(i) => {
+                let at = i.locate(view.top, cancel)?;
+                self.read_page(at, &i.scope(), view, cancel, &[])
+            }
+            None => self.unindexed(view, None, cancel),
+        }
+    }
+
+    /// Fill the page even when it contains huge rows, for files that never get
+    /// an index. Pass the number of lines once it is known.
+    pub fn full_page(
+        &self,
+        view: Viewport,
+        lines: Option<u64>,
+        cancel: &AtomicBool,
+    ) -> io::Result<Page> {
+        self.unindexed(view, Some(lines.unwrap_or(u64::MAX)), cancel)
+    }
+
+    fn unindexed(
+        &self,
+        view: Viewport,
+        fill: Option<u64>,
+        cancel: &AtomicBool,
+    ) -> io::Result<Page> {
+        if view.top == 0 || view.rows > 512 || view.width > 2048 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let at = self.advance(self.bom as u64, view.top - 1, cancel, None)?;
+        let scope = Scope {
+            index: None,
+            encoding: self.encoding_at(at, cancel)?,
+            fill,
         };
-        self.read_page(at, index, view, cancel, &[])
+        self.read_page(at, &scope, view, cancel, &[])
+    }
+
+    /// Opening sampled only the start, where a log is often plain ASCII. Look
+    /// at the bytes around `at` before trusting that guess there.
+    fn encoding_at(&self, at: u64, cancel: &AtomicBool) -> io::Result<&'static Encoding> {
+        let start = self.bom as u64;
+        // Bytes of a binary file are no evidence for any encoding.
+        if self.explicit
+            || self.binary()
+            || self.bom > 0
+            || self.encoding != UTF_8
+            || at == start
+            || self.bytes <= SAMPLE as u64
+        {
+            return Ok(self.encoding);
+        }
+        let from = at.min(self.bytes - SAMPLE as u64);
+        let mut buf = vec![0; SAMPLE];
+        self.read_block(from, &mut buf, cancel)?;
+        // Looking back from the last lines can start inside a character.
+        let skip = if from == at {
+            0
+        } else {
+            memchr::memchr2(b'\r', b'\n', &buf).unwrap_or_else(|| {
+                let tail = |b: &&u8| (0x80..0xc0).contains(*b);
+                buf.iter().take(3).take_while(tail).count()
+            })
+        };
+        let seen = multibyte(self.preview.as_bytes());
+        Ok(detect(&buf[skip..], false, seen))
     }
 
     fn read_page(
         &self,
         mut at: u64,
-        index: Option<&LineIndex>,
+        scope: &Scope,
         view: Viewport,
         cancel: &AtomicBool,
         prefix: &[u8],
     ) -> io::Result<Page> {
-        let mut page = Page::default();
         let first = at;
-        let encoding = index.map_or(self.encoding, |i| i.encoding);
+        let Scope {
+            index,
+            encoding,
+            fill,
+        } = *scope;
+        let mut page = Page {
+            encoding: Some(encoding),
+            ..Page::default()
+        };
         let mut buf = vec![0; (self.bytes - at).min((SAMPLE + 4) as u64) as usize];
         let mut text = String::new();
         let mut base = at;
@@ -523,7 +649,21 @@ impl FileSource {
                     && index.is_none()
                     && (!self.binary() || at - first >= BLOCK as u64)
                 {
-                    return Ok(page);
+                    if row + 1 == view.rows || fill == Some(number) {
+                        return Ok(page);
+                    }
+                    if fill.is_none() {
+                        page.cut = true;
+                        return Ok(page);
+                    }
+                    // ponytail: scans the row again for each page around it.
+                    // Remember its end if such files need faster paging.
+                    match self.advance(at, 1, cancel, None) {
+                        Ok(next) => at = next,
+                        Err(e) if e.kind() == io::ErrorKind::InvalidInput => return Ok(page),
+                        Err(e) => return Err(e),
+                    }
+                    break;
                 }
             }
         }

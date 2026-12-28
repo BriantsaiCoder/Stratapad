@@ -39,6 +39,8 @@ pub struct FileSource {
     bom: usize,
     explicit: bool,
     bytes: u64,
+    // The end is being followed, so growth alone does not outdate a read.
+    growing: AtomicBool,
     binary: AtomicBool,
     indexing: AtomicBool,
     log: bool,
@@ -314,13 +316,18 @@ impl FileSource {
     }
     fn validate(&self, file: &File) -> io::Result<()> {
         let meta = file.metadata()?;
-        if meta.len() != self.bytes || meta.modified().ok() != self.modified {
+        let grown = self.growing.load(Ordering::Relaxed) && meta.len() >= self.bytes;
+        if !grown && (meta.len() != self.bytes || meta.modified().ok() != self.modified) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "file changed; reopen it",
             ));
         }
         Ok(())
+    }
+    /// While following, bytes appended after opening leave this snapshot valid.
+    pub fn allow_growth(&self, allow: bool) {
+        self.growing.store(allow, Ordering::Relaxed);
     }
     pub fn read_at(&self, start: u64, data: &mut [u8]) -> io::Result<()> {
         self.read_block(start, data, &AtomicBool::new(false))
@@ -412,7 +419,12 @@ impl FileSource {
                     return Err(cancelled());
                 }
                 let _ = progress.try_send(at);
-                if !self.wide() && memchr::memchr(0, data).is_some() {
+                let nul = if self.wide() {
+                    data.as_chunks::<2>().0.contains(&[0; 2])
+                } else {
+                    memchr::memchr(0, data).is_some()
+                };
+                if nul {
                     return Err(binary_error());
                 }
                 if !self.explicit && self.bom == 0 && encoding == UTF_8 {
@@ -431,6 +443,11 @@ impl FileSource {
                         self.read_block(pos, &mut sample, cancel)?;
                         let eof = pos + sample.len() as u64 == self.bytes;
                         encoding = detect(&sample, eof, seen);
+                        // Damage earlier in this block must not hide a
+                        // character that continues in the next one.
+                        if encoding == UTF_8 && at + (data.len() as u64) < self.bytes {
+                            return Ok(page::complete(UTF_8, data));
+                        }
                     }
                 }
                 Ok(data.len())
@@ -549,9 +566,6 @@ impl FileSource {
                     } else {
                         u16::from_be_bytes(*pair)
                     };
-                    if unit == 0 && !self.binary() {
-                        return Err(binary_error());
-                    }
                     if matches!(unit, 10 | 13) && !hit(start + i as u64 * 2, unit == 13) {
                         return Ok(());
                     }
@@ -689,6 +703,7 @@ impl FileSource {
             bom,
             explicit: selected.is_some(),
             bytes: metadata.len(),
+            growing: AtomicBool::new(false),
             binary: AtomicBool::new(binary),
             indexing: AtomicBool::new(false),
             log,
@@ -1138,6 +1153,73 @@ mod tests {
     }
 
     #[test]
+    fn a_damaged_byte_in_a_long_row_stays_a_single_replacement() {
+        for pad in 0..12 {
+            let mut data = vec![b'a'; pad];
+            data.extend("中文e\u{301}".repeat(12_000).as_bytes());
+            // One case ends a measured block with the damaged byte.
+            data.insert(pad + 9 * 1819 + 6, 0xff);
+            sample(&data, |p| {
+                let flag = AtomicBool::new(false);
+                let doc = FileSource::open_as(p, "UTF-8").unwrap();
+                let idx = doc.start_index().unwrap().finish(&doc).unwrap();
+                let mut view = Viewport {
+                    top: 1,
+                    left: 0,
+                    rows: 1,
+                    width: 2000,
+                };
+                let mut broken = 0;
+                loop {
+                    let page = doc.page(Some(&idx), view, &flag).unwrap();
+                    broken += page.rows[0].matches('\u{fffd}').count();
+                    view.left += view.width;
+                    if view.left >= page.columns {
+                        assert_eq!(page.columns, pad + 5 * 12_000 + 1, "{pad}");
+                        break;
+                    }
+                }
+                assert_eq!(broken, 1, "{pad}");
+            });
+        }
+    }
+
+    #[test]
+    fn a_character_across_blocks_is_not_damage() {
+        let mut data = "中文測試資料".as_bytes().to_vec();
+        data.push(0xff);
+        data.resize(BLOCK - 1, b'a');
+        data.extend("中\n".as_bytes());
+        data.resize(BLOCK + 2 * SAMPLE, b'b');
+        sample(&data, |p| {
+            let doc = FileSource::open(p).unwrap();
+            let idx = doc.start_index().unwrap().finish(&doc).unwrap();
+            assert_eq!(idx.encoding, UTF_8);
+        });
+    }
+
+    #[test]
+    fn late_nul_in_utf16_stays_readable_without_an_index() {
+        let text = format!("{}a\0b\nend", "x\n".repeat(SAMPLE));
+        let mut data = vec![0xff, 0xfe];
+        data.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        sample(&data, |p| {
+            let doc = FileSource::open(p).unwrap();
+            let flag = AtomicBool::new(false);
+            let view = Viewport {
+                top: SAMPLE as u64 + 1,
+                left: 0,
+                rows: 2,
+                width: 20,
+            };
+            assert_eq!(doc.page(None, view, &flag).unwrap().rows, ["a␀b", "end"]);
+            assert_eq!(doc.count_lines(&flag).unwrap(), SAMPLE as u64 + 2);
+            assert!(doc.start_index().unwrap().finish(&doc).is_err());
+            assert!(doc.binary());
+        });
+    }
+
+    #[test]
     fn explicit_encoding_survives_index_and_validates_bom() {
         sample(&[0xa4, 0xa4, b'\n'], |p| {
             let doc = FileSource::open_as(p, "UTF-8").unwrap();
@@ -1253,18 +1335,20 @@ mod tests {
                 let flag = AtomicBool::new(false);
                 let doc = FileSource::open(path).unwrap();
                 assert_eq!(
-                    doc.tail(view, 0, &flag).unwrap().0.rows,
+                    doc.tail(None, view, 0, &flag).unwrap().0.rows,
                     ["xxxx", "fina", ""]
                 );
                 assert_eq!(
-                    doc.tail(Viewport { rows: 2, ..view }, 0, &flag)
+                    doc.tail(None, Viewport { rows: 2, ..view }, 0, &flag)
                         .unwrap()
                         .0
                         .rows,
                     ["fina", ""]
                 );
                 for (back, expected) in [(1, 1), (9, 2)] {
-                    let (page, back) = doc.tail(Viewport { rows: 2, ..view }, back, &flag).unwrap();
+                    let (page, back) = doc
+                        .tail(None, Viewport { rows: 2, ..view }, back, &flag)
+                        .unwrap();
                     let rows = [["xxxx", "fina"], ["befo", "xxxx"]];
                     assert_eq!(
                         (back, page.rows),
@@ -1272,11 +1356,11 @@ mod tests {
                     );
                 }
                 fs::write(path, b"new\nend").unwrap();
-                assert!(doc.tail(view, 0, &flag).is_err());
+                assert!(doc.tail(None, view, 0, &flag).is_err());
                 assert_eq!(
                     FileSource::open(path)
                         .unwrap()
-                        .tail(view, 0, &flag)
+                        .tail(None, view, 0, &flag)
                         .unwrap()
                         .0
                         .rows,
