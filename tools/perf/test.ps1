@@ -56,8 +56,13 @@ Assert-Rejected ($layer -replace '^paint 0 .*','paint 0 5 4 3 1 1')
 $seen=foreach ($i in 0..300) { if ($i -ne 5) { "displayed $($i+1) $(100+$i+[int]($i -gt 9)) $($i*16666667L+9000000+16666667L*[int]($i -eq 300)) $([int]($i -eq 300))" } }
 $glass=@($seen)+($layer -replace ' 301 1 0 0$',' 301 1 0 300')
 $r=Read-FrameTrace $glass Bench 0
-if ($r.DisplayedPages -ne 299 -or $r.UnobservedDisplayRows[0] -ne 16 -or $r.DisplayIntervals -ne 298 -or
+if ($r.DisplayedPages -ne 299 -or $r.UnobservedDisplayRows[0] -ne 16 -or $r.DisplayIntervals -ne 299 -or
     $r.DisplayLongIntervals -ne 2 -or $r.DisplayMaxCycles -ne 2 -or $r.DisplayMissedCycles -ne 2 -or [math]::Abs($r.DoneToDisplay.Max-6) -gt .001) { throw 'Display intervals' }
+# Bench scrolls right after opening, so the first movement counts from the opening page.
+$r=Read-FrameTrace ($glass -replace '^displayed 1 .*','displayed 1 100 9000000 3') Bench 0
+if ($r.DisplayStalls.Count -ne 1 -or $r.DisplayStalls[0].Row -ne 4 -or $r.DisplayLongIntervals -ne 3 -or $r.DisplayedPages -ne 299) { throw 'Lost opening stall' }
+$r=Read-FrameTrace (($glass -replace '^displayed 1 .*') -ne '' -replace ' 301 1 0 300$',' 301 1 0 299') Bench 0
+if ($r.OpeningDisplayed -or $r.DisplayIntervals -ne 298 -or [math]::Abs($r.FirstRequestToDisplayMs-9) -gt .001) { throw 'Unseen opening page' }
 # A paused VM also pauses refresh numbers, so the clock can show a stall that they hide.
 $stall=$glass -replace '^displayed 21 .*','displayed 21 121 392333340 0'
 $r=Read-FrameTrace $stall Bench 0

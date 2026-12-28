@@ -192,6 +192,7 @@ function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode, [switc
                 continue
             }
             $opening = $done
+            $openingDisplay = $(if ($ink) { $display[$ink[5]] })
             $report.FirstContentMs = $opening / 1e6
         } else {
             $gap = $done - $shown
@@ -218,7 +219,7 @@ function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode, [switc
                 RequestToDraw = $done-$f[1]
                 Text = $text; TextQueue = $(if ($ink) { $ink[2]-$ink[1] } else { 0L })
                 Shown = !$painted -or $null -ne $ink
-                Done = $done; Display = $(if ($ink) { $display[$ink[5]] }); DisplayGap = $null
+                Request = $f[1]; Done = $done; Display = $(if ($ink) { $display[$ink[5]] }); DisplayGap = $null
             })
         }
         $previous = $f[8]
@@ -249,10 +250,17 @@ function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode, [switc
         $visible = @($frames | Where-Object { $null -ne $_.Display })
         $report.DisplayedPages = $visible.Count
         $report.UnobservedDisplayRows = @($frames | Where-Object { $_.Shown -and $null -eq $_.Display } | ForEach-Object Row)
+        $report.OpeningDisplayed = $null -ne $openingDisplay
+        if ($visible.Count) { $report.FirstRequestToDisplayMs = ($visible[0].Display[2]-$frames[0].Request)/1e6 }
+        # Bench scrolls right after opening. Other modes wait for a person or the input sender.
+        $last = $(if ($Mode -eq 'Bench') { $openingDisplay })
         # Refresh numbers also pause while the VM is paused. Take the clock when it shows more.
-        $cycles = @(for ($i=1; $i -lt $visible.Count; $i++) {
-            $gap = $visible[$i].DisplayGap = $visible[$i].Display[2]-$visible[$i-1].Display[2]
-            [math]::Max($visible[$i].Display[1]-$visible[$i-1].Display[1], [math]::Floor($gap * [double]$report.MilliHz / 1e12 + .5))
+        $cycles = @(foreach ($page in $visible) {
+            $from = $last
+            $last = $page.Display
+            if ($null -eq $from) { continue }
+            $gap = $page.DisplayGap = $last[2]-$from[2]
+            [math]::Max($last[1]-$from[1], [math]::Floor($gap * [double]$report.MilliHz / 1e12 + .5))
         })
         $report.DisplayStalls = @($visible | Where-Object DisplayGap -ge 50000000 | ForEach-Object { [ordered]@{Row=$_.Row; Ms=$_.DisplayGap/1e6} })
         $report.DisplayIntervals = $cycles.Count
