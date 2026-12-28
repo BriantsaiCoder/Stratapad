@@ -1,0 +1,351 @@
+use super::*;
+use crate::document::tests::sample;
+use proptest::{collection::vec, prelude::*, sample::Index};
+
+/// The document as plain characters with their size, and the undo history.
+#[derive(Clone, Default)]
+struct Model {
+    chars: Vec<(char, u64)>,
+}
+
+impl Model {
+    fn new(text: &str, encoding: &'static Encoding) -> Self {
+        let size = |c: char| match encoding.name() {
+            "UTF-8" => c.len_utf8(),
+            "UTF-16LE" | "UTF-16BE" => 2 * c.len_utf16(),
+            _ => encoding.encode(c.encode_utf8(&mut [0; 4])).0.len(),
+        };
+        let chars = text.chars().map(|c| (c, size(c) as u64)).collect();
+        Self { chars }
+    }
+    fn text(&self) -> String {
+        self.chars.iter().map(|c| c.0).collect()
+    }
+    fn offset(&self, at: usize) -> u64 {
+        self.chars[..at].iter().map(|c| c.1).sum()
+    }
+    /// Rows with the character range before each line ending.
+    fn rows(&self) -> Vec<(Range<usize>, usize)> {
+        let (mut rows, mut start, mut i) = (Vec::new(), 0, 0);
+        while i < self.chars.len() {
+            let pair = (self.chars[i].0, self.chars.get(i + 1).map(|c| c.0));
+            let n = match pair {
+                ('\r', Some('\n')) => 2,
+                ('\r' | '\n', _) => 1,
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            };
+            rows.push((start..i, i + n));
+            i += n;
+            start = i;
+        }
+        rows.push((start..i, i));
+        rows
+    }
+}
+
+fn encoded(text: &str, encoding: &'static Encoding) -> Vec<u8> {
+    let units = text.encode_utf16();
+    match encoding.name() {
+        "UTF-16LE" => [0xff, 0xfe]
+            .into_iter()
+            .chain(units.flat_map(u16::to_le_bytes))
+            .collect(),
+        "UTF-16BE" => [0xfe, 0xff]
+            .into_iter()
+            .chain(units.flat_map(u16::to_be_bytes))
+            .collect(),
+        _ => {
+            let (bytes, _, lossy) = encoding.encode(text);
+            assert!(!lossy);
+            bytes.into_owned()
+        }
+    }
+}
+
+fn open(path: &Path, encoding: &str) -> Buffer {
+    let source = FileSource::open_as(path, encoding).unwrap();
+    let index = source.start_index().unwrap().finish(&source).unwrap();
+    Buffer::new(index).unwrap()
+}
+
+fn all(buffer: &Buffer) -> String {
+    buffer
+        .text(0..buffer.len(), &AtomicBool::new(false))
+        .unwrap()
+}
+
+fn shown(row: &str, view: Viewport) -> String {
+    let mut page = Page {
+        rows: vec![String::new()],
+        ..Page::default()
+    };
+    page.append(row, &mut 0, view);
+    page.rows.pop().unwrap()
+}
+
+/// Compare every way to look at the document with the plain characters.
+fn compare(buffer: &mut Buffer, model: &Model, base: &Model, spot: Index, left: usize) {
+    let text = model.text();
+    assert_eq!(all(buffer), text);
+    let rows = model.rows();
+    assert_eq!(buffer.lines(), rows.len() as u64, "{text:?}");
+    let first = spot.index(rows.len());
+    for (i, (row, next)) in rows.iter().enumerate().skip(first).take(4) {
+        let line = i as u64 + 1;
+        let want = Row {
+            start: model.offset(row.start),
+            end: model.offset(row.end),
+            next: model.offset(*next),
+        };
+        assert_eq!(buffer.row(line).unwrap(), want, "{line} of {text:?}");
+        for at in [want.start, want.end] {
+            assert_eq!(buffer.line(at).unwrap(), line, "{at} of {text:?}");
+        }
+        let body: String = model.chars[row.clone()].iter().map(|c| c.0).collect();
+        let (mut at, mut column, mut byte) = (want.start, 0, row.start);
+        for g in body.graphemes(true) {
+            assert_eq!(buffer.place(at).unwrap(), (line, column), "{body:?}");
+            byte += g.chars().count();
+            let next = model.offset(byte);
+            assert_eq!(buffer.step(at, true).unwrap(), next, "{body:?}");
+            assert_eq!(buffer.step(next, false).unwrap(), at, "{body:?}");
+            column += page::cell_width(g, column);
+            at = next;
+        }
+        assert_eq!(buffer.at(line, usize::MAX).unwrap(), want.end);
+    }
+    let view = Viewport {
+        top: first as u64 + 1,
+        left,
+        rows: 5,
+        width: 7,
+    };
+    let page = buffer.visible(view, &AtomicBool::new(false)).unwrap();
+    let want: Vec<_> = rows
+        .iter()
+        .skip(first)
+        .take(5)
+        .map(|(row, _)| {
+            let body: String = model.chars[row.clone()].iter().map(|c| c.0).collect();
+            shown(&body, view)
+        })
+        .collect();
+    assert_eq!(page.rows, want, "{text:?}");
+    // A row without a mark exists on disk with the same line ending.
+    let whole = |model: &Model| -> Vec<String> {
+        let rows = model.rows();
+        let whole = |(row, next): &(Range<usize>, usize)| {
+            let chars = &model.chars[row.start..*next];
+            chars.iter().map(|c| c.0).collect()
+        };
+        rows.iter().map(whole).collect()
+    };
+    if page.changed.contains(&false) {
+        let (disk, now) = (whole(base), whole(model));
+        for (i, _) in page.changed.iter().enumerate().filter(|c| !c.1) {
+            assert!(disk.contains(&now[first + i]), "{i} of {text:?}");
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Action {
+    Replace(Index, usize, String),
+    Undo,
+    Redo,
+}
+
+fn action() -> impl Strategy<Value = Action> {
+    let text = "[ab \t\r\n中é\u{301}👩\u{200d}💻]{0,5}";
+    prop_oneof![
+        4 => (any::<Index>(), 0..4usize, text).prop_map(|(at, n, s)| Action::Replace(at, n, s)),
+        1 => Just(Action::Undo),
+        1 => Just(Action::Redo),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::with_cases(192) })]
+
+    #[test]
+    fn edits_match_plain_text(
+        base in "[ab\t\r\n中]{0,24}",
+        encoding in prop_oneof![
+            Just("UTF-8"), Just("UTF-16LE"), Just("UTF-16BE"), Just("Big5"), Just("GB18030"),
+        ],
+        repeat in prop_oneof![15 => Just(1usize), 1 => 200..400usize],
+        actions in vec((action(), any::<Index>(), 0..6usize), 1..12),
+    ) {
+        let encoding = Encoding::for_label(encoding.as_bytes()).unwrap();
+        let text = base.repeat(repeat);
+        sample(&encoded(&text, encoding), |path| {
+            let mut buffer = open(path, encoding.name());
+            let base = Model::new(&text, encoding);
+            let mut model = base.clone();
+            let (mut undo, mut redo) = (Vec::new(), Vec::new());
+            for (action, spot, left) in actions {
+                match action {
+                    Action::Replace(at, n, text) => {
+                        let at = at.index(model.chars.len() + 1);
+                        let end = (at + n).min(model.chars.len());
+                        let range = model.offset(at)..model.offset(end);
+                        buffer.edit(range.clone(), &text, Edit::Other, range.clone()).unwrap();
+                        if at < end || !text.is_empty() {
+                            undo.push(model.clone());
+                            redo.clear();
+                            model.chars.splice(at..end, Model::new(&text, UTF_8).chars);
+                        }
+                    }
+                    Action::Undo => {
+                        prop_assert_eq!(buffer.undo().is_some(), !undo.is_empty());
+                        if let Some(old) = undo.pop() {
+                            redo.push(std::mem::replace(&mut model, old));
+                        }
+                    }
+                    Action::Redo => {
+                        prop_assert_eq!(buffer.redo().is_some(), !redo.is_empty());
+                        if let Some(new) = redo.pop() {
+                            undo.push(std::mem::replace(&mut model, new));
+                        }
+                    }
+                }
+                compare(&mut buffer, &model, &base, spot, left);
+            }
+            while buffer.undo().is_some() {}
+            prop_assert_eq!(all(&buffer), text);
+            prop_assert!(!buffer.dirty() && buffer.untouched());
+            Ok(())
+        })?;
+    }
+}
+
+fn enter(buffer: &mut Buffer, at: u64, text: &str) {
+    buffer.edit(at..at, text, Edit::Type, at..at).unwrap();
+}
+
+#[test]
+fn typing_is_undone_by_words_and_erasing_as_a_whole() {
+    sample(b"one two", |path| {
+        let mut buffer = open(path, "UTF-8");
+        for (i, c) in "中文 ab".chars().enumerate() {
+            let at = 4 + "中文 ab".chars().take(i).map(char::len_utf8).sum::<usize>() as u64;
+            enter(&mut buffer, at, c.encode_utf8(&mut [0; 4]));
+        }
+        assert_eq!(all(&buffer), "one 中文 abtwo");
+        assert_eq!(buffer.undo(), Some(11..11));
+        assert_eq!(all(&buffer), "one 中文 two");
+        assert_eq!(buffer.undo(), Some(4..4));
+        assert!(!buffer.dirty() && buffer.undo().is_none());
+        assert_eq!((buffer.redo(), buffer.redo()), (Some(11), Some(13)));
+        // Erase backwards through typed text into the file.
+        for at in (2..13).rev() {
+            if [5, 6, 8, 9].contains(&at) {
+                continue; // Inside a character.
+            }
+            let end = if [4, 7].contains(&at) { at + 3 } else { at + 1 };
+            buffer.edit(at..end, "", Edit::Erase, end..end).unwrap();
+        }
+        assert_eq!(all(&buffer), "ontwo");
+        assert_eq!(buffer.undo(), Some(13..13));
+        assert_eq!(all(&buffer), "one 中文 abtwo");
+        // A save or a moved caret ends the group.
+        buffer.redo();
+        enter(&mut buffer, 2, "x");
+        buffer.seal();
+        enter(&mut buffer, 3, "y");
+        buffer.undo();
+        assert_eq!(all(&buffer), "onxtwo");
+    });
+}
+
+#[test]
+fn marks_follow_the_file_on_disk() {
+    let marks = |buffer: &mut Buffer| {
+        let view = Viewport {
+            top: 1,
+            left: 0,
+            rows: 20,
+            width: 20,
+        };
+        let page = buffer.visible(view, &AtomicBool::new(false)).unwrap();
+        let changed = page.changed.iter().map(|&c| if c { '*' } else { '.' });
+        changed.collect::<String>()
+    };
+    let edit = |buffer: &mut Buffer, range: Range<u64>, text: &str| {
+        buffer
+            .edit(range.clone(), text, Edit::Other, range)
+            .unwrap();
+    };
+    sample(b"one\r\ntwo\r\nthree\r\n", |path| {
+        let mut buffer = open(path, "UTF-8");
+        assert_eq!(marks(&mut buffer), "");
+        edit(&mut buffer, 6..6, "x");
+        assert_eq!(marks(&mut buffer), ".*..");
+        edit(&mut buffer, 0..0, "new\r\n");
+        assert_eq!(marks(&mut buffer), "*.*..");
+        // Removing a whole row leaves the others as they are on disk.
+        edit(&mut buffer, 5..10, "");
+        assert_eq!(marks(&mut buffer), "**..");
+        let snapshot = buffer.snapshot();
+        buffer.saved(&snapshot);
+        assert_eq!(marks(&mut buffer), "....");
+        buffer.undo();
+        assert_eq!(marks(&mut buffer), ".*...");
+        buffer.undo();
+        buffer.undo();
+        assert_eq!(marks(&mut buffer), "**..");
+        while buffer.redo().is_some() {}
+        assert_eq!(marks(&mut buffer), "....");
+        // The last row counts as well, with or without a line ending.
+        let end = buffer.len();
+        edit(&mut buffer, end..end, "\r\n");
+        assert_eq!(marks(&mut buffer), "...**");
+        buffer.undo();
+        edit(&mut buffer, end - 1..end, "");
+        assert_eq!(marks(&mut buffer), "..**");
+    });
+}
+
+#[test]
+fn a_long_row_is_edited_far_from_its_start() {
+    let unit = "中文\te\u{301}ab👩\u{200d}💻";
+    let body = unit.repeat(3 * SAMPLE / unit.len());
+    sample(format!("top\n{body}\nend").as_bytes(), |path| {
+        let mut buffer = open(path, "UTF-8");
+        let mut text = all(&buffer);
+        let cancel = AtomicBool::new(false);
+        let columns = crate::columns(&body);
+        for (spot, insert) in [(2 * SAMPLE, "x"), (SAMPLE / 2, "\t中"), (4, "\u{301}y")] {
+            let at = text.floor_char_boundary(spot);
+            buffer
+                .edit(at as u64..at as u64, insert, Edit::Other, 0..0)
+                .unwrap();
+            text.insert_str(at, insert);
+            let row = text.lines().nth(1).unwrap();
+            for left in [0, 700, columns / 2, columns - 90] {
+                let view = Viewport {
+                    top: 2,
+                    left,
+                    rows: 2,
+                    width: 80,
+                };
+                let page = buffer.visible(view, &cancel).unwrap();
+                assert_eq!(page.rows, [shown(row, view), shown("end", view)]);
+                assert!(page.columns >= crate::columns(row));
+                let at = buffer.at(2, left + 40).unwrap();
+                let (line, column) = buffer.place(at).unwrap();
+                assert!(line == 2 && column.abs_diff(left + 40) <= 2);
+                let before = &text[4..at as usize];
+                assert_eq!(column, crate::columns(before));
+                let next = buffer.step(at, true).unwrap();
+                assert_eq!(buffer.step(next, false).unwrap(), at);
+            }
+            assert_eq!(buffer.at(2, usize::MAX).unwrap(), 4 + row.len() as u64);
+        }
+        while buffer.undo().is_some() {}
+        assert_eq!(all(&buffer), format!("top\n{body}\nend"));
+    });
+}

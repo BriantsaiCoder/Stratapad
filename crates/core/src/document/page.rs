@@ -18,6 +18,8 @@ pub struct Page {
     pub cut: bool,
     /// How the rows were decoded, when no index has settled it.
     pub encoding: Option<&'static Encoding>,
+    /// Rows that differ from the file on disk. Empty if none does.
+    pub changed: Vec<bool>,
 }
 
 /// What the caller already knows about the rows it wants.
@@ -139,6 +141,24 @@ impl LineIndex {
             fill: None,
             look: Look::settled(self.encoding),
         }
+    }
+
+    /// Forget rows read ahead, because the next page does not come from here.
+    pub(super) fn idle(&mut self) {
+        self.window.ahead.clear();
+    }
+
+    /// The row longer than `SAMPLE` around a position: its line, end and next.
+    pub(super) fn long(&self, at: u64) -> Option<(u64, u64, u64)> {
+        let i = self.spans.partition_point(|s| s.cells[0].1 <= at);
+        let span = &self.spans[i.checked_sub(1)?];
+        Some((span.line, span.end, span.next))
+    }
+
+    /// Known columns of the long row that starts at `at`.
+    pub(super) fn cells(&self, at: u64) -> &[(usize, u64)] {
+        let found = self.spans.binary_search_by_key(&at, |s| s.cells[0].1);
+        found.map_or(&[], |i| &self.spans[i].cells)
     }
 
     /// The file worker already has these bytes. Never issue speculative disk I/O.
@@ -341,7 +361,7 @@ fn sign(g: &str) -> Option<char> {
     }
 }
 
-fn cell_width(g: &str, col: usize) -> usize {
+pub(super) fn cell_width(g: &str, col: usize) -> usize {
     if g == "\t" {
         4 - col % 4
     } else if sign(g).is_some() {
@@ -352,7 +372,7 @@ fn cell_width(g: &str, col: usize) -> usize {
 }
 
 impl Page {
-    fn append(&mut self, text: &str, col: &mut usize, view: Viewport) {
+    pub(super) fn append(&mut self, text: &str, col: &mut usize, view: Viewport) {
         let row = self.rows.last_mut().unwrap();
         let right = view.left.saturating_add(view.width);
         if text.is_ascii() && !text.as_bytes().iter().any(u8::is_ascii_control) {

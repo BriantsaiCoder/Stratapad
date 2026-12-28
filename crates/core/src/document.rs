@@ -12,8 +12,12 @@ use std::{
     thread,
 };
 
+mod buffer;
 mod page;
+mod save;
+pub use buffer::{Buffer, Edit, Row};
 pub use page::{Page, Viewport};
+pub use save::{Format, SaveError, Snapshot, Stamp};
 
 const SAMPLE: usize = 64 * 1024;
 
@@ -542,6 +546,9 @@ impl FileSource {
                 &buf[..n]
             };
             let n = block(start, data)?;
+            if n == 0 {
+                break;
+            }
             let data = &data[..n];
             let mut hit = |at: u64, cr: bool| {
                 if let Some(prev) = pending.take() {
@@ -591,6 +598,12 @@ impl FileSource {
             emit(at, Eol::Cr);
         }
         Ok(())
+    }
+    /// Keep other programs from writing into this file until the handle closes.
+    fn hold(&self) -> io::Result<File> {
+        let held = crate::file_source::hold(&*self.reader()?)?;
+        self.check()?;
+        Ok(held)
     }
     pub fn is_large(&self) -> bool {
         self.bytes >= 100 * 1024 * 1024
@@ -718,7 +731,7 @@ impl FileSource {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::{
         fs,
@@ -726,14 +739,14 @@ mod tests {
         sync::atomic::{AtomicUsize, Ordering},
     };
 
-    fn sample(data: &[u8], check: impl FnOnce(&Path)) {
+    pub(super) fn sample<T>(data: &[u8], check: impl FnOnce(&Path) -> T) -> T {
         // Keep process-wide admission tests independent of the test runner's
         // thread count. Individual cases still run real concurrent jobs.
         static CASE: Mutex<()> = Mutex::new(());
         let _case = CASE.lock().unwrap_or_else(|e| e.into_inner());
-        with_file(data, "LOG", check);
+        with_file(data, "LOG", check)
     }
-    fn with_file(data: &[u8], ext: &str, check: impl FnOnce(&Path)) {
+    fn with_file<T>(data: &[u8], ext: &str, check: impl FnOnce(&Path) -> T) -> T {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(
             "stratapad-{}-{}-{}.{ext}",
@@ -750,9 +763,7 @@ mod tests {
             .unwrap();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(&path)));
         fs::remove_file(path).unwrap();
-        if let Err(error) = outcome {
-            std::panic::resume_unwind(error);
-        }
+        outcome.unwrap_or_else(|error| std::panic::resume_unwind(error))
     }
 
     #[test]

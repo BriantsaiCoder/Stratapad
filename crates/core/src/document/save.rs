@@ -1,0 +1,442 @@
+//! Write an edited document next to its file and swap both at the end.
+use super::{
+    buffer::{Piece, endings},
+    *,
+};
+use crate::file_source::{draft, replace};
+use std::{
+    fs::{self, Metadata},
+    io::Write,
+    path::PathBuf,
+    sync::atomic::AtomicU64,
+    time::SystemTime,
+};
+
+/// How the document is written. Unchanged parts keep their bytes as long as
+/// the encoding stays the one they were read with.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Format {
+    pub encoding: &'static Encoding,
+    pub bom: bool,
+}
+
+/// What a file looked like, to notice that another program changed it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stamp {
+    bytes: u64,
+    modified: Option<SystemTime>,
+}
+
+impl Stamp {
+    pub fn new(meta: &Metadata) -> Self {
+        Self {
+            bytes: meta.len(),
+            modified: meta.modified().ok(),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SaveError {
+    #[error("line {line}: {character:?} does not exist in {encoding}")]
+    Unencodable {
+        line: u64,
+        character: char,
+        encoding: &'static str,
+    },
+    /// Converting would replace bytes that nobody can read.
+    #[error("line {line}: damaged {encoding} text cannot be converted")]
+    Damaged { line: u64, encoding: &'static str },
+    #[error("another program changed the file")]
+    Changed,
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+/// The document at one moment. Editing can go on while it is written.
+pub struct Snapshot {
+    pub(super) source: Arc<FileSource>,
+    pub(super) base: &'static Encoding,
+    pub(super) added: Arc<String>,
+    pub(super) pieces: Arc<Vec<Piece>>,
+    pub(super) format: Format,
+}
+
+impl Snapshot {
+    /// Without `expected` the caller agreed to replace whatever is there.
+    /// On an error the file at `path` still has its former content.
+    pub fn save(
+        &self,
+        path: &Path,
+        expected: Option<&Stamp>,
+        cancel: &AtomicBool,
+        progress: &AtomicU64,
+    ) -> Result<Stamp, SaveError> {
+        // Replace the file that a link names, not the link.
+        let path = match path.canonicalize() {
+            Ok(path) => path,
+            Err(e) if e.kind() == io::ErrorKind::NotFound && expected.is_none() => path.into(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(SaveError::Changed),
+            Err(e) => return Err(e.into()),
+        };
+        let check = || match (expected, path.metadata()) {
+            (Some(stamp), Ok(meta)) if *stamp != Stamp::new(&meta) => Err(SaveError::Changed),
+            (Some(_), Err(e)) if e.kind() == io::ErrorKind::NotFound => Err(SaveError::Changed),
+            (Some(_), Err(e)) => Err(e.into()),
+            _ => Ok(()),
+        };
+        check()?;
+        let parent = path.parent().unwrap_or(Path::new(""));
+        let mut file = draft(parent)?;
+        // Find out about a full disk before writing.
+        file.as_file()
+            .set_len(self.pieces.iter().map(|p| p.len).sum())?;
+        let mut out = io::BufWriter::with_capacity(SAMPLE, file.as_file_mut());
+        let size = self.write(&mut out, cancel, progress)?;
+        out.flush()?;
+        drop(out);
+        file.as_file().set_len(size)?;
+        file.as_file().sync_all()?;
+        check()?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(cancelled().into());
+        }
+        if path.try_exists()? {
+            // Keeping it first turns the scratch file into an ordinary one.
+            let new = file.into_temp_path().keep().map_err(|e| e.error)?;
+            let new = tempfile::TempPath::try_from_path(new)?;
+            let mut backup = PathBuf::from(&*new).into_os_string();
+            backup.push(".old");
+            replace(&path, &new, backup.as_ref())?;
+        } else {
+            file.persist_noclobber(&path).map_err(|e| e.error)?;
+        }
+        Ok(Stamp::new(&fs::metadata(&path)?))
+    }
+
+    /// Write everything and return the number of bytes.
+    fn write(
+        &self,
+        out: &mut impl Write,
+        cancel: &AtomicBool,
+        progress: &AtomicU64,
+    ) -> Result<u64, SaveError> {
+        let to = self.format.encoding;
+        let mut size = 0;
+        let mut put = |data: &[u8]| -> io::Result<()> {
+            out.write_all(data)?;
+            size += data.len() as u64;
+            progress.store(size, Ordering::Relaxed);
+            Ok(())
+        };
+        if self.format.bom {
+            put(match to.name() {
+                "UTF-16LE" => &[0xff, 0xfe],
+                "UTF-16BE" => &[0xfe, 0xff],
+                _ => &[0xef, 0xbb, 0xbf],
+            })?;
+        }
+        let mut block = vec![0; BLOCK];
+        let mut line = 1;
+        let mut cr = false;
+        for piece in self.pieces.iter() {
+            let from = if piece.added { UTF_8 } else { self.base };
+            let (mut at, end) = (piece.start, piece.start + piece.len);
+            if !piece.added && from == to {
+                while at < end {
+                    let n = (end - at).min(BLOCK as u64) as usize;
+                    self.source.read_block(at, &mut block[..n], cancel)?;
+                    put(&block[..n])?;
+                    at += n as u64;
+                }
+                line += piece.breaks - u64::from(cr && piece.lf);
+                cr = piece.cr;
+                continue;
+            }
+            while at < end {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(cancelled().into());
+                }
+                let n = (end - at).min(SAMPLE as u64) as usize;
+                let data = if piece.added {
+                    &self.added.as_bytes()[at as usize..at as usize + n]
+                } else {
+                    self.source.read_block(at, &mut block[..n], cancel)?;
+                    &block[..n]
+                };
+                let data = if at + (n as u64) < end {
+                    &data[..page::complete(from, data).max(1)]
+                } else {
+                    data
+                };
+                at += data.len() as u64;
+                let text = from
+                    .decode_without_bom_handling_and_without_replacement(data)
+                    .ok_or(SaveError::Damaged {
+                        line,
+                        encoding: from.name(),
+                    })?;
+                line -= u64::from(cr && text.starts_with('\n'));
+                put(
+                    &encode(&text, to).map_err(|(at, character)| SaveError::Unencodable {
+                        line: line + endings(&text.as_bytes()[..at]).count() as u64,
+                        character,
+                        encoding: to.name(),
+                    })?,
+                )?;
+                line += endings(text.as_bytes()).count() as u64;
+                cr = text.ends_with('\r');
+            }
+        }
+        Ok(size)
+    }
+}
+
+/// Encode without loss, or tell the first character that would not come back.
+fn encode<'a>(
+    text: &'a str,
+    encoding: &'static Encoding,
+) -> Result<std::borrow::Cow<'a, [u8]>, (usize, char)> {
+    if encoding == encoding_rs::UTF_16LE {
+        return Ok(text.encode_utf16().flat_map(u16::to_le_bytes).collect());
+    }
+    if encoding == encoding_rs::UTF_16BE {
+        return Ok(text.encode_utf16().flat_map(u16::to_be_bytes).collect());
+    }
+    let (data, _, _) = encoding.encode(text);
+    // Some encoders pick a similar character, so compare what a reader gets.
+    let (back, _) = encoding.decode_without_bom_handling(&data);
+    if back == text {
+        return Ok(data);
+    }
+    let mut back = back.chars();
+    let lost = text.char_indices().find(|c| back.next() != Some(c.1));
+    Err(lost.unwrap_or((0, '\u{fffd}')))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::document::{Buffer, Edit, tests::sample};
+
+    struct Full(usize);
+    impl Write for Full {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_sub(data.len())
+                .ok_or(io::ErrorKind::StorageFull)?;
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn open(path: &Path, label: &str) -> (Buffer, Stamp) {
+        let source = FileSource::open_as(path, label).unwrap();
+        let index = source.start_index().unwrap().finish(&source).unwrap();
+        let stamp = Stamp::new(&path.metadata().unwrap());
+        (Buffer::new(index).unwrap(), stamp)
+    }
+
+    fn insert(buffer: &mut Buffer, at: u64, text: &str) {
+        buffer.edit(at..at, text, Edit::Other, at..at).unwrap();
+    }
+
+    fn go() -> (AtomicBool, AtomicU64) {
+        Default::default()
+    }
+
+    /// The files next to `path` that a save could have left behind.
+    fn leftovers(path: &Path) -> usize {
+        let names = fs::read_dir(path.parent().unwrap()).unwrap();
+        let names = names.map(|e| e.unwrap().file_name().into_string().unwrap());
+        names.filter(|n| n.starts_with(".stratapad-save-")).count()
+    }
+
+    /// Work in a folder of its own, so leftovers can be counted.
+    fn alone(data: &[u8], check: impl FnOnce(&Path)) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("測試.txt");
+        fs::write(&path, data).unwrap();
+        sample(b"", |_| check(&path));
+        assert_eq!(leftovers(&path), 0);
+    }
+
+    #[test]
+    fn saving_keeps_every_untouched_byte() {
+        // Mixed endings, damaged bytes and a BOM.
+        for (label, data, at, want) in [
+            (
+                "UTF-8",
+                b"\xef\xbb\xbfa\r\nb\xff\rc\n\n".as_slice(),
+                3,
+                b"\xef\xbb\xbfa\r\n\xe4\xb8\xadb\xff\rc\n\n".as_slice(),
+            ),
+            (
+                "UTF-16LE",
+                b"\xff\xfea\0\r\0\n\0b\0\x00\xd8",
+                6,
+                b"\xff\xfea\0\r\0\n\0\x2d\x4eb\0\x00\xd8",
+            ),
+            (
+                "Big5",
+                b"\xa4\xa4\r\nb\xffc",
+                4,
+                b"\xa4\xa4\r\n\xa4\xa4b\xffc",
+            ),
+        ] {
+            alone(data, |path| {
+                let (mut buffer, stamp) = open(path, label);
+                insert(&mut buffer, at, "中");
+                assert!(buffer.dirty());
+                let snapshot = buffer.snapshot();
+                let (cancel, progress) = go();
+                let stamp = snapshot
+                    .save(path, Some(&stamp), &cancel, &progress)
+                    .unwrap();
+                assert_eq!(fs::read(path).unwrap(), want, "{label}");
+                assert_eq!(progress.into_inner(), want.len() as u64);
+                buffer.saved(&snapshot);
+                assert!(!buffer.dirty());
+                // The former content stays reachable, and can be saved again.
+                assert!(buffer.undo().is_some() && buffer.dirty());
+                let progress = AtomicU64::new(0);
+                let again = buffer.snapshot();
+                again.save(path, Some(&stamp), &cancel, &progress).unwrap();
+                assert_eq!(fs::read(path).unwrap(), data, "{label}");
+            });
+        }
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_file_and_the_edits() {
+        alone(b"one\ntwo\n", |path| {
+            let (mut buffer, stamp) = open(path, "UTF-8");
+            insert(&mut buffer, 4, &"x".repeat(1000));
+            let snapshot = buffer.snapshot();
+            let (cancel, progress) = go();
+            for room in [0, 3, 4, 1003, 1007] {
+                let error = snapshot.write(&mut Full(room), &cancel, &progress);
+                assert!(
+                    matches!(error, Err(SaveError::Io(e)) if e.kind() == io::ErrorKind::StorageFull)
+                );
+            }
+            let stop = AtomicBool::new(true);
+            assert!(snapshot.save(path, Some(&stamp), &stop, &progress).is_err());
+            assert_eq!(fs::read(path).unwrap(), b"one\ntwo\n");
+            // Another program replaced the file, or took it away.
+            let theirs = path.with_file_name("theirs");
+            fs::write(&theirs, b"theirs").unwrap();
+            fs::rename(theirs, path).unwrap();
+            let changed = snapshot.save(path, Some(&stamp), &cancel, &progress);
+            assert!(matches!(changed, Err(SaveError::Changed)));
+            assert_eq!(fs::read(path).unwrap(), b"theirs");
+            fs::remove_file(path).unwrap();
+            let gone = snapshot.save(path, Some(&stamp), &cancel, &progress);
+            assert!(matches!(gone, Err(SaveError::Changed)) && !path.exists());
+            assert!(buffer.dirty());
+        });
+    }
+
+    #[test]
+    fn characters_the_encoding_lacks_stop_the_save() {
+        for (label, data, character) in [
+            ("Big5", "中\r\n中文".to_owned(), '👩'),
+            // The encoder would write a backslash without a word.
+            ("Shift_JIS", "日本\r\n語".to_owned(), '¥'),
+        ] {
+            let encoding = Encoding::for_label(label.as_bytes()).unwrap();
+            alone(&encoding.encode(&data).0, |path| {
+                let (mut buffer, stamp) = open(path, label);
+                let end = buffer.len();
+                insert(&mut buffer, end, &format!("a\r\nb{character}"));
+                let (cancel, progress) = go();
+                let error = buffer
+                    .snapshot()
+                    .save(path, Some(&stamp), &cancel, &progress);
+                let Err(SaveError::Unencodable {
+                    line, character: c, ..
+                }) = error
+                else {
+                    panic!("{error:?}");
+                };
+                assert_eq!((line, c), (3, character), "{label}");
+                assert_eq!(fs::read(path).unwrap(), encoding.encode(&data).0);
+                buffer.format = Format {
+                    encoding: UTF_8,
+                    bom: false,
+                };
+                buffer
+                    .snapshot()
+                    .save(path, Some(&stamp), &cancel, &progress)
+                    .unwrap();
+                let want = format!("{data}a\r\nb{character}");
+                assert_eq!(fs::read_to_string(path).unwrap(), want, "{label}");
+            });
+        }
+    }
+
+    #[test]
+    fn converting_refuses_damaged_text() {
+        alone(b"ok\n\xa4\xa4\xff\n", |path| {
+            let (mut buffer, stamp) = open(path, "Big5");
+            buffer.format = Format {
+                encoding: UTF_8,
+                bom: true,
+            };
+            let (cancel, progress) = go();
+            let error = buffer
+                .snapshot()
+                .save(path, Some(&stamp), &cancel, &progress);
+            assert!(matches!(error, Err(SaveError::Damaged { .. })), "{error:?}");
+            assert_eq!(fs::read(path).unwrap(), b"ok\n\xa4\xa4\xff\n");
+        });
+    }
+
+    #[test]
+    fn save_as_creates_a_file_and_leaves_the_first_one() {
+        alone(b"one\n", |path| {
+            let (mut buffer, _) = open(path, "UTF-8");
+            insert(&mut buffer, 0, "new ");
+            let other = path.with_file_name("other.txt");
+            let (cancel, progress) = go();
+            for _ in 0..2 {
+                buffer
+                    .snapshot()
+                    .save(&other, None, &cancel, &progress)
+                    .unwrap();
+                assert_eq!(fs::read(&other).unwrap(), b"new one\n");
+            }
+            assert_eq!(fs::read(path).unwrap(), b"one\n");
+        });
+    }
+
+    #[test]
+    fn edits_during_a_save_stay_unsaved() {
+        alone(b"one\ntwo\n", |path| {
+            let (mut buffer, stamp) = open(path, "UTF-8");
+            insert(&mut buffer, 0, "1");
+            let snapshot = buffer.snapshot();
+            insert(&mut buffer, 0, "2");
+            let (cancel, progress) = go();
+            snapshot
+                .save(path, Some(&stamp), &cancel, &progress)
+                .unwrap();
+            assert_eq!(fs::read(path).unwrap(), b"1one\ntwo\n");
+            buffer.saved(&snapshot);
+            assert!(buffer.dirty());
+            buffer.undo();
+            assert!(!buffer.dirty());
+            // The saved state is out of reach once another edit replaces it.
+            let snapshot = buffer.snapshot();
+            buffer.undo();
+            insert(&mut buffer, 0, "3");
+            buffer.saved(&snapshot);
+            assert!(buffer.dirty());
+            buffer.undo();
+            assert!(buffer.dirty());
+        });
+    }
+}
