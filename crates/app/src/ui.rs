@@ -156,8 +156,8 @@ slint::slint! {
             Menu {
                 title: "編輯";
                 MenuItem { enabled: root.text-keys && root.editable; title: "復原"; shortcut: @keys(Control + Z); activated => { root.run("undo"); } }
-                MenuItem { enabled: root.text-keys && root.editable && !root.mac; title: "重做"; shortcut: @keys(Control + Y); activated => { root.run("redo"); } }
-                MenuItem { enabled: root.text-keys && root.editable && root.mac; title: "重做（⌘⇧Z）"; shortcut: @keys(Control + Shift + Z); activated => { root.run("redo"); } }
+                if !root.mac: MenuItem { enabled: root.text-keys && root.editable; title: "重做"; shortcut: @keys(Control + Y); activated => { root.run("redo"); } }
+                if root.mac: MenuItem { enabled: root.text-keys && root.editable; title: "重做"; shortcut: @keys(Control + Shift + Z); activated => { root.run("redo"); } }
                 MenuSeparator { }
                 MenuItem { enabled: root.text-keys && root.editable; title: "剪下"; shortcut: @keys(Control + X); activated => { root.run("cut"); } }
                 MenuItem { enabled: root.text-keys; title: "複製"; shortcut: @keys(Control + C); activated => { root.run("copy"); } }
@@ -207,12 +207,12 @@ slint::slint! {
                 background: Palette.alternate-background;
                 HorizontalLayout {
                     padding: 9px; spacing: 8px;
-                    Button { text: "開啟檔案"; enabled: !root.composing; clicked => { root.open-file(); } }
-                    if root.opened : Button { text: root.saving ? "儲存中…" : "儲存"; enabled: root.dirty && !root.saving && !root.composing; clicked => { root.save(); root.focus-document(); } }
+                    Button { text: "開啟檔案"; clicked => { root.open-file(); } }
+                    if root.opened : Button { text: root.saving ? "儲存中…" : "儲存"; enabled: root.dirty && !root.saving; clicked => { root.save(); root.focus-document(); } }
                     Text { text: root.opened ? (root.dirty ? "● " : "") + root.label : "Stratapad"; overflow: elide; min-width: 0px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
-                    if root.log : Button { text: root.following ? "停止跟隨" : "跟隨檔尾"; enabled: !root.composing; clicked => { root.follow(); } }
+                    if root.log : Button { text: root.following ? "停止跟隨" : "跟隨檔尾"; clicked => { root.follow(); } }
                     entry := LineEdit {
-                        enabled: root.opened && !root.composing; width: 112px;
+                        enabled: root.opened; width: 112px;
                         input-type: number; placeholder-text: "輸入行號";
                         accepted => { if root.jump(self.text) { self.text = ""; root.focus-document(); } }
                     }
@@ -221,6 +221,9 @@ slint::slint! {
                         else if root.jump(entry.text) { entry.text = ""; root.focus-document(); }
                     } }
                 }
+                // A click must not take the focus from text that is being composed. Turning the
+                // buttons off instead would make them blink with every character.
+                if root.composing: TouchArea { }
             }
             view := Rectangle {
                 vertical-stretch: 1; clip: true;

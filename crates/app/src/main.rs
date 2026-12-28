@@ -752,16 +752,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
     let mut ci = false;
     let mut probe = false;
+    let mut typing = false;
     let mut path = None;
     for arg in std::env::args_os().skip(1) {
         if arg == "--ci" {
             ci = true;
         } else if arg == "--bench" {
             probe = true;
+        } else if arg == "--bench-typing" {
+            (probe, typing) = (true, true);
         } else if path.is_none() && !arg.to_string_lossy().starts_with("--") {
             path = Some(PathBuf::from(arg));
         } else {
-            return Err("Usage: stratapad [file | --ci] [--bench]".into());
+            return Err("Usage: stratapad [file | --ci] [--bench | --bench-typing]".into());
         }
     }
     if path.is_none() && (ci || probe) {
@@ -833,7 +836,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .collect::<Vec<_>>(),
         ))
     });
-    measure::attach(&ui, start, probe, report.clone());
+    measure::attach(&ui, start, probe, typing, report.clone());
     let (tx, rx) = mpsc::sync_channel(1);
     let pending = Arc::new(Mutex::new(Request::initial(start)));
     let inbox = pending.clone();
@@ -1122,6 +1125,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     ui.on_save_done(move |code, why, dirty| {
         let Some(ui) = weak.upgrade() else { return };
         let ended = Ended::from_code(code);
+        if ended == Ended::Saved {
+            // It may still warn about a conflict that is settled now.
+            ui.set_read_error(SharedString::default());
+        }
         let step = state
             .borrow_mut()
             .saved(ended, &why, &ui.get_label(), dirty);
@@ -1251,7 +1258,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     });
     let scroll = submit.clone();
     ui.on_benchmark_step(move |d| {
-        scroll(Action::Move(d));
+        scroll(if typing {
+            Action::Do(measure::keystroke(d))
+        } else {
+            Action::Move(d)
+        });
     });
     let pan = submit.clone();
     ui.on_pan(move |d| {

@@ -1,3 +1,4 @@
+use crate::editor::Command;
 use crate::platform::text::Shown;
 use crate::ui::Pad;
 use slint::{
@@ -237,6 +238,113 @@ pub fn select_monitor(ui: &Pad) {
     });
 }
 
+/// Typing at places spread over the document, with the pauses of a fast typist.
+/// Every place gets some characters and loses half of them again.
+struct Typing {
+    place: usize,
+    key: usize,
+    /// The steps that a page has answered.
+    samples: Vec<[Duration; 11]>,
+}
+
+const PLACES: usize = 10;
+const TYPED: usize = 20;
+const KEYS: usize = 30;
+// Steps for the window. Others are the line to go to.
+const ALLOW: i32 = 0;
+const INSERT: i32 = -1;
+const ERASE: i32 = -2;
+
+pub fn keystroke(step: i32) -> Command {
+    match step {
+        ALLOW => Command::Allow(true),
+        INSERT => Command::Insert("~".into()),
+        ERASE => Command::Erase {
+            forward: false,
+            word: false,
+        },
+        line => Command::Point {
+            line: line as u64,
+            column: 0,
+            select: false,
+        },
+    }
+}
+
+impl Typing {
+    /// Check the page that answers the last step and give the next one.
+    fn next(&mut self, w: &Pad, sample: [Duration; 11]) -> Result<Option<i32>, &'static str> {
+        if !w.get_editable() {
+            return Ok(Some(ALLOW));
+        }
+        if self.key > 0 {
+            self.samples.push(sample);
+            let (lines, row) = (w.get_lines(), w.get_caret_row() + w.get_first());
+            let text = lines.row_data(row as usize % lines.row_count().max(1));
+            let shown = text.map_or(0, |s| s.chars().take_while(|c| *c == '~').count());
+            if shown != self.key.min(2 * TYPED - self.key) {
+                return Err("the page does not show what was typed");
+            }
+        }
+        if self.key == KEYS || self.place == 0 {
+            if self.place == PLACES {
+                return Ok(None);
+            }
+            // The total is in the status bar, because the window needs no more.
+            let mut digits = w.get_progress().to_string();
+            digits.retain(|c| c.is_ascii_digit());
+            let total: usize = digits.parse().map_err(|_| "no line total")?;
+            self.place += 1;
+            self.key = 0;
+            let line = (total * self.place / (PLACES + 1)).max(1);
+            return i32::try_from(line).map(Some).map_err(|_| "too many lines");
+        }
+        self.key += 1;
+        Ok(Some(if self.key > TYPED { ERASE } else { INSERT }))
+    }
+
+    fn report(&self) -> Result<(), &'static str> {
+        let limit = Duration::from_millis(16);
+        // From the key to the finished drawing, with every wait in between.
+        let delay = |s: &[Duration; 11]| s[8];
+        let count = self.samples.len();
+        let over: Vec<_> = self.samples.iter().map(delay).enumerate().collect();
+        let over: Vec<_> = over.iter().filter(|(_, d)| *d >= limit).collect();
+        benchmark_line(format_args!("keys={count} delay_ge16ms={}", over.len()));
+        for (i, d) in &over {
+            let (place, key) = (i / KEYS + 1, i % KEYS + 1);
+            benchmark_line(format_args!(
+                "slow place={place} key={key} delay_ms={:.3} stages_ms={:?}",
+                d.as_secs_f64() * 1000.,
+                self.samples[*i].map(|d| (d.as_secs_f64() * 1e6).round() / 1e3)
+            ));
+        }
+        for (i, name) in [
+            (8, "delay"),
+            (3, "read"),
+            (5, "ui"),
+            (7, "draw"),
+            (9, "paint"),
+        ] {
+            let mut v: Vec<_> = self.samples.iter().map(|s| s[i]).collect();
+            v.sort_unstable();
+            let ms = |p: usize| v[(count * p).div_ceil(100) - 1].as_secs_f64() * 1000.;
+            benchmark_line(format_args!(
+                "{name} p50/p95/p99/max_ms={:.3}/{:.3}/{:.3}/{:.3}",
+                ms(50),
+                ms(95),
+                ms(99),
+                ms(100)
+            ));
+        }
+        if over.is_empty() {
+            Ok(())
+        } else {
+            Err("typing delay >= 16 ms")
+        }
+    }
+}
+
 fn finish(result: Result<(), &'static str>) {
     RESULT.set(result);
     if let Err(e) = slint::quit_event_loop() {
@@ -250,6 +358,7 @@ pub fn attach(
     ui: &Pad,
     start: Instant,
     probe: bool,
+    typing: bool,
     report: impl Fn(&'static str, String) + 'static,
 ) {
     let handle = ui.as_weak();
@@ -261,6 +370,11 @@ pub fn attach(
     let mut paint: Option<Shown> = None;
     // A synchronous write between the first two pages would stall the scroll.
     let mut notes = Vec::new();
+    let mut typing = typing.then(|| Typing {
+        place: 0,
+        key: 0,
+        samples: Vec::new(),
+    });
     OBSERVER.set(Some(Box::new(move |event| {
         let Some(w) = handle.upgrade() else {
             return;
@@ -331,6 +445,43 @@ pub fn attach(
             return;
         }
         let [entered, sent, started, finished, arrived, ready] = times;
+        if let Some(typing) = &mut typing {
+            last = Some(now);
+            let sample = [
+                Duration::ZERO,
+                sent - entered,
+                started - sent,
+                finished - started,
+                arrived - finished,
+                ready - arrived,
+                before - ready,
+                drawn - before,
+                now - entered,
+                ink.map_or(Duration::ZERO, |p| p.end - p.begin),
+                ink.map_or(Duration::ZERO, |p| p.begin - p.queued),
+            ];
+            for line in notes.drain(..) {
+                benchmark_line(format_args!("{line}"));
+            }
+            match typing.next(&w, sample) {
+                Ok(Some(step)) => {
+                    // Uneven pauses, so that keys do not follow the display's rhythm.
+                    let pause = 40 + (typing.samples.len() as u64 * 7) % 17;
+                    let handle = handle.clone();
+                    slint::Timer::single_shot(Duration::from_millis(pause), move || {
+                        if let Some(w) = handle.upgrade() {
+                            w.invoke_benchmark_step(step);
+                        }
+                    });
+                }
+                Ok(None) => finish(typing.report()),
+                Err(e) => {
+                    benchmark_line(format_args!("{e}"));
+                    finish(Err(e));
+                }
+            }
+            return;
+        }
         if let Some(prev) = last {
             samples.push([
                 entered - prev,

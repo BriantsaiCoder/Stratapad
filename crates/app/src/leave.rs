@@ -44,6 +44,7 @@ impl Ended {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Choice {
     Save,
+    Retry,
     SaveUtf8,
     Overwrite,
     SaveAs,
@@ -57,6 +58,7 @@ impl Choice {
     fn label(self) -> &'static str {
         match self {
             Self::Save => "儲存",
+            Self::Retry => "重試",
             Self::SaveUtf8 => "改存為 UTF-8",
             Self::Overwrite => "覆寫",
             Self::SaveAs => "另存新檔…",
@@ -128,7 +130,7 @@ impl Leave {
         self.choices.clear();
         let save = Save::default();
         match choice {
-            Choice::Save => Step::Save(save),
+            Choice::Save | Choice::Retry => Step::Save(save),
             Choice::SaveUtf8 => Step::Save(Save { utf8: true, ..save }),
             Choice::Overwrite => Step::Save(Save {
                 overwrite: true,
@@ -181,7 +183,7 @@ impl Leave {
             }
             Ended::Failed => {
                 let text = format!("無法儲存「{name}」。{why}\n你的修改仍保留在這裡。");
-                self.ask(text, &[Save, SaveAs, Stay], 0)
+                self.ask(text, &[Retry, SaveAs, Stay], 0)
             }
         }
     }

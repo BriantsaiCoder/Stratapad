@@ -1,6 +1,6 @@
 use super::file_error;
 use std::{io, path::Path, time::Instant};
-use stratapad_core::FileSource;
+use stratapad_core::{Buffer, Edit, FileSource};
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -80,9 +80,63 @@ pub fn run(path: &Path, mut out: impl io::Write) -> io::Result<()> {
     ).map_err(|e|file_error("write benchmark report for",path,e))
 }
 
+/// Save a copy with a few edits next to the file, then replace that copy.
+pub fn save(path: &Path, mut out: impl io::Write) -> io::Result<()> {
+    let copy = path.with_extension("bench-save");
+    if copy.try_exists()? {
+        return Err(file_error(
+            "keep the existing",
+            &copy,
+            io::ErrorKind::AlreadyExists.into(),
+        ));
+    }
+    let doc = FileSource::open(path).map_err(|e| file_error("open", path, e))?;
+    let index = doc
+        .start_index()
+        .and_then(|job| job.finish(&doc))
+        .map_err(|e| file_error("index", path, e))?;
+    let mut buffer = Buffer::new(index)?;
+    let result = (|| {
+        for (round, name) in ["create", "replace"].into_iter().enumerate() {
+            for part in 1..=3 {
+                let line = (buffer.lines() * part / 4).max(1);
+                let at = buffer.at(line, 0)?;
+                buffer.edit(at..at, "edited\n", Edit::Other, at..at)?;
+            }
+            let start = Instant::now();
+            let stamp = buffer
+                .snapshot()
+                .save(&copy, None, &Default::default(), &Default::default())
+                .map_err(|e| file_error("save", &copy, io::Error::other(e)))?;
+            let elapsed = start.elapsed().as_secs_f64() * 1000.;
+            if stamp.bytes != doc.bytes() + 21 * (round as u64 + 1) {
+                return Err(io::Error::other("the copy has a wrong size"));
+            }
+            writeln!(out, "{name} bytes={} save_ms={elapsed:.1}", stamp.bytes)?;
+        }
+        Ok(())
+    })();
+    // The source stays open until here, and the copy is ours.
+    let removed = std::fs::remove_file(&copy);
+    result.and(removed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_save_is_timed_on_a_copy_that_does_not_stay() {
+        let dir = std::env::temp_dir().join(format!("stratapad-save-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("sample.txt");
+        std::fs::write(&path, "one\ntwo\nthree\nfour\n").unwrap();
+        let mut result = Vec::new();
+        save(&path, &mut result).unwrap();
+        let report = String::from_utf8(result).unwrap();
+        assert!(report.contains("create bytes=40 ") && report.contains("replace bytes=61 "));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn missing_document_identifies_preview_failure() {
         let missing = std::env::temp_dir()

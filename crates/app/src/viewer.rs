@@ -490,7 +490,8 @@ impl Document {
             self.finish_saving(saving);
             return Ok(true);
         }
-        if self.saving.is_some() {
+        // A message needs a page that brings it.
+        if self.saving.is_some() || self.notice.is_some() {
             return Ok(true);
         }
         if self.waiting {
@@ -1234,5 +1235,93 @@ mod tests {
         assert_eq!(tail.page.rows, ["three", "four"]);
         drop(doc);
         fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn edits_survive_outside_changes_until_the_reader_decides() {
+        use crate::editor::Go;
+        let dir = std::env::temp_dir().join(format!("stratapad-edit-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("sample.txt");
+        std::fs::write(&path, "one\ntwo").unwrap();
+        let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+        let mut doc = Document::open(&path, None, tx).unwrap();
+        let view = Viewport {
+            top: 1,
+            left: 0,
+            rows: 5,
+            width: 40,
+        };
+        let cancel = AtomicBool::new(false);
+        let frame = |doc: &mut Document| {
+            doc.frame(view, Spot::Line(1), false, false, false, &cancel)
+                .unwrap()
+        };
+        let insert = |text: &str| Command::Insert(text.into());
+        let save = |save| Command::Save(save);
+        let finish = |doc: &mut Document| {
+            while doc.saving() {
+                doc.advance().unwrap();
+                std::thread::yield_now();
+            }
+            doc.take_ended().unwrap().0
+        };
+        frame(&mut doc);
+        // Commands wait for the index of a small file, and their order counts.
+        let end = Command::Go {
+            to: Go::Bottom,
+            select: false,
+        };
+        doc.run(vec![insert("A"), end, insert("B")], false).unwrap();
+        let page = frame(&mut doc);
+        assert_eq!(page.page.rows, ["Aone", "twoB"]);
+        assert_eq!((page.caret, page.locked), (Some((2, 4)), None));
+        assert!(doc.dirty() && page.looks.iter().all(|look| look.changed));
+
+        // Another program replaces the file, so the open one stays intact.
+        let new = dir.join("new");
+        std::fs::write(&new, "changed outside").unwrap();
+        std::fs::rename(new, &path).unwrap();
+        assert!(!doc.changed(true), "the edits stay open");
+        assert!(doc.advance().unwrap(), "the message needs a page");
+        assert!(frame(&mut doc).notice.unwrap().contains("外部"));
+        assert!(!doc.changed(true) && !doc.advance().unwrap(), "told once");
+        doc.run(vec![save(Save::default())], false).unwrap();
+        assert_eq!(finish(&mut doc), Ended::Changed);
+        assert!(doc.dirty());
+        assert_eq!(std::fs::read(&path).unwrap(), b"changed outside");
+        let overwrite = Save {
+            overwrite: true,
+            ..Save::default()
+        };
+        doc.run(vec![save(overwrite)], false).unwrap();
+        assert_eq!(finish(&mut doc), Ended::Saved);
+        assert_eq!(std::fs::read(&path).unwrap(), b"Aone\ntwoB");
+        assert!(
+            !doc.dirty() && !doc.changed(true),
+            "its own save is no change"
+        );
+        assert!(frame(&mut doc).looks.iter().all(|look| !look.changed));
+
+        let copy = dir.join("copy.txt");
+        let other = Save {
+            path: Some(copy.clone()),
+            ..Save::default()
+        };
+        doc.run(vec![insert("C"), save(other)], false).unwrap();
+        assert_eq!(finish(&mut doc), Ended::Saved);
+        assert_eq!(frame(&mut doc).path, copy);
+        assert_eq!(std::fs::read(&copy).unwrap(), b"Aone\ntwoBC");
+        assert_eq!(std::fs::read(&path).unwrap(), b"Aone\ntwoB");
+        // From now on the copy is the file to watch.
+        std::fs::write(&path, "ignored").unwrap();
+        assert!(!doc.changed(true));
+        std::fs::write(&copy, "again").unwrap();
+        assert!(doc.changed(true));
+
+        doc.run(vec![Command::Allow(false), insert("D")], false)
+            .unwrap();
+        assert!(frame(&mut doc).notice.unwrap().contains("允許編輯"));
+        drop(doc);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

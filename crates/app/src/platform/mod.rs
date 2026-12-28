@@ -329,6 +329,26 @@ pub fn pick(
     Ok(Some(std::ffi::OsString::from_wide(&path[..len]).into()))
 }
 
+/// The name is an argument after the options, so it cannot become one of them
+/// or a part of the script.
+#[cfg(target_os = "macos")]
+fn script_with(run: &mut std::process::Command, line: &str, name: &std::ffi::OsStr) {
+    run.args(["-e", "on run argv", "-e", line, "-e", "end run", "--"]);
+    run.arg(name);
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn a_file_name_is_never_read_as_a_script() {
+    for name in ["-ereturn 1", "-e", "--", "a\" & 1"] {
+        let mut run = std::process::Command::new("/usr/bin/osascript");
+        script_with(&mut run, "return item 1 of argv", name.as_ref());
+        let out = run.output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(text.trim_end(), name, "{:?}", out.stderr);
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub fn pick(
     _: &slint::Window,
@@ -337,16 +357,8 @@ pub fn pick(
     use std::os::unix::ffi::OsStringExt;
     let mut run = std::process::Command::new("/usr/bin/osascript");
     if let Some(old) = save {
-        // The name is an argument, so it cannot become part of the script.
-        run.args([
-            "-e",
-            "on run argv",
-            "-e",
-            "POSIX path of (choose file name default name (item 1 of argv))",
-            "-e",
-            "end run",
-        ]);
-        run.arg(old.file_name().unwrap_or_default());
+        let ask = "POSIX path of (choose file name default name (item 1 of argv))";
+        script_with(&mut run, ask, old.file_name().unwrap_or_default());
     } else {
         run.args(["-e", "POSIX path of (choose file)"]);
     }
