@@ -110,11 +110,12 @@ impl Request {
     /// other errors, because it works once the file is available again.
     fn reject(&mut self, kind: io::ErrorKind) {
         (self.spot, self.view.left) = (self.shown.0, self.shown.1);
-        // The next page while following does not answer a refused input.
-        self.failed = kind != io::ErrorKind::InvalidInput;
-        if !self.failed {
+        let refused = kind == io::ErrorKind::InvalidInput && self.encoding != self.shown.2;
+        if refused {
             self.encoding = self.shown.2.clone();
         }
+        // The next page while following does not answer a refused input.
+        self.failed = !refused;
     }
     /// Read the same path again and stay where the reader was.
     fn reopen(&mut self) {
@@ -203,9 +204,9 @@ fn ready(
     }
 }
 
-/// Whether the reader has been told about this error already. A dismissed
-/// message returns only for a new input, another error or after a page.
-fn repeated(told: &mut Option<io::ErrorKind>, now: Option<io::ErrorKind>, manual: bool) -> bool {
+/// Whether the reader has seen this message already. A dismissed one returns
+/// only for a new input, another message or after a page.
+fn repeated(told: &mut Option<&'static str>, now: Option<&'static str>, manual: bool) -> bool {
     let before = std::mem::replace(told, now);
     !manual && now.is_some() && now == before
 }
@@ -296,11 +297,14 @@ fn worker(
             // the page and open it again shortly.
             Err(e) if follow && outdated(&e) => {
                 document = None;
+                if manual {
+                    revision = 0; // The input is still unanswered.
+                }
                 continue;
             }
             Err(e) => Err(e),
         };
-        let error = result.as_ref().err().map(io::Error::kind);
+        let error = result.as_ref().err().map(platform::read_error);
         if repeated(&mut told, error, manual) {
             continue;
         }
@@ -1087,6 +1091,11 @@ mod tests {
         req.reject(open(&req).err().unwrap().kind());
         assert!(open(&req).is_ok());
         assert!(!req.failed, "a later page keeps the message");
+        // Nobody chose this one just now: the file changed under it.
+        req.encoding = Some("big5".into());
+        req.settle();
+        req.reject(io::ErrorKind::InvalidInput);
+        assert!(req.failed, "the next page clears the message");
         // A busy file says nothing about the encoding.
         req.encoding = Some("big5".into());
         req.reject(io::ErrorKind::PermissionDenied);
@@ -1096,7 +1105,7 @@ mod tests {
 
     #[test]
     fn an_error_is_told_once_until_something_else_happens() {
-        let (gone, busy) = (io::ErrorKind::NotFound, io::ErrorKind::PermissionDenied);
+        let (gone, busy) = ("gone", "busy");
         let mut told = None;
         for (now, manual, silent) in [
             (Some(gone), false, false),

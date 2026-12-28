@@ -188,6 +188,7 @@ impl Document {
             self.stale = true;
             self.job = None;
             self.waiting = false;
+            self.partial = false;
         }
         self.stale
     }
@@ -616,6 +617,14 @@ mod tests {
                     "{top}"
                 );
             }
+            // Nothing completes the page of a file that changed meanwhile.
+            let (tx, _) = std::sync::mpsc::sync_channel(1);
+            let mut doc = Document::open(&path, None, tx).unwrap();
+            assert_eq!(show(&mut doc, 1).1, 5);
+            assert!(doc.interval(false) < Duration::from_millis(100));
+            fs::write(&path, "new").unwrap();
+            assert!(doc.changed(&path, true));
+            assert!(doc.interval(false) > Duration::from_secs(1));
         }
         fs::remove_file(path).unwrap();
     }
