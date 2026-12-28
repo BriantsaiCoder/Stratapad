@@ -27,7 +27,7 @@ Assert-Rejected ($fixture -replace '^frame 901 .*','frame 901 2 1 0 0 0 0 0 0')
 $edge = @('trace2 1 2048 1316 60000 2 0 0','frame 1 0 0 0 0 0 0 0 1',
     'frame 4 1 8000001 8000001 14000001 14000001 14000001 14000001 16000001','trace_end')
 $r=Read-FrameTrace $edge Drag 0
-if ($r.CallbackBudgetMet -or $r.SlowRows.Count -ne 1 -or $r.OverBudget.Count -ne 1 -or $r.Draw.P99 -ne 2) { throw 'Boundary error' }
+if ($r.CallbackBudgetMet -or $r.SlowRows.Count -ne 1 -or $r.OverBudget.Count -ne 1 -or $r.Draw.P99 -ne 2 -or $r.OverPages[0] -ne 4) { throw 'Boundary error' }
 if ($r.Intervals -or $r.OpenToMovementMs -ne 16 -or $r.Gesture -ne 'Unverified' -or $r.FirstMovementRow -ne 4) { throw 'Warm-up or gesture error' }
 $wheel = @($edge[0..2]) + @('frame 361 20000001 20000001 20000001 20000001 20000001 20000001 20000001 41000001','trace_end')
 $r=Read-FrameTrace $wheel Wheel 0
@@ -78,6 +78,24 @@ if ($r.OverBudget.Count -ne 2 -or $r.SlowUi.Count -ne 1 -or $r.SlowUi[0].Stage -
 $r=Read-FrameTrace ($heavy+'frame 361 20000001 20000001 20000001 20000001 20000001 20000001 20000001 20000002'+
     'frame 364 30000001 30000001 30000001 30000001 30000001 30000001 30000001 30000002'+'trace_end') Drag 0
 if ($r.CallbackBudgetMet -or $r.OverBudget.Count -ne 2) { throw 'Opening work before a movement' }
+# Over-limit pages pass only when a computation without the viewer is over at least as often.
+$page=@{Frames=300; OverPages=@(4); SlowUi=@(); UnpairedPrefetch=0}
+$calm=[long[]](@(2000000)*300)
+$busy=[long[]]($calm[0..298]+16000000L)
+if ((Get-ControlVerdict @($page) @($calm,$busy)).PageLimitMet -or !(Get-ControlVerdict @($page) @($busy,$busy)).PageLimitMet) { throw 'Control comparison' }
+$page.OverPages=@()
+$r=Get-ControlVerdict @($page) @($calm,$calm)
+if (!$r.PageLimitMet -or $r.Samples -ne 600 -or $r.SegmentOver.Count -ne 2) { throw 'Control totals' }
+$page.SlowUi=@(@{Ms=9})
+if ((Get-ControlVerdict @($page) @($calm,$calm)).PageLimitMet) { throw 'Lost slow UI work' }
+$page.UnpairedPrefetch=1
+if ($null -ne (Get-ControlVerdict @($page) @($busy,$busy)).PageLimitMet) { throw 'Unknown page totals' }
+$heavy=[long[]](@(4000000)*300)
+foreach ($bad in @(,$calm),@($heavy,$heavy)) {
+    $rejected=$false
+    try { $null=Get-ControlVerdict @($page) $bad } catch { $rejected=$true }
+    if (!$rejected) { throw 'Accepted invalid control' }
+}
 $sent=0..119 | ForEach-Object { 1000000L + 400000L * $_ }
 $timing=Get-WheelTiming $sent $sent 24000000
 if ($timing.LongIntervals -or $timing.Under5Ms -or $timing.SendTicks.Count -ne 120 -or

@@ -46,6 +46,25 @@ function Add-UiBudget($Report) {
     $Report.SlowUi = @($Report.OverBudget | Where-Object { $_.Ms -ge 8 })
 }
 
+# Pages over a limit against a fixed 2 ms computation that ran around every round.
+function Get-ControlVerdict([object[]]$Runs, [object[]]$Segments) {
+    if ($Segments.Count -ne $Runs.Count + 1) { throw 'Incomplete control' }
+    $samples = @($Segments | ForEach-Object { $_ })
+    $spread = Get-Distribution $samples
+    # A heavier computation would excuse more pages.
+    if ($spread.P50 -gt 3) { throw 'Control computation is not 2 ms' }
+    $over = @($samples | Where-Object { $_ -ge 16000000 }).Count
+    $pages = ($Runs | ForEach-Object { $_.Frames } | Measure-Object -Sum).Sum
+    $pagesOver = ($Runs | ForEach-Object { $_.OverPages.Count + $_.SlowUi.Count } | Measure-Object -Sum).Sum
+    [ordered]@{
+        Computation=$spread; Samples=$samples.Count; Over=$over; OverPercent=100*$over/$samples.Count
+        SegmentOver=@($Segments | ForEach-Object { @($_ | Where-Object { $_ -ge 16000000 }).Count })
+        Pages=$pages; PagesOver=$pagesOver; PagesOverPercent=100*$pagesOver/$pages
+        # Unpaired read-ahead leaves the page totals unknown.
+        PageLimitMet=$(if (!@($Runs | Where-Object { $_.UnpairedPrefetch }).Count) { $pagesOver*$samples.Count -le $over*$pages })
+    }
+}
+
 function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode, [switch]$LegacyNoPrefetch) {
     if ($ExitCode -eq 124) { throw 'Viewer deadline exceeded' }
     if ($ExitCode -and ($ExitCode -ne 1 -or $Mode -ne 'Bench')) { throw "Abnormal exit $ExitCode" }
@@ -260,6 +279,10 @@ function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode, [switc
     $report.SlowRows = @($frames | Where-Object Work -ge 16000000 | ForEach-Object Row)
     $report.StallCandidates = @($frames | Where-Object Gap -ge 50000000 | ForEach-Object Row)
     $report.SlowWithPrefetch = @($frames | Where-Object WithPrefetch -ge 16000000 | ForEach-Object Row)
+    $report.OverPages = @($frames | Where-Object {
+        $_.WithPrefetch -ge 16000000 -or $_.Prepare -ge 8000000 -or $_.Apply -ge 8000000 -or
+        $_.Draw -ge 8000000 -or $_.Gap -ge 50000000
+    } | ForEach-Object Row)
     $report.CallbackBudgetMet = !$report.SlowWithPrefetch.Count -and $report.Draw.P99 -lt 2 -and
         $report.Prepare.Max -lt 8 -and $report.Apply.Max -lt 8 -and $report.Draw.Max -lt 8 -and
         !$report.SlowUi.Count

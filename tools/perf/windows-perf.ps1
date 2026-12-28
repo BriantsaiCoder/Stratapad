@@ -8,12 +8,14 @@ param(
     [string]$Baseline,
     [switch]$LegacyNoPrefetch,
     [switch]$Cold,
+    [switch]$Control,
     [string]$OutputRoot='target\perf'
 )
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 . "$PSScriptRoot\report.ps1"
 if ($Mode -eq 'Drag' -and $Baseline) { throw 'Manual drag gestures are not comparable' }
+if ($Control -and $Mode -in 'Blank','Idle') { throw 'Only page runs have a control' }
 $exePath=(Get-Item -LiteralPath $Exe).FullName
 $file=Get-Item -LiteralPath $Fixture
 $directory=(New-Item -ItemType Directory -Path (Join-Path $OutputRoot ([guid]::NewGuid()))).FullName
@@ -79,8 +81,69 @@ public static class WheelProbe {
 }
 '@
 }
+$segments=[Collections.Generic.List[object]]::new()
+if ($Control) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
+public static class ControlProbe {
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern SafeWaitHandle CreateWaitableTimerExW(IntPtr attr, IntPtr name, uint flags, uint access);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool SetWaitableTimer(SafeWaitHandle timer, ref long due, int period, IntPtr callback, IntPtr arg, bool resume);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern uint WaitForSingleObject(SafeWaitHandle timer, uint timeout);
+    static int loops;
+    static double sink;
+    static long Compute(int count) {
+        long start = Stopwatch.GetTimestamp();
+        double x = 1;
+        for (int i = 0; i < count; i++) x = x * 1.0000001 + 1e-9;
+        long ticks = Stopwatch.GetTimestamp() - start;
+        sink = x;
+        return ticks;
+    }
+    // Sporadic work runs slower than a tight loop, so calibrate at the pace of the measurement.
+    public static void Calibrate() {
+        loops = 100000;
+        for (int i = 0; i < 3; i++) loops = (int)(loops * 2e6 / Run(2).OrderBy(t => t).ElementAt(120));
+    }
+    // Two threads, like the UI and text threads, wake 60 times a second. Returns nanoseconds.
+    public static long[] Run(int seconds) {
+        long hz = Stopwatch.Frequency;
+        var threads = Enumerable.Range(0, 2).Select(id => Task.Factory.StartNew(() => {
+            var ns = new long[seconds * 60];
+            using (var timer = CreateWaitableTimerExW(IntPtr.Zero, IntPtr.Zero, 2, 0x100002)) {
+                if (timer.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error(), "Control timer");
+                long start = Stopwatch.GetTimestamp();
+                for (int i = 0; i < ns.Length; i++) {
+                    long remaining;
+                    while ((remaining = start + (i + 1) * hz / 60 - Stopwatch.GetTimestamp()) > 0) {
+                        long due = -Math.Max(1L, remaining * 10000000L / hz);
+                        if (!SetWaitableTimer(timer, ref due, 0, IntPtr.Zero, IntPtr.Zero, false) ||
+                            WaitForSingleObject(timer, 1000) != 0)
+                            throw new Win32Exception(Marshal.GetLastWin32Error(), "Control wait");
+                    }
+                    ns[i] = (long)(Compute(loops) * 1e9 / hz);
+                }
+            }
+            return ns;
+        }, TaskCreationOptions.LongRunning)).ToArray();
+        Task.WaitAll(threads);
+        return threads.SelectMany(t => t.Result).ToArray();
+    }
+}
+'@
+    [ControlProbe]::Calibrate()
+}
 Write-Host "Results: $directory"
 $reports = foreach ($round in 1..$Rounds) {
+    if ($Control) { $segments.Add([ControlProbe]::Run(10)) }
     if ($Cold) {
         # An unbuffered open makes NTFS drop the cached pages of an idle file.
         foreach ($path in $exePath,$file.FullName) {
@@ -185,6 +248,11 @@ $reports = foreach ($round in 1..$Rounds) {
 $reports=@($reports)
 $summary=[ordered]@{Schema=2; Mode=$Mode; ExeSHA256=$hash; FixtureSHA256=$inputHash; Bytes=$file.Length
     Hardware=$hardware; Runs=$reports; FullAcceptance='Not assessed'}
+if ($Control) {
+    $segments.Add([ControlProbe]::Run(10))
+    ConvertTo-Json $segments -Compress | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $directory 'control.json')
+    $summary.Control=Get-ControlVerdict $reports $segments
+}
 $summary | ConvertTo-Json -Depth 8 | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $directory 'report.json')
 if ($Baseline) { try {
     $old=Get-Content -LiteralPath $Baseline -Raw | ConvertFrom-Json
