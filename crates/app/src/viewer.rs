@@ -99,8 +99,6 @@ pub struct Document {
     progress: u64,
     modified: Option<std::time::SystemTime>,
     stale: bool,
-    /// The reader already said that this snapshot is outdated.
-    pub reported: bool,
 }
 
 pub struct Frame {
@@ -163,7 +161,6 @@ impl Document {
             partial: false,
             progress: 0,
             stale: false,
-            reported: false,
         })
     }
 

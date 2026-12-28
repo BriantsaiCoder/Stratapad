@@ -44,8 +44,8 @@ struct Request {
     paused: bool,
     // `view.top` is unused here, because only a read can settle the line.
     spot: Spot,
-    // The page on screen and its column, kept for reads that fail.
-    shown: (Spot, usize),
+    // The page on screen with its column and encoding, for reads that fail.
+    shown: (Spot, usize, Option<String>),
     // No page of the current path has been shown yet.
     fresh: bool,
     // No page of the current open has reached the screen yet.
@@ -72,7 +72,7 @@ impl Request {
             follow: false,
             paused: false,
             spot: Spot::Line(1),
-            shown: (Spot::Line(1), 0),
+            shown: (Spot::Line(1), 0, None),
             fresh: false,
             unseen: false,
             failed: false,
@@ -93,16 +93,28 @@ impl Request {
     }
     fn open(&mut self, path: PathBuf) {
         self.path = Some(path);
-        self.encoding = None;
         self.fresh = true;
         self.follow = false;
-        self.shown = (Spot::Line(1), 0);
-        self.restore();
+        self.encoding = None;
+        self.spot = Spot::Line(1);
+        self.view.left = 0;
+        self.settle();
         self.reopen();
     }
-    /// Forget movement that never reached the screen.
-    fn restore(&mut self) {
-        (self.spot, self.view.left) = self.shown;
+    /// The current position and encoding are on screen now.
+    fn settle(&mut self) {
+        self.shown = (self.spot, self.view.left, self.encoding.clone());
+    }
+    /// Forget movement that never reached the screen. Forget an encoding the
+    /// file can never have too, or every later read would fail. Keep it after
+    /// other errors, because it works once the file is available again.
+    fn reject(&mut self, kind: io::ErrorKind) {
+        (self.spot, self.view.left) = (self.shown.0, self.shown.1);
+        // The next page while following does not answer a refused input.
+        self.failed = kind != io::ErrorKind::InvalidInput;
+        if !self.failed {
+            self.encoding = self.shown.2.clone();
+        }
     }
     /// Read the same path again and stay where the reader was.
     fn reopen(&mut self) {
@@ -187,11 +199,15 @@ fn ready(
             *document = None;
             Ok(true)
         }
-        // Say it once. A dismissed message returns only when the reader asks
-        // for content that is gone.
-        Err(_) if changed && doc.reported && !manual => Ok(false),
         Err(e) => Err(e),
     }
+}
+
+/// Whether the reader has been told about this error already. A dismissed
+/// message returns only for a new input, another error or after a page.
+fn repeated(told: &mut Option<io::ErrorKind>, now: Option<io::ErrorKind>, manual: bool) -> bool {
+    let before = std::mem::replace(told, now);
+    !manual && now.is_some() && now == before
 }
 
 /// A page or an error on its way to the window, and whether it answers an input.
@@ -222,6 +238,7 @@ fn worker(
     let mut generation = 0;
     let mut revision = 0;
     let mut follow = false;
+    let mut told = None;
     let mailbox = Arc::new(Mutex::new(None));
     loop {
         let timed = if let Some(doc) = &document {
@@ -283,8 +300,9 @@ fn worker(
             }
             Err(e) => Err(e),
         };
-        if let (Err(e), Some(doc)) = (&result, &mut document) {
-            doc.reported |= e.kind() == io::ErrorKind::InvalidData;
+        let error = result.as_ref().err().map(io::Error::kind);
+        if repeated(&mut told, error, manual) {
+            continue;
         }
         let finished = Instant::now();
         let ahead = (manual && result.is_ok() && !follow && !req.paused)
@@ -316,7 +334,8 @@ fn worker(
                     pending.view.left = frame.left;
                     pending.extent = frame.page.columns.saturating_sub(req.view.width);
                     pending.total = frame.total;
-                    pending.shown = (frame.spot, frame.left);
+                    pending.settle();
+                    show_mode(&ui, &pending);
                     // Index progress must not wipe a message about the input.
                     if std::mem::take(&mut pending.failed) || manual {
                         ui.set_read_error(SharedString::default());
@@ -342,8 +361,8 @@ fn worker(
                     }
                 }
                 Err(e) => {
-                    pending.restore();
-                    pending.failed = true;
+                    pending.reject(e.kind());
+                    show_mode(&ui, &pending);
                     drop(pending);
                     if probe {
                         measure::benchmark_line(format_args!("viewer failed: {e}"));
@@ -409,8 +428,6 @@ fn text_job(ui: &Pad) -> text::Job {
 fn display(ui: &Pad, req: &Request, frame: Frame) -> Vec<text::Row> {
     show_name(ui, req);
     ui.set_indexing(frame.indexing);
-    ui.set_paused(req.paused && frame.total.is_none() && !frame.following);
-    ui.set_following(frame.following);
     ui.set_log(frame.log);
     ui.set_fraction(frame.fraction);
     let extent = frame.page.columns.saturating_sub(req.view.width);
@@ -436,6 +453,12 @@ fn display(ui: &Pad, req: &Request, frame: Frame) -> Vec<text::Row> {
     numbers.into_iter().zip(frame.page.rows).collect()
 }
 
+/// The buttons follow the request even when a read fails.
+fn show_mode(ui: &Pad, req: &Request) {
+    ui.set_paused(req.paused && req.total.is_none() && !req.follow);
+    ui.set_following(req.follow);
+}
+
 fn show_name(ui: &Pad, req: &Request) {
     let path = req.path.as_ref().unwrap();
     let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -444,8 +467,6 @@ fn show_name(ui: &Pad, req: &Request) {
 
 fn clear(ui: &Pad, req: &Request) -> Vec<text::Row> {
     show_name(ui, req);
-    ui.set_paused(false);
-    ui.set_following(false);
     ui.set_log(false);
     ui.set_fraction(0.);
     ui.set_horizontal(false);
@@ -1028,12 +1049,9 @@ mod tests {
         assert!(req.unseen);
         let mut document = Some(Document::open(&path, None, tx).unwrap());
         std::fs::write(&path, "one\ntwo\n").unwrap();
-        // The page is on screen: keep it and tell the reader once.
+        // The page is on screen: keep it and tell the reader.
         let e = ready(&mut document, &path, true, false, false).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
-        document.as_mut().unwrap().reported = true;
-        assert!(!ready(&mut document, &path, true, false, false).unwrap());
-        assert!(ready(&mut document, &path, true, true, false).is_err());
         // Nothing is on screen: the message would replace the pending page.
         assert!(ready(&mut document, &path, true, false, req.unseen).unwrap());
         assert!(document.is_none());
@@ -1044,16 +1062,53 @@ mod tests {
         let mut req = Request::initial(Instant::now());
         req.open("a.log".into());
         req.spot = Spot::Line(500);
-        req.shown = (req.spot, 0);
+        req.settle();
         for _ in 0..10 {
             req.scroll(-19);
         }
-        req.restore();
+        req.reject(io::ErrorKind::NotFound);
         assert_eq!(req.spot, Spot::Line(500));
         req.open("missing.log".into());
         req.scroll(19);
-        req.restore();
+        req.reject(io::ErrorKind::NotFound);
         assert_eq!(req.spot, Spot::Line(1));
+    }
+
+    #[test]
+    fn an_encoding_the_file_cannot_have_does_not_block_later_reads() {
+        let path = std::env::temp_dir().join(format!("stratapad-bom-{}.txt", std::process::id()));
+        std::fs::write(&path, "\u{feff}中文").unwrap();
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let open = |req: &Request| Document::open(&path, req.encoding.as_deref(), tx.clone());
+        let mut req = Request::initial(Instant::now());
+        req.open(path.clone());
+        assert!(open(&req).is_ok());
+        req.encoding = Some("big5".into());
+        req.reject(open(&req).err().unwrap().kind());
+        assert!(open(&req).is_ok());
+        assert!(!req.failed, "a later page keeps the message");
+        // A busy file says nothing about the encoding.
+        req.encoding = Some("big5".into());
+        req.reject(io::ErrorKind::PermissionDenied);
+        assert_eq!(req.encoding.as_deref(), Some("big5"));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn an_error_is_told_once_until_something_else_happens() {
+        let (gone, busy) = (io::ErrorKind::NotFound, io::ErrorKind::PermissionDenied);
+        let mut told = None;
+        for (now, manual, silent) in [
+            (Some(gone), false, false),
+            (Some(gone), false, true),
+            (Some(gone), true, false),
+            (Some(gone), false, true),
+            (Some(busy), false, false),
+            (None, false, false),
+            (Some(busy), false, false),
+        ] {
+            assert_eq!(repeated(&mut told, now, manual), silent);
+        }
     }
 
     #[test]
@@ -1090,8 +1145,8 @@ mod tests {
             let frame = doc
                 .frame(req.view, req.spot, req.follow, true, &req.cancel)
                 .unwrap();
-            req.shown = (frame.spot, frame.left);
             req.spot = frame.spot;
+            req.settle();
             frame.page.rows
         };
         req.follow = true;
@@ -1100,7 +1155,7 @@ mod tests {
             req.follow = false;
             req.spot = away;
             // The writer was faster, so the read failed.
-            req.restore();
+            req.reject(io::ErrorKind::InvalidData);
             req.reopen();
             assert_eq!(show(&mut req), ["4", "5"], "{away:?}");
         }
