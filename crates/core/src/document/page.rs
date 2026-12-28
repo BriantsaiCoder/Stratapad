@@ -331,10 +331,20 @@ pub(super) fn complete(enc: &'static Encoding, data: &[u8]) -> usize {
         .unwrap_or(data.len())
 }
 
+/// The sign to show for a character that is invisible or breaks the row.
+fn sign(g: &str) -> Option<char> {
+    match g.chars().next()? {
+        c @ '\0'..='\x1f' => char::from_u32(0x2400 + c as u32),
+        '\x7f' => Some('␡'),
+        '\u{2028}' | '\u{2029}' => Some('␤'),
+        c => c.is_control().then_some('�'),
+    }
+}
+
 fn cell_width(g: &str, col: usize) -> usize {
     if g == "\t" {
         4 - col % 4
-    } else if g.chars().next().is_some_and(char::is_control) {
+    } else if sign(g).is_some() {
         1
     } else {
         g.width()
@@ -353,7 +363,6 @@ impl Page {
         } else {
             for g in text.graphemes(true) {
                 let tab = g == "\t";
-                let control = g.chars().next().is_some_and(char::is_control);
                 let width = cell_width(g, *col);
                 let end = *col + width;
                 if end > view.left && *col < right {
@@ -362,13 +371,8 @@ impl Page {
                             ' ',
                             end.min(right) - (*col).max(view.left),
                         ));
-                    } else if control {
-                        let code = g.chars().next().unwrap() as u32;
-                        row.push(match code {
-                            0..=31 => char::from_u32(0x2400 + code).unwrap(),
-                            127 => '␡',
-                            _ => '�',
-                        });
+                    } else if let Some(sign) = sign(g) {
+                        row.push(sign);
                     } else if row.len() < SAMPLE {
                         row.push_str(g);
                     }

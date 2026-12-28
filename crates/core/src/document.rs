@@ -1287,6 +1287,21 @@ mod tests {
     }
 
     #[test]
+    fn characters_that_break_a_row_are_shown_as_signs() {
+        sample("a\u{2028}b\u{2029}c\u{85}d\n".as_bytes(), |p| {
+            let doc = FileSource::open(p).unwrap();
+            let view = Viewport {
+                top: 1,
+                left: 0,
+                rows: 1,
+                width: 20,
+            };
+            let page = doc.page(None, view, &AtomicBool::new(false)).unwrap();
+            assert_eq!(page.rows, ["a␤b␤c�d"]);
+        });
+    }
+
+    #[test]
     fn late_nul_in_utf16_stays_readable_without_an_index() {
         let text = format!("{}a\0b\nend", "x\n".repeat(SAMPLE));
         let mut data = vec![0xff, 0xfe];

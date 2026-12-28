@@ -23,10 +23,11 @@ pub enum RunKind {
 
 /// Whether the text fonts draw this character as wide as its cells. Other
 /// fonts step in for the rest. Right-to-left letters stay joined regardless,
-/// because splitting them breaks their shapes and order.
+/// because splitting them breaks their shapes and order. Armenian is missing.
 fn fits(c: char) -> bool {
     matches!(c,
-        '\0'..'\u{900}'
+        '\0'..'\u{530}'
+        | '\u{590}'..'\u{900}'
         | '─'..='▟'
         | '\u{3000}'..='\u{9fff}'
         | '\u{ac00}'..='\u{d7a3}'
@@ -45,12 +46,14 @@ pub fn display_runs(text: &str) -> Vec<(usize, RunKind, &str)> {
         let width = g.width();
         let next = if width == 2 {
             RunKind::Wide
-        } else if g.starts_with(|c| matches!(c, '␀'..='␡')) {
+        } else if g.starts_with(|c| matches!(c, '␀'..='␡' | '␤')) {
             RunKind::Control
         } else {
             RunKind::Mono
         };
-        let fit = next == RunKind::Control || g.starts_with(fits);
+        // An emoji can start with a digit, a sign or an ideograph.
+        let emoji = g.contains(['\u{fe0f}', '\u{20e3}']);
+        let fit = next == RunKind::Control || g.starts_with(fits) && !emoji;
         if next != kind || !(fit && joins) {
             if offset > start {
                 result.push((origin, kind, &text[start..offset]));
@@ -115,6 +118,16 @@ mod tests {
                 (11, Mono, "ab")
             ]
         );
+        assert_eq!(
+            display_runs("1️⃣中文©️x"),
+            [
+                (0, Wide, "1️⃣"),
+                (2, Wide, "中文"),
+                (6, Wide, "©️"),
+                (8, Mono, "x")
+            ]
+        );
+        assert_eq!(display_runs("ԱԲ").len(), 2);
         // Right-to-left letters keep their order and joined forms.
         assert_eq!(display_runs("سلام"), [(0, Mono, "سلام")]);
     }
