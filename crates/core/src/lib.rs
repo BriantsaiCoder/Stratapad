@@ -21,9 +21,26 @@ pub enum RunKind {
     Control,
 }
 
+/// Whether the text fonts draw this character as wide as its cells. Other
+/// fonts step in for the rest. Right-to-left letters stay joined regardless,
+/// because splitting them breaks their shapes and order.
+fn fits(c: char) -> bool {
+    matches!(c,
+        '\0'..'\u{900}'
+        | '─'..='▟'
+        | '\u{3000}'..='\u{9fff}'
+        | '\u{ac00}'..='\u{d7a3}'
+        | '\u{fb1d}'..='\u{fdff}'
+        | '\u{fe70}'..='\u{fefc}'
+        | '\u{ff01}'..='\u{ff60}'
+        | '\u{20000}'..='\u{3ffff}')
+}
+
+/// Split a row where the font changes. Each run starts at its own column.
 pub fn display_runs(text: &str) -> Vec<(usize, RunKind, &str)> {
     let mut result = Vec::new();
     let (mut start, mut origin, mut col, mut kind) = (0, 0, 0, RunKind::Mono);
+    let mut joins = true;
     for (offset, g) in text.grapheme_indices(true) {
         let width = g.width();
         let next = if width == 2 {
@@ -33,7 +50,8 @@ pub fn display_runs(text: &str) -> Vec<(usize, RunKind, &str)> {
         } else {
             RunKind::Mono
         };
-        if next != kind {
+        let fit = next == RunKind::Control || g.starts_with(fits);
+        if next != kind || !(fit && joins) {
             if offset > start {
                 result.push((origin, kind, &text[start..offset]));
             }
@@ -41,6 +59,7 @@ pub fn display_runs(text: &str) -> Vec<(usize, RunKind, &str)> {
             origin = col;
             kind = next;
         }
+        joins = fit;
         col += width;
     }
     if start < text.len() {
@@ -79,6 +98,25 @@ mod tests {
                 (9, Mono, "x")
             ]
         );
+    }
+
+    /// Another font draws these, and its glyphs are not as wide as their cells.
+    #[test]
+    fn substituted_glyphs_do_not_shift_the_text_after_them() {
+        assert_eq!(
+            display_runs("🎉🎉中文✓ｱｱab"),
+            [
+                (0, Wide, "🎉"),
+                (2, Wide, "🎉"),
+                (4, Wide, "中文"),
+                (8, Mono, "✓"),
+                (9, Mono, "ｱ"),
+                (10, Mono, "ｱ"),
+                (11, Mono, "ab")
+            ]
+        );
+        // Right-to-left letters keep their order and joined forms.
+        assert_eq!(display_runs("سلام"), [(0, Mono, "سلام")]);
     }
 
     #[test]
