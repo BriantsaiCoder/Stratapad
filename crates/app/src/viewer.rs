@@ -16,25 +16,31 @@ pub fn seek(fraction: f32, lines: u64, rows: usize) -> u64 {
 struct Watch {
     watcher: Option<RecommendedWatcher>,
     dirty: Arc<AtomicBool>,
+    // Events were lost, so only the file itself can tell.
+    unsure: Arc<AtomicBool>,
 }
 
 impl Watch {
     // Watch the parent so a rename followed by recreation stays observable.
     fn new(path: &Path, wake: SyncSender<()>) -> Self {
         let dirty = Arc::new(AtomicBool::new(false));
-        let flag = dirty.clone();
+        let unsure = Arc::new(AtomicBool::new(false));
+        let flags = (dirty.clone(), unsure.clone());
         // Another program may report a different letter case for the same file.
         let fold = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
         let name = fold(path);
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-            if let Ok(e) = event
-                && !e.need_rescan()
-                && (e.kind.is_access()
-                    || !e.paths.is_empty() && !e.paths.iter().any(|p| fold(p) == name))
-            {
-                return;
+            match event {
+                Ok(e) if !e.need_rescan() => {
+                    if e.kind.is_access()
+                        || !e.paths.is_empty() && !e.paths.iter().any(|p| fold(p) == name)
+                    {
+                        return;
+                    }
+                    flags.0.store(true, Ordering::Release);
+                }
+                _ => flags.1.store(true, Ordering::Release),
             }
-            flag.store(true, Ordering::Release);
             let _ = wake.try_send(());
         })
         .ok()
@@ -42,7 +48,11 @@ impl Watch {
             w.watch(path.parent()?, RecursiveMode::NonRecursive).ok()?;
             Some(w)
         });
-        Self { watcher, dirty }
+        Self {
+            watcher,
+            dirty,
+            unsure,
+        }
     }
     fn changed(&self) -> bool {
         self.dirty.swap(false, Ordering::AcqRel)
@@ -61,6 +71,8 @@ pub struct Document {
     count: Option<u64>,
     // Every index slot was busy. Try again shortly.
     waiting: bool,
+    // The first page stopped at a huge row. Read the rest without being asked.
+    partial: bool,
     progress: u64,
     modified: Option<std::time::SystemTime>,
     stale: bool,
@@ -130,6 +142,7 @@ impl Document {
             index: None,
             count: None,
             waiting: false,
+            partial: false,
             progress: 0,
             stale: false,
             reported: false,
@@ -137,7 +150,7 @@ impl Document {
     }
 
     pub fn interval(&self, follow: bool) -> Duration {
-        if self.job.is_some() || self.waiting {
+        if self.job.is_some() || self.waiting || self.partial {
             Duration::from_millis(50)
         } else if follow {
             Duration::from_millis(350)
@@ -149,7 +162,9 @@ impl Document {
     }
 
     pub fn changed(&mut self, path: &Path, check: bool) -> bool {
-        if self.watch.changed()
+        let changed = self.watch.changed();
+        let check = self.watch.unsure.swap(false, Ordering::AcqRel) || check;
+        if changed
             || check
                 && !path.metadata().is_ok_and(|m| {
                     m.len() == self.source.bytes() && m.modified().ok() == self.modified
@@ -175,6 +190,9 @@ impl Document {
     pub fn advance(&mut self) -> io::Result<bool> {
         if self.waiting {
             self.start_index()?;
+        }
+        if self.partial {
+            return Ok(true);
         }
         let Some(job) = self.job.as_ref() else {
             return Ok(false);
@@ -212,6 +230,7 @@ impl Document {
         cancel: &AtomicBool,
     ) -> io::Result<Frame> {
         let src = &self.source;
+        src.allow_growth(follow);
         // A replacement can be binary even when its predecessor was a text log.
         let stop_follow = follow && src.binary();
         if stop_follow {
@@ -238,18 +257,27 @@ impl Document {
                 lines = Some(src.count_lines(cancel)?);
             }
             if let Some(lines) = lines {
+                let last = seek(1., lines, view.rows);
+                back = back.min(last - 1);
                 view.top = seek_to
                     .map_or(view.top, |p| {
                         seek(p, lines, view.rows).saturating_sub(back).max(1)
                     })
-                    .min(seek(1., lines, view.rows));
+                    .min(last);
             }
         }
-        let mut read = |view| {
+        // No index is coming that would complete a page cut by a huge row.
+        let settled = self.index.is_none() && (paused || src.binary());
+        // Show the first page at once and complete it right after.
+        let fill =
+            settled && (view.top > 1 || lines.is_some() || std::mem::take(&mut self.partial));
+        let mut read = |view, lines| {
             if tail_preview {
-                let (page, distance) = src.tail(view, back, cancel)?;
+                let (page, distance) = src.tail(self.index.as_ref(), view, back, cancel)?;
                 back = distance;
                 Ok(page)
+            } else if fill {
+                src.full_page(view, lines, cancel)
             } else if !paused
                 && !src.binary()
                 && let Some(index) = self.index.as_mut()
@@ -259,10 +287,10 @@ impl Document {
                 src.page(self.index.as_ref(), view, cancel)
             }
         };
-        let mut page = read(view);
+        let mut page = read(view, lines);
         if lines.is_none() && !tail_preview && view.top > 1 {
             let ended = match &page {
-                Ok(page) => (paused || src.binary()) && page.rows.len() < view.rows,
+                Ok(page) => settled && page.rows.len() < view.rows,
                 Err(e) => e.kind() == io::ErrorKind::InvalidInput,
             };
             // Only the line count tells where the last full screen starts.
@@ -272,7 +300,7 @@ impl Document {
                 let last = seek(1., count, view.rows);
                 if view.top > last {
                     view.top = last;
-                    page = read(view);
+                    page = read(view, lines);
                 }
             }
         }
@@ -280,8 +308,9 @@ impl Document {
         let left = view.left.min(page.columns.saturating_sub(view.width));
         if left != view.left {
             view.left = left;
-            page = read(view)?;
+            page = read(view, lines)?;
         }
+        self.partial = settled && page.cut;
         if self.index.is_none() {
             self.count = lines;
         }
@@ -334,6 +363,10 @@ impl Document {
             Some(Eol::Cr) => "CR",
             None => "無換行",
         };
+        let encoding = index
+            .map(|i| i.encoding)
+            .or(page.encoding)
+            .unwrap_or(src.encoding());
         Ok(Frame {
             page,
             top: view.top,
@@ -352,7 +385,7 @@ impl Document {
             } else {
                 "文字"
             },
-            encoding: index.map_or(src.encoding(), |i| i.encoding).name(),
+            encoding: encoding.name(),
             log: follow || (src.is_log() && !src.binary()),
             following: follow,
             indexing: self.job.is_some() || self.waiting,
@@ -512,6 +545,126 @@ mod tests {
         assert_eq!((mid.top, mid.page.rows), (5, rows(5..=7)));
         assert_eq!(mid.total, Some(10));
         assert_eq!(mid.progress, "未建文字索引");
+        drop(doc);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn rows_below_a_huge_row_stay_reachable() {
+        let path = std::env::temp_dir().join(format!("stratapad-huge-{}.log", std::process::id()));
+        let cancel = AtomicBool::new(false);
+        let view = |top| Viewport {
+            top,
+            rows: 20,
+            width: 20,
+            left: 0,
+        };
+        for (huge, paused) in [("\0".repeat(2 << 20), false), ("x".repeat(300_000), true)] {
+            let body: Vec<_> = (1..=40)
+                .map(|n| match n {
+                    5 | 25 => huge.clone(),
+                    n => n.to_string(),
+                })
+                .collect();
+            fs::write(&path, body.join("\n")).unwrap();
+            let (tx, _) = std::sync::mpsc::sync_channel(1);
+            let mut doc = Document::open(&path, None, tx).unwrap();
+            let show = |doc: &mut Document, top| {
+                let f = doc
+                    .frame(view(top), None, 0, false, paused, &cancel)
+                    .unwrap();
+                (f.top, f.page.rows.len(), f.page.rows.last().cloned())
+            };
+            // The first page appears without reading past the huge row, and
+            // the rest follows without any input.
+            assert_eq!(show(&mut doc, 1).1, 5);
+            assert!(doc.advance().unwrap());
+            assert_eq!(show(&mut doc, 1), (1, 20, Some("20".into())));
+            assert!(!doc.advance().unwrap());
+            for top in [21, 31, 800_000, 21] {
+                assert_eq!(show(&mut doc, top), (21, 20, Some("40".into())), "{top}");
+            }
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn following_decodes_late_legacy_text_and_survives_appends() {
+        let path = std::env::temp_dir().join(format!("stratapad-late-{}.log", std::process::id()));
+        let cancel = AtomicBool::new(false);
+        let view = |top| Viewport {
+            top,
+            rows: 2,
+            width: 20,
+            left: 0,
+        };
+        // The sampled start is plain ASCII. The text is 測試站 and 晶圓 in Big5.
+        let mut data = b"INFO ok\n".repeat(20_000);
+        data.extend(b"\xb4\xfa\xb8\xd5\xaf\xb8\n\xb4\xb9\xb6\xea");
+        fs::write(&path, &data).unwrap();
+        let (tx, _) = std::sync::mpsc::sync_channel(1);
+        let mut doc = Document::open(&path, None, tx).unwrap();
+        let expected = (vec!["測試站".to_owned(), "晶圓".to_owned()], "Big5");
+        let tail = doc.frame(view(1), None, 0, true, false, &cancel).unwrap();
+        assert_eq!((tail.page.rows, tail.encoding), expected);
+        // Cancelled indexing leaves the same guess to each page.
+        let page = doc
+            .frame(view(20_001), None, 0, false, true, &cancel)
+            .unwrap();
+        assert_eq!((page.page.rows, page.encoding), expected);
+        // The writer never waits for the reader.
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"\nmore")
+            .unwrap();
+        let tail = doc.frame(view(1), None, 0, true, false, &cancel).unwrap();
+        assert_eq!((tail.page.rows, tail.encoding), expected);
+        let strict = doc.frame(view(1), None, 0, false, true, &cancel);
+        assert_eq!(strict.err().unwrap().kind(), io::ErrorKind::InvalidData);
+        fs::write(&path, b"short").unwrap();
+        let short = doc.frame(view(1), None, 0, true, false, &cancel);
+        assert_eq!(short.err().unwrap().kind(), io::ErrorKind::InvalidData);
+        drop(doc);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn lost_events_check_the_file_before_calling_it_changed() {
+        let path = std::env::temp_dir().join(format!("stratapad-lost-{}.log", std::process::id()));
+        fs::write(&path, "one").unwrap();
+        let (tx, _) = std::sync::mpsc::sync_channel(1);
+        let mut doc = Document::open(&path, None, tx).unwrap();
+        doc.watch.dirty.store(false, Ordering::Release);
+        doc.watch.unsure.store(true, Ordering::Release);
+        assert!(!doc.changed(&path, false));
+        fs::write(&path, "one more").unwrap();
+        doc.watch.dirty.store(false, Ordering::Release);
+        doc.watch.unsure.store(true, Ordering::Release);
+        assert!(doc.changed(&path, false));
+        drop(doc);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn distance_from_the_end_stops_at_the_first_line() {
+        let path = std::env::temp_dir().join(format!("stratapad-back-{}.log", std::process::id()));
+        fs::write(&path, "1\n2\n3\n4\n5").unwrap();
+        let (tx, _) = std::sync::mpsc::sync_channel(1);
+        let mut doc = Document::open(&path, None, tx).unwrap();
+        doc.count = Some(5);
+        let view = Viewport {
+            top: 1,
+            rows: 3,
+            width: 20,
+            left: 0,
+        };
+        let cancel = AtomicBool::new(false);
+        let first = doc
+            .frame(view, Some(1.), 500, false, true, &cancel)
+            .unwrap();
+        assert_eq!((first.top, first.back), (1, 2));
         drop(doc);
         fs::remove_file(path).unwrap();
     }

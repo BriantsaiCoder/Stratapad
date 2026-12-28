@@ -34,6 +34,9 @@ use std::{
 use stratapad_core::{RunKind, Viewport};
 use viewer::{Document, Frame};
 
+/// Where a page starts: line, column, distance from the end and scrollbar.
+type Place = (u64, usize, u64, Option<f32>);
+
 #[derive(Clone)]
 struct Request {
     closed: bool,
@@ -45,8 +48,12 @@ struct Request {
     seek: Option<f32>,
     // Lines above the end while the total is still unknown.
     back: u64,
+    // The page on screen, kept for reads that fail.
+    shown: Place,
     // No page of the current path has been shown yet.
     fresh: bool,
+    // The banner reports a failed read, not a mistake in the input.
+    failed: bool,
     delta: i32,
     entered: Instant,
     sent: Instant,
@@ -68,7 +75,9 @@ impl Request {
             paused: false,
             seek: None,
             back: 0,
+            shown: (1, 0, 0, None),
             fresh: false,
+            failed: false,
             delta: 0,
             entered: start,
             sent: start,
@@ -92,7 +101,16 @@ impl Request {
         self.view.top = 1;
         self.view.left = 0;
         self.seek = None;
+        self.back = 0;
+        self.shown = self.place();
         self.reopen();
+    }
+    fn place(&self) -> Place {
+        (self.view.top, self.view.left, self.back, self.seek)
+    }
+    /// Forget movement that never reached the screen.
+    fn restore(&mut self) {
+        (self.view.top, self.view.left, self.back, self.seek) = self.shown;
     }
     /// Read the same path again and stay where the reader was.
     fn reopen(&mut self) {
@@ -138,6 +156,14 @@ fn stop_reads(requests: &Mutex<Request>, wake: &mpsc::SyncSender<()>) {
 fn request_close(requests: &Mutex<Request>, wake: &mpsc::SyncSender<()>, quit: impl FnOnce()) {
     stop_reads(requests, wake);
     quit();
+}
+
+/// The file is not the one that was opened any more.
+fn outdated(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+    )
 }
 
 fn worker(
@@ -226,6 +252,12 @@ fn worker(
                 Ok(frame)
             }
             Err(_) if req.cancel.load(Ordering::Relaxed) => continue,
+            // The log shrank or was replaced between opening and reading. Keep
+            // the page and open it again shortly.
+            Err(e) if follow && outdated(&e) => {
+                document = None;
+                continue;
+            }
             Err(e) => Err(e),
         };
         if let (Err(e), Some(doc)) = (&result, &mut document) {
@@ -269,6 +301,11 @@ fn worker(
                     if frame.total.is_some() {
                         pending.seek = None;
                     }
+                    pending.shown = pending.place();
+                    // Index progress must not wipe a message about the input.
+                    if std::mem::take(&mut pending.failed) || manual {
+                        ui.set_read_error(SharedString::default());
+                    }
                     drop(pending);
                     let rows = display(&ui, &req, frame);
                     if let Some(painter) = &painter {
@@ -290,6 +327,8 @@ fn worker(
                     }
                 }
                 Err(e) => {
+                    pending.restore();
+                    pending.failed = true;
                     drop(pending);
                     if probe {
                         measure::benchmark_line(format_args!("viewer failed: {e}"));
@@ -354,7 +393,6 @@ fn text_job(ui: &Pad) -> text::Job {
 
 fn display(ui: &Pad, req: &Request, frame: Frame) -> Vec<text::Row> {
     show_name(ui, req);
-    ui.set_read_error(SharedString::default());
     ui.set_indexing(frame.indexing);
     ui.set_paused(req.paused && frame.total.is_none() && !frame.following);
     ui.set_following(frame.following);
@@ -933,7 +971,11 @@ mod tests {
             let worker = thread::spawn(|| thread::sleep(Duration::from_secs(2)));
             if mode == "surface" {
                 // The file worker is done, but the text surface is stuck.
-                join_worker(thread::spawn(|| ()), probe, limit).unwrap();
+                let done = thread::spawn(|| ());
+                while !done.is_finished() {
+                    thread::yield_now();
+                }
+                join_worker(done, probe, limit).unwrap();
                 thread::sleep(Duration::from_secs(2));
             }
             join_worker(worker, probe, limit).unwrap();
@@ -966,6 +1008,29 @@ mod tests {
         assert_eq!(state(&req), (true, Some(1.), 501, 42), "reload stays put");
         req.open("next.log".into());
         assert_eq!(state(&req), (false, None, 1, 0));
+    }
+
+    #[test]
+    fn a_failed_read_returns_to_the_page_on_screen() {
+        let mut req = Request::initial(Instant::now());
+        req.open("a.log".into());
+        req.view.top = 500;
+        req.shown = req.place();
+        for _ in 0..10 {
+            req.scroll(-19);
+        }
+        req.restore();
+        assert_eq!(req.view.top, 500);
+        req.seek(1.);
+        req.shown = req.place();
+        req.scroll(-19);
+        req.restore();
+        assert_eq!((req.seek, req.back), (Some(1.), 0));
+        req.scroll(-3);
+        req.open("missing.log".into());
+        req.scroll(19);
+        req.restore();
+        assert_eq!((req.seek, req.back, req.view.top), (None, 0, 1));
     }
 
     #[test]
