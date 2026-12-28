@@ -1,3 +1,46 @@
+pub mod text;
+
+pub fn read_error(e: &std::io::Error) -> &'static str {
+    use std::io;
+    #[cfg(windows)]
+    {
+        use std::error::Error;
+        // Opening returns the OS error directly. A failed block read adds byte offsets.
+        let code = e
+            .raw_os_error()
+            .or_else(|| e.source()?.downcast_ref::<io::Error>()?.raw_os_error());
+        // ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION.
+        if matches!(code, Some(32 | 33)) {
+            return "檔案正由其他程式占用。請等候或關閉占用檔案的程式，再按「重新載入」。";
+        }
+    }
+    match e.kind() {
+        io::ErrorKind::NotFound => "找不到檔案。請檢查路徑，或重新開啟。",
+        io::ErrorKind::PermissionDenied => "沒有讀取權限。請確認檔案權限後重新載入。",
+        io::ErrorKind::InvalidInput => "請檢查行號、檔案類型或編碼與 BOM 是否一致。",
+        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {
+            "檔案已在外部變更。請重新載入以查看最新內容。"
+        }
+        _ => "讀取失敗。請檢查磁碟和連線，再重新載入。",
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn sharing_conflicts_explain_retry_and_do_not_mask_other_failures() {
+    use std::io;
+    for code in [32, 33] {
+        let err = io::Error::from_raw_os_error(code);
+        let message = read_error(&err);
+        assert!(
+            message.contains("占用") && message.contains("重新載入"),
+            "{message}"
+        );
+    }
+    assert!(read_error(&io::ErrorKind::PermissionDenied.into()).contains("權限"));
+    assert!(read_error(&io::Error::other("disk")).contains("磁碟"));
+}
+
 pub fn mono() -> &'static str {
     if cfg!(target_os = "macos") {
         "Menlo"
@@ -15,7 +58,7 @@ pub fn fit_window(window: &slint::Window) {
             if let Some(monitor) = win.current_monitor() {
                 let screen = monitor.size();
                 let size = win.outer_size();
-                if size.width > screen.width || size.height > screen.height {
+                if size.width > screen.width * 9 / 10 || size.height > screen.height * 9 / 10 {
                     window.set_maximized(true);
                 }
             }
@@ -23,14 +66,51 @@ pub fn fit_window(window: &slint::Window) {
     }
 }
 
-pub fn protect_ime_shortcuts(ui: &crate::ui::Pad) {
+pub fn protect_ime_shortcuts(ui: &crate::ui::Pad, dropped: impl Fn(std::path::PathBuf) + 'static) {
     use slint::ComponentHandle;
     use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
 
-    if cfg!(target_os = "windows") {
+    let handle = ui.as_weak();
+    ui.on_bypass_ime(move || {
+        if let Some(ui) = handle.upgrade()
+            && ui.get_digits()
+        {
+            ui.window().with_winit_window(|w| w.set_ime_allowed(false));
+        }
+    });
+    {
         // Microsoft Bopomofo can commit between Ctrl-down and the shortcut key.
         let handle = ui.as_weak();
-        ui.window().on_winit_window_event(move |_, event| {
+        let rescaled = std::cell::Cell::new(false);
+        ui.window().on_winit_window_event(move |window, event| {
+            if let WindowEvent::DroppedFile(path) = event
+                && handle.upgrade().is_some_and(|u| !u.get_composing())
+            {
+                dropped(path.clone());
+            }
+            if let WindowEvent::MouseInput { .. } = event
+                && let Some(ui) = handle.upgrade()
+                && ui.get_digits()
+            {
+                // Slint turns the input method on again for a click in the focused field.
+                slint::Timer::single_shot(Default::default(), move || ui.invoke_bypass_ime());
+            }
+            if !cfg!(target_os = "windows") {
+                return EventResult::Propagate;
+            }
+            match event {
+                WindowEvent::ScaleFactorChanged { .. } => rescaled.set(true),
+                // A maximized window keeps its size at a new scale, so no resize fits the layout
+                // to it. The software renderer panics if the layout is larger than its buffer.
+                WindowEvent::RedrawRequested if rescaled.take() => {
+                    let size = window.size().to_logical(window.scale_factor());
+                    let resized = slint::platform::WindowEvent::Resized { size };
+                    if let Err(error) = window.dispatch_event_with_result(resized) {
+                        tracing::error!(%error, ?size, "cannot fit the layout to the window");
+                    }
+                }
+                _ => {}
+            }
             let ctrl = match event {
                 WindowEvent::ModifiersChanged(mods) => mods.state().control_key(),
                 WindowEvent::Focused(false) => false,
@@ -70,4 +150,130 @@ pub fn exit_on_timeout() -> ! {
 #[cfg(not(windows))]
 pub fn exit_on_timeout() -> ! {
     std::process::exit(124)
+}
+
+/// Native window handle for the text surface. Zero where it is unsupported.
+pub fn window_id(window: &slint::Window) -> isize {
+    use slint::winit_030::{
+        WinitWindowAccessor,
+        winit::raw_window_handle::{HasWindowHandle, RawWindowHandle},
+    };
+    window
+        .with_winit_window(|w| match w.window_handle().ok()?.as_raw() {
+            RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+            _ => None,
+        })
+        .flatten()
+        .unwrap_or(0)
+}
+
+pub fn is_mac() -> bool {
+    cfg!(target_os = "macos")
+}
+pub fn cjk() -> &'static str {
+    if is_mac() {
+        "PingFang TC"
+    } else {
+        "Microsoft JhengHei"
+    }
+}
+
+#[cfg(windows)]
+#[allow(
+    unsafe_code,
+    reason = "System file picker with an owned UTF-16 result buffer"
+)]
+pub fn pick(window: &slint::Window) -> Result<Option<std::path::PathBuf>, ()> {
+    use std::os::windows::ffi::OsStringExt;
+
+    // OPENFILENAMEW uses one-byte packing only on Win32 x86.
+    #[cfg_attr(target_arch = "x86", repr(C, packed))]
+    #[cfg_attr(not(target_arch = "x86"), repr(C))]
+    struct OpenFile {
+        size: u32,
+        owner: isize,
+        instance: usize,
+        filter: *const u16,
+        custom: *mut u16,
+        max_custom: u32,
+        index: u32,
+        file: *mut u16,
+        capacity: u32,
+        short: *mut u16,
+        max_short: u32,
+        dir: *const u16,
+        title: *const u16,
+        flags: u32,
+        offset: u16,
+        extension: u16,
+        suffix: *const u16,
+        data: isize,
+        hook: usize,
+        template: *const u16,
+        reserved: usize,
+        reserved_value: u32,
+        extra: u32,
+    }
+    #[link(name = "comdlg32")]
+    unsafe extern "system" {
+        fn GetOpenFileNameW(dialog: *mut OpenFile) -> i32;
+        fn CommDlgExtendedError() -> u32;
+    }
+    let owner = match window_id(window) {
+        0 => return Err(()),
+        id => id,
+    };
+    let mut path = vec![0u16; 32768];
+    let filter: Vec<_> = "所有檔案\0*.*\0文字與記錄檔\0*.txt;*.log;*.csv\0\0"
+        .encode_utf16()
+        .collect();
+    // SAFETY: All fields are integers or nullable raw pointers. Zero means absent.
+    let mut dialog: OpenFile = unsafe { std::mem::zeroed() };
+    dialog.size = std::mem::size_of::<OpenFile>() as u32;
+    dialog.owner = owner;
+    dialog.filter = filter.as_ptr();
+    dialog.index = 1;
+    dialog.file = path.as_mut_ptr();
+    dialog.capacity = path.len() as u32;
+    // Explorer, no recent list, existing path/file, don't change process directory.
+    dialog.flags = 0x80000 | 0x02000000 | 0x0800 | 0x1000 | 0x08;
+    // SAFETY: The owner is live, the filter is double-NUL terminated and the buffers
+    // are retained until this synchronous modal call returns.
+    if unsafe { GetOpenFileNameW(&mut dialog) } == 0 {
+        // SAFETY: Reads the error from the preceding common dialog on this thread.
+        return if unsafe { CommDlgExtendedError() } == 0 {
+            Ok(None)
+        } else {
+            Err(())
+        };
+    }
+    let len = path.iter().position(|c| *c == 0).ok_or(())?;
+    Ok(Some(std::ffi::OsString::from_wide(&path[..len]).into()))
+}
+
+#[cfg(target_os = "macos")]
+pub fn pick(_: &slint::Window) -> Result<Option<std::path::PathBuf>, ()> {
+    use std::os::unix::ffi::OsStringExt;
+    let output = std::process::Command::new("/usr/bin/osascript")
+        .args(["-e", "POSIX path of (choose file)"])
+        .output()
+        .map_err(|_| ())?;
+    if !output.status.success() {
+        // AppleScript reports a user cancellation as error -128.
+        return if String::from_utf8_lossy(&output.stderr).contains("(-128)") {
+            Ok(None)
+        } else {
+            Err(())
+        };
+    }
+    let mut path = output.stdout;
+    if path.last() == Some(&b'\n') {
+        path.pop();
+    }
+    Ok(Some(std::ffi::OsString::from_vec(path).into()))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn pick(_: &slint::Window) -> Result<Option<std::path::PathBuf>, ()> {
+    Err(())
 }

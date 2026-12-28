@@ -5,12 +5,15 @@ use std::{
     io::{self, Read, Seek, SeekFrom},
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard, TryLockError,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{Receiver, SyncSender, sync_channel},
     },
     thread,
 };
+
+mod page;
+pub use page::{Page, Viewport};
 
 const SAMPLE: usize = 64 * 1024;
 
@@ -23,14 +26,21 @@ pub enum Drive {
 }
 
 pub struct FileSource {
+    #[cfg(test)]
+    reads: std::sync::atomic::AtomicUsize,
     pub drive: Drive,
     pub first_eol: Option<Eol>,
     file: Mutex<File>,
+    // Second handle, so visible rows never queue behind an index read.
+    spare: Mutex<File>,
     modified: Option<std::time::SystemTime>,
     pub preview: String,
     encoding: &'static Encoding,
     bom: usize,
+    explicit: bool,
     bytes: u64,
+    // Growth alone does not outdate a read, see `allow_growth`.
+    growing: AtomicBool,
     binary: AtomicBool,
     indexing: AtomicBool,
     log: bool,
@@ -38,11 +48,30 @@ pub struct FileSource {
     protected: bool,
 }
 
-fn detect(bytes: &[u8], eof: bool) -> &'static Encoding {
-    if std::str::from_utf8(bytes)
-        .err()
-        .is_none_or(|err| !eof && err.error_len().is_none())
-    {
+/// Each multibyte UTF-8 character has exactly one byte in this range.
+fn multibyte(valid: &[u8]) -> usize {
+    valid.iter().filter(|&&b| b >= 0xc0).count()
+}
+
+/// `seen` counts valid multibyte characters already read before `bytes`.
+fn detect(bytes: &[u8], eof: bool, seen: usize) -> &'static Encoding {
+    let (mut good, mut bad) = (seen, 0);
+    let mut rest = bytes;
+    while let Err(err) = std::str::from_utf8(rest) {
+        good += multibyte(&rest[..err.valid_up_to()]);
+        let Some(len) = err.error_len() else {
+            // A writer can stop inside its last character.
+            bad += usize::from(eof && good == 0);
+            rest = &[];
+            break;
+        };
+        bad += 1;
+        rest = &rest[err.valid_up_to() + len..];
+    }
+    good += multibyte(rest);
+    // Text in a legacy encoding rarely forms valid UTF-8 sequences, so a few
+    // damaged bytes must not change how the rest of the file is read.
+    if bad == 0 || good > 4 * bad {
         return UTF_8;
     }
     let mut detector = EncodingDetector::new(Iso2022JpDetection::Deny);
@@ -67,6 +96,10 @@ pub struct LineIndex {
     gaps: Vec<(u64, u64)>,
     pub encoding: &'static Encoding,
     pub long_line: bool,
+    spans: Vec<page::Span>,
+    window: page::Window,
+    // One conservative bound per checkpoint. Saturation still exceeds the cache limit.
+    row_bounds: Vec<u16>,
     lines: u64,
     pub eol: Option<Eol>,
 }
@@ -163,12 +196,20 @@ impl LineIndex {
 
     /// One-based logical line to absolute byte position, excluding the BOM.
     pub fn offset(&self, line: u64) -> io::Result<u64> {
+        self.locate(line, &AtomicBool::new(false))
+    }
+    fn locate(&self, line: u64, cancel: &AtomicBool) -> io::Result<u64> {
         if line == 0 || line > self.lines {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "line outside document",
             ));
         }
+        let (start, remaining) = self.anchor(line);
+        self.source.advance(start, remaining, cancel, None)
+    }
+
+    fn anchor(&self, line: u64) -> (u64, u64) {
         let mut start = self.checkpoints[((line - 1) / STEP) as usize];
         let mut remaining = (line - 1) % STEP;
         if let Some(&(number, pos)) =
@@ -178,15 +219,28 @@ impl LineIndex {
             start = pos;
             remaining = line - number;
         }
+        (start, remaining)
+    }
+}
+
+impl FileSource {
+    fn advance(
+        &self,
+        start: u64,
+        mut remaining: u64,
+        cancel: &AtomicBool,
+        initial: Option<&[u8]>,
+    ) -> io::Result<u64> {
         if remaining == 0 {
-            self.source.check()?;
+            self.check()?;
             return Ok(start);
         }
         let mut found = None;
-        self.source.scan(
+        self.scan(
             start,
             SAMPLE,
-            &AtomicBool::new(false),
+            cancel,
+            initial,
             |_, data| Ok(data.len()),
             |pos, _| {
                 remaining -= 1;
@@ -196,8 +250,8 @@ impl LineIndex {
                 remaining != 0
             },
         )?;
-        self.source.check()?;
-        found.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "line no longer present"))
+        self.check()?;
+        found.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "line outside document"))
     }
 }
 
@@ -246,22 +300,34 @@ impl FileSource {
     fn wide(&self) -> bool {
         self.encoding == encoding_rs::UTF_16LE || self.encoding == encoding_rs::UTF_16BE
     }
+    /// One index job and one viewport reader can each hold a handle.
+    fn reader(&self) -> io::Result<MutexGuard<'_, File>> {
+        match self.file.try_lock() {
+            Ok(file) => Ok(file),
+            Err(TryLockError::WouldBlock) => self
+                .spare
+                .lock()
+                .map_err(|_| io::Error::other("reader unavailable")),
+            Err(TryLockError::Poisoned(_)) => Err(io::Error::other("reader unavailable")),
+        }
+    }
     fn check(&self) -> io::Result<()> {
-        let file = self
-            .file
-            .lock()
-            .map_err(|_| io::Error::other("reader unavailable"))?;
-        self.validate(&file)
+        self.validate(&*self.reader()?)
     }
     fn validate(&self, file: &File) -> io::Result<()> {
         let meta = file.metadata()?;
-        if meta.len() != self.bytes || meta.modified().ok() != self.modified {
+        let grown = self.growing.load(Ordering::Relaxed) && meta.len() >= self.bytes;
+        if !grown && (meta.len() != self.bytes || meta.modified().ok() != self.modified) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "file changed; reopen it",
             ));
         }
         Ok(())
+    }
+    /// Accept bytes appended after opening. They leave this snapshot valid.
+    pub fn allow_growth(&self, allow: bool) {
+        self.growing.store(allow, Ordering::Relaxed);
     }
     pub fn read_at(&self, start: u64, data: &mut [u8]) -> io::Result<()> {
         self.read_block(start, data, &AtomicBool::new(false))
@@ -276,10 +342,7 @@ impl FileSource {
         if cancel.load(Ordering::Relaxed) {
             return Err(cancelled());
         }
-        let mut file = self
-            .file
-            .lock()
-            .map_err(|_| io::Error::other("reader unavailable"))?;
+        let mut file = self.reader()?;
         if cancel.load(Ordering::Relaxed) {
             return Err(cancelled());
         }
@@ -287,6 +350,8 @@ impl FileSource {
         if cancel.load(Ordering::Relaxed) {
             return Err(cancelled());
         }
+        #[cfg(test)]
+        self.reads.fetch_add(1, Ordering::Relaxed);
         file.seek(SeekFrom::Start(start))
             .and_then(|_| read_cancel(&mut *file, data, cancel))
             .map_err(|source| {
@@ -338,23 +403,36 @@ impl FileSource {
         let mut lines = 1u64;
         let mut counts = [0u64; 3];
         let mut encoding = self.encoding;
+        let mut seen = 0;
         let mut last = start;
-        let mut long_line = false;
+        let mut spans = Vec::new();
+        let mut max_row_bytes = 0;
+        let mut row_bounds = Vec::new();
         let unit = if self.wide() { 2 } else { 1 };
         self.scan(
             start,
             BLOCK,
             cancel,
+            None,
             |at, data| {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(cancelled());
                 }
                 let _ = progress.try_send(at);
-                if !self.wide() && memchr::memchr(0, data).is_some() {
+                let nul = if self.wide() {
+                    data.as_chunks::<2>().0.contains(&[0; 2])
+                } else {
+                    memchr::memchr(0, data).is_some()
+                };
+                if nul {
                     return Err(binary_error());
                 }
-                if self.bom == 0 && encoding == UTF_8 {
+                if !self.explicit && self.bom == 0 && encoding == UTF_8 {
                     let valid = Encoding::utf8_valid_up_to(data);
+                    // Enough evidence to outweigh any single damaged sample.
+                    if seen <= 4 * SAMPLE {
+                        seen += multibyte(&data[..valid]);
+                    }
                     if valid < data.len() {
                         // Reread up to three trailing bytes with the next block.
                         let pos = at + valid as u64;
@@ -363,17 +441,28 @@ impl FileSource {
                         }
                         let mut sample = vec![0; (self.bytes - pos).min(SAMPLE as u64) as usize];
                         self.read_block(pos, &mut sample, cancel)?;
-                        encoding = detect(&sample, pos + sample.len() as u64 == self.bytes);
+                        let eof = pos + sample.len() as u64 == self.bytes;
+                        encoding = detect(&sample, eof, seen);
+                        // Damage earlier in this block must not hide a
+                        // character that continues in the next one.
+                        if encoding == UTF_8 && at + (data.len() as u64) < self.bytes {
+                            return Ok(page::complete(UTF_8, data));
+                        }
                     }
                 }
                 Ok(data.len())
             },
             |offset, eol| {
                 let ending = if eol == Eol::CrLf { 2 * unit } else { unit };
-                long_line |= offset - last - ending >= SAMPLE as u64;
+                max_row_bytes = max_row_bytes.max(offset - last);
+                if offset - last - ending >= SAMPLE as u64 {
+                    spans.push(page::Span::new(lines, last, offset - ending, offset));
+                }
                 last = offset;
                 counts[eol as usize] += 1;
                 if lines.is_multiple_of(STEP) {
+                    row_bounds.push(u16::try_from(max_row_bytes).unwrap_or(u16::MAX));
+                    max_row_bytes = 0;
                     checkpoints.push(offset);
                     anchor = offset;
                 } else if offset - anchor >= BLOCK as u64 {
@@ -389,15 +478,43 @@ impl FileSource {
             .into_iter()
             .filter(|kind| counts[*kind as usize] > 0)
             .max_by_key(|kind| counts[*kind as usize]);
+        if self.bytes - last >= SAMPLE as u64 {
+            spans.push(page::Span::new(lines, last, self.bytes, self.bytes));
+        }
+        for span in &mut spans {
+            span.measure(self, encoding, cancel)?;
+        }
+        row_bounds.push(u16::try_from(max_row_bytes.max(self.bytes - last)).unwrap_or(u16::MAX));
         Ok(LineIndex {
             source: self.clone(),
             checkpoints,
             gaps,
             encoding,
-            long_line: long_line || self.bytes - last >= SAMPLE as u64,
+            long_line: !spans.is_empty(),
+            spans,
+            window: page::Window::default(),
+            row_bounds,
             lines,
             eol,
         })
+    }
+
+    /// Count lines without keeping positions, for files that have no text index.
+    pub fn count_lines(&self, cancel: &AtomicBool) -> io::Result<u64> {
+        let mut lines = 1;
+        self.scan(
+            self.bom as u64,
+            BLOCK,
+            cancel,
+            None,
+            |_, data| Ok(data.len()),
+            |_, _| {
+                lines += 1;
+                true
+            },
+        )?;
+        self.check()?;
+        Ok(lines)
     }
 
     // A pending CR is paired only with an immediately adjacent LF, even
@@ -407,6 +524,7 @@ impl FileSource {
         mut start: u64,
         limit: usize,
         cancel: &AtomicBool,
+        mut initial: Option<&[u8]>,
         mut block: impl FnMut(u64, &[u8]) -> io::Result<usize>,
         mut emit: impl FnMut(u64, Eol) -> bool,
     ) -> io::Result<()> {
@@ -416,8 +534,13 @@ impl FileSource {
         let mut buf = vec![0; (self.bytes - start).min(limit as u64) as usize];
         while start < self.bytes {
             let n = (self.bytes - start).min(buf.len() as u64) as usize;
-            let data = &mut buf[..n];
-            self.read_block(start, data, cancel)?;
+            let data = if let Some(first) = initial.take() {
+                debug_assert_eq!(first.len(), n);
+                first
+            } else {
+                self.read_block(start, &mut buf[..n], cancel)?;
+                &buf[..n]
+            };
             let n = block(start, data)?;
             let data = &data[..n];
             let mut hit = |at: u64, cr: bool| {
@@ -443,9 +566,6 @@ impl FileSource {
                     } else {
                         u16::from_be_bytes(*pair)
                     };
-                    if unit == 0 {
-                        return Err(binary_error());
-                    }
                     if matches!(unit, 10 | 13) && !hit(start + i as u64 * 2, unit == 13) {
                         return Ok(());
                     }
@@ -488,6 +608,18 @@ impl FileSource {
         self.long
     }
     pub fn open(path: &Path) -> io::Result<Arc<Self>> {
+        Self::open_with(path, None)
+    }
+
+    /// A BOM is authoritative. Refuse conflicting choices rather than hiding bytes.
+    pub fn open_as(path: &Path, label: &str) -> io::Result<Arc<Self>> {
+        let encoding = Encoding::for_label_no_replacement(label.as_bytes())
+            .filter(|e| *e != encoding_rs::ISO_2022_JP)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        Self::open_with(path, Some(encoding))
+    }
+
+    fn open_with(path: &Path, selected: Option<&'static Encoding>) -> io::Result<Arc<Self>> {
         if !path.metadata()?.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -495,6 +627,8 @@ impl FileSource {
             ));
         }
         let mut file = File::open(path)?;
+        // Every read validates its own handle against this metadata.
+        let spare = File::open(path)?;
         let metadata = file.metadata()?;
         if !metadata.is_file() {
             return Err(io::Error::new(
@@ -514,7 +648,14 @@ impl FileSource {
             )
         })?;
         let eof = metadata.len() == bytes.len() as u64;
-        let (encoding, bom) = Encoding::for_bom(&bytes).unwrap_or_else(|| (detect(&bytes, eof), 0));
+        let (encoding, bom) = Encoding::for_bom(&bytes)
+            .unwrap_or_else(|| (selected.unwrap_or_else(|| detect(&bytes, eof, 0)), 0));
+        if selected.is_some_and(|e| e != encoding) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "encoding conflicts with BOM",
+            ));
+        }
         let mut decoder = encoding.new_decoder_without_bom_handling();
         let mut preview =
             String::with_capacity(decoder.max_utf8_buffer_length(bytes.len()).unwrap());
@@ -543,10 +684,9 @@ impl FileSource {
             preview = preview.replace('\0', "␀");
         }
         let doc = Arc::new(Self {
-            #[cfg(windows)]
+            #[cfg(test)]
+            reads: std::sync::atomic::AtomicUsize::new(0),
             drive: crate::file_source::drive_hint(path),
-            #[cfg(not(windows))]
-            drive: Drive::Unknown,
             first_eol: preview
                 .find(['\r', '\n'])
                 .and_then(|at| match &preview.as_bytes()[at..] {
@@ -556,18 +696,23 @@ impl FileSource {
                     _ => Some(Eol::Lf),
                 }),
             file: Mutex::new(file),
+            spare: Mutex::new(spare),
             modified: metadata.modified().ok(),
             preview,
             encoding,
             bom,
+            explicit: selected.is_some(),
             bytes: metadata.len(),
+            growing: AtomicBool::new(true),
             binary: AtomicBool::new(binary),
             indexing: AtomicBool::new(false),
             log,
             long,
             protected: metadata.permissions().readonly(),
         });
+        // A log may grow while it opens. Its first bytes stay valid.
         doc.check()?;
+        doc.allow_growth(false);
         Ok(doc)
     }
 }
@@ -611,6 +756,339 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_read_ahead_never_populates_another_snapshot() {
+        let flag = AtomicBool::new(false);
+        let view = Viewport {
+            top: 1,
+            left: 0,
+            rows: 12,
+            width: 20,
+        };
+        for marker in ["alpha", "bravo"] {
+            sample(format!("{marker}\n").repeat(100).as_bytes(), |path| {
+                let mut src = FileSource::open(path).unwrap();
+                Arc::get_mut(&mut src).unwrap().drive = Drive::Fixed;
+                let mut index = src.start_index().unwrap().finish(&src).unwrap();
+                assert!(index.window.rows.is_empty());
+                let first = index.visible(view, &flag).unwrap();
+                assert_eq!(first.rows, vec![marker; view.rows]);
+                index.visible(Viewport { top: 4, ..view }, &flag).unwrap();
+                flag.store(true, Ordering::Relaxed);
+                assert_eq!(index.prefetch(&flag), Some("cancelled"));
+                assert!(!index.window.rows.contains_key(&16));
+                flag.store(false, Ordering::Relaxed);
+                let next = index.visible(Viewport { top: 7, ..view }, &flag).unwrap();
+                assert_eq!(next.rows, first.rows);
+                index.visible(Viewport { rows: 65, ..view }, &flag).unwrap();
+                assert!(index.window.rows.is_empty());
+            });
+        }
+    }
+
+    #[test]
+    fn window_matches_direct_pages_across_direction_and_geometry_changes() {
+        let data = (1..=1200)
+            .map(|n| format!("{n}\t中e\u{301}{}\r\n", "*".repeat(n % 53)))
+            .collect::<String>();
+        let wide = std::iter::once(0xfeff)
+            .chain(data.encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>();
+        for bytes in [data.as_bytes(), wide.as_slice()] {
+            sample(bytes, |path| {
+                let mut src = FileSource::open(path).unwrap();
+                Arc::get_mut(&mut src).unwrap().drive = Drive::Fixed;
+                let mut index = src.start_index().unwrap().finish(&src).unwrap();
+                let flag = AtomicBool::new(false);
+                for (top, left, width, rows) in [
+                    (1, 0, 32, 20),
+                    (4, 0, 32, 20),
+                    (7, 0, 32, 20),
+                    (5, 0, 32, 20),
+                    (900, 0, 32, 20),
+                    (897, 0, 32, 20),
+                    (1000, 0, 32, 20),
+                    (997, 0, 32, 20),
+                    (984, 0, 32, 20),
+                    (981, 3, 24, 20),
+                    (987, 3, 24, 18),
+                    (1198, 0, 24, 18),
+                    (1201, 0, 24, 18),
+                ] {
+                    let view = Viewport {
+                        top,
+                        left,
+                        width,
+                        rows,
+                    };
+                    let expected = src.page(Some(&index), view, &flag).unwrap();
+                    let result = index.visible(view, &flag).unwrap();
+                    assert_eq!(result.rows, expected.rows);
+                    assert_eq!(result.columns, expected.columns);
+                    let attempted = index.prefetch(&flag);
+                    if !src.wide() && (top == 4 || top == 897) {
+                        assert_eq!(attempted, Some("ready"));
+                        assert!(
+                            index
+                                .window
+                                .rows
+                                .contains_key(&if top == 4 { 47 } else { 873 })
+                        );
+                    }
+                    assert!(index.window.rows.len() <= rows + 48);
+                }
+                let view = Viewport {
+                    top: 1201,
+                    left: 0,
+                    width: 24,
+                    rows: 18,
+                };
+                flag.store(true, Ordering::Relaxed);
+                assert_eq!(
+                    index.visible(view, &flag).err().unwrap().kind(),
+                    io::ErrorKind::Interrupted
+                );
+                flag.store(false, Ordering::Relaxed);
+                fs::OpenOptions::new()
+                    .append(true)
+                    .open(path)
+                    .unwrap()
+                    .write_all(b"x")
+                    .unwrap();
+                assert!(index.visible(view, &flag).is_err());
+            });
+        }
+    }
+
+    #[test]
+    fn cancelled_cache_hit_cannot_return_a_page_after_waiting_for_the_file() {
+        sample(b"first\nsecond\n", |path| {
+            let mut src = FileSource::open(path).unwrap();
+            Arc::get_mut(&mut src).unwrap().drive = Drive::Fixed;
+            let mut index = src.start_index().unwrap().finish(&src).unwrap();
+            let view = Viewport {
+                top: 1,
+                left: 0,
+                width: 10,
+                rows: 2,
+            };
+            let flag = AtomicBool::new(false);
+            index.visible(view, &flag).unwrap();
+            assert!(!index.window.rows.is_empty());
+            let lock = (src.file.lock().unwrap(), src.spare.lock().unwrap());
+            let (started, wait) = sync_channel(0);
+            std::thread::scope(|scope| {
+                let reader = scope.spawn(|| {
+                    started.send(()).unwrap();
+                    index.visible(view, &flag).err().map(|e| e.kind())
+                });
+                wait.recv().unwrap();
+                flag.store(true, Ordering::Relaxed);
+                drop(lock);
+                assert_eq!(reader.join().unwrap(), Some(io::ErrorKind::Interrupted));
+            });
+        });
+    }
+
+    #[test]
+    fn rejected_window_keeps_graphemes_after_same_size_rewrite() {
+        let original = format!("{}\n", "a".repeat(79)).repeat(3000);
+        for (skip, cluster, width) in [(0, "e\u{0301}", 1), (240, "👩‍💻", 2)] {
+            sample(original.as_bytes(), |p| {
+                let mut src = FileSource::open(p).unwrap();
+                Arc::get_mut(&mut src).unwrap().drive = Drive::Fixed;
+                let mut index = src.start_index().unwrap().finish(&src).unwrap();
+                // Put the first scalar just before the old prefix-dependent split.
+                let left = 2 * SAMPLE - 4 - skip - cluster.chars().next().unwrap().len_utf8();
+                let mut writer = fs::OpenOptions::new().write(true).open(p).unwrap();
+                writer.write_all(&original.as_bytes()[..skip]).unwrap();
+                writer.write_all(&vec![b'a'; left]).unwrap();
+                writeln!(writer, "{cluster}").unwrap();
+                writer.set_modified(src.modified.unwrap()).unwrap();
+                drop(writer);
+                let flag = AtomicBool::new(false);
+                let view = Viewport {
+                    top: 1 + (skip / 80) as u64,
+                    rows: 1,
+                    left,
+                    width,
+                };
+                assert!(index.fits_block(view));
+                let direct = src.page(Some(&index), view, &flag).unwrap();
+                let cached = index.visible(view, &flag).unwrap();
+                assert_eq!(direct.rows, [cluster]);
+                assert_eq!(cached.columns, direct.columns);
+                assert_eq!(cached.rows, direct.rows);
+            });
+        }
+    }
+
+    #[test]
+    fn rejected_window_reuses_the_initial_read() {
+        for (at, byte) in [(30 * 80 - 1, b'\r'), (4 * 80, 0xff)] {
+            let mut data = format!("{}\n", "a".repeat(79)).repeat(3000).into_bytes();
+            data[at] = byte;
+            data.extend_from_slice(format!("{}\n", "b".repeat(2048)).as_bytes());
+            sample(&data, |p| {
+                let mut src = FileSource::open_as(p, "utf-8").unwrap();
+                Arc::get_mut(&mut src).unwrap().drive = Drive::Fixed;
+                let mut index = src.start_index().unwrap().finish(&src).unwrap();
+                let flag = AtomicBool::new(false);
+                for top in [4, 1] {
+                    let view = Viewport {
+                        top,
+                        rows: 20,
+                        width: 32,
+                        left: 0,
+                    };
+                    assert!(index.fits_block(view));
+                    let expected = src.page(Some(&index), view, &flag).unwrap();
+                    src.reads.store(0, Ordering::Relaxed);
+                    let actual = index.visible(view, &flag).unwrap();
+                    assert_eq!(actual.rows, expected.rows);
+                    assert_eq!(actual.columns, expected.columns);
+                    assert_eq!(
+                        src.reads.load(Ordering::Relaxed),
+                        1,
+                        "row {top}, byte {byte}"
+                    );
+                    assert_eq!(index.prefetch(&flag), None);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn distant_wide_row_does_not_disable_short_windows() {
+        let mut data = format!("{}\n", "a".repeat(79)).repeat(3000);
+        data.push_str(&format!("{}\n", "b".repeat(2048)));
+        sample(data.as_bytes(), |p| {
+            let mut src = FileSource::open(p).unwrap();
+            Arc::get_mut(&mut src).unwrap().drive = Drive::Fixed;
+            let mut index = src.start_index().unwrap().finish(&src).unwrap();
+            let flag = AtomicBool::new(false);
+            let view = Viewport {
+                top: 4,
+                rows: 20,
+                width: 32,
+                left: 0,
+            };
+            assert!(index.fits_block(view));
+            assert!(!index.fits_block(Viewport { top: 2998, ..view }));
+            index.visible(Viewport { top: 1, ..view }, &flag).unwrap();
+            let page = index.visible(view, &flag).unwrap();
+            assert_eq!(page.rows, src.page(Some(&index), view, &flag).unwrap().rows);
+            assert_eq!(index.prefetch(&flag), Some("ready"));
+            assert!(index.window.rows.contains_key(&24));
+        });
+    }
+
+    #[test]
+    fn known_oversize_windows_skip_the_cache_read() {
+        for (size, top) in [(120, 550), (2049, 1)] {
+            let data = format!("{}\n", "x".repeat(size - 1)).repeat(600);
+            sample(data.as_bytes(), |path| {
+                let mut src = FileSource::open(path).unwrap();
+                Arc::get_mut(&mut src).unwrap().drive = Drive::Fixed;
+                let mut index = src.start_index().unwrap().finish(&src).unwrap();
+                let flag = AtomicBool::new(false);
+                let view = Viewport {
+                    top,
+                    left: 0,
+                    width: 30,
+                    rows: 12,
+                };
+                assert!(!index.fits_block(view));
+                assert_eq!(
+                    index.visible(view, &flag).unwrap().rows,
+                    src.page(Some(&index), view, &flag).unwrap().rows
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn visible_uses_the_same_byte_heavy_anchor_after_same_size_changes() {
+        let mut bytes = format!("{}\n", "x".repeat(2047)).repeat(512);
+        bytes.push_str("old\n");
+        sample(bytes.as_bytes(), |p| {
+            let mut src = FileSource::open(p).unwrap();
+            Arc::get_mut(&mut src).unwrap().drive = Drive::Fixed;
+            let mut index = src.start_index().unwrap().finish(&src).unwrap();
+            assert_eq!(index.gaps, [(513, 1 << 20)]);
+            assert_eq!(index.anchor(513), (1 << 20, 0));
+            let mut writer = fs::OpenOptions::new().write(true).open(p).unwrap();
+            writer.write_all("a\n".repeat(512).as_bytes()).unwrap();
+            writer.write_all(b"new\n").unwrap();
+            writer.set_modified(src.modified.unwrap()).unwrap();
+            drop(writer);
+            let flag = AtomicBool::new(false);
+            let view = Viewport {
+                top: 513,
+                left: 0,
+                width: 10,
+                rows: 1,
+            };
+            let direct = src.page(Some(&index), view, &flag).unwrap();
+            assert_eq!(index.visible(view, &flag).unwrap().rows, direct.rows);
+        });
+    }
+
+    #[test]
+    fn window_checks_bytes_encoding_and_wide_clipping() {
+        let flag = AtomicBool::new(false);
+        let view = Viewport {
+            top: 1,
+            left: 0,
+            width: 10,
+            rows: 2,
+        };
+        sample(b"abc\ndef\n", |path| {
+            let mut src = FileSource::open(path).unwrap();
+            Arc::get_mut(&mut src).unwrap().drive = Drive::Fixed;
+            let mut index = src.start_index().unwrap().finish(&src).unwrap();
+            assert_eq!(index.visible(view, &flag).unwrap().rows, ["abc", "def"]);
+            let mut writer = fs::OpenOptions::new().write(true).open(path).unwrap();
+            writer.write_all(b"xyz\ntuv\n").unwrap();
+            writer.set_modified(src.modified.unwrap()).unwrap();
+            drop(writer);
+            assert_eq!(index.visible(view, &flag).unwrap().rows, ["xyz", "tuv"]);
+            index.encoding = encoding_rs::BIG5;
+            index.visible(view, &flag).unwrap();
+            assert!(index.window.rows.is_empty());
+        });
+        for cluster in ["e\u{301}", "👩‍💻"] {
+            let text = format!(
+                "{}\n{}{cluster}{}\n",
+                "x".repeat(10766),
+                "中".repeat(22000),
+                "z".repeat(6000)
+            );
+            let bytes = std::iter::once(0xfeff)
+                .chain(text.encode_utf16())
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>();
+            sample(&bytes, |path| {
+                let mut src = FileSource::open(path).unwrap();
+                Arc::get_mut(&mut src).unwrap().drive = Drive::Fixed;
+                let mut index = src.start_index().unwrap().finish(&src).unwrap();
+                let view = Viewport {
+                    top: 1,
+                    left: 43999,
+                    width: 2,
+                    rows: 2,
+                };
+                index.visible(Viewport { top: 2, ..view }, &flag).unwrap();
+                let expected = src.page(Some(&index), view, &flag).unwrap();
+                let actual = index.visible(view, &flag).unwrap();
+                assert_eq!(actual.rows, expected.rows);
+                assert_eq!(actual.columns, expected.columns);
+                assert!(index.window.rows.is_empty());
+            });
+        }
+    }
+
+    #[test]
     fn preview_respects_bom_and_incomplete_characters() {
         for data in [
             b"\xef\xbb\xbf\xe4\xb8\xad".as_slice(),
@@ -626,6 +1104,397 @@ mod tests {
         sample(text.as_bytes(), |p| {
             assert_eq!(FileSource::open(p).unwrap().preview.len(), 65535)
         });
+    }
+
+    #[test]
+    fn a_busy_log_opens_at_any_moment() {
+        sample(b"one\n", |path| {
+            let stop = AtomicBool::new(false);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    let mut log = fs::OpenOptions::new().append(true).open(path).unwrap();
+                    while !stop.load(Ordering::Relaxed) {
+                        log.write_all(b"more\n").unwrap();
+                    }
+                });
+                let failed = (0..1000)
+                    .filter(|_| FileSource::open(path).is_err())
+                    .count();
+                stop.store(true, Ordering::Relaxed);
+                assert_eq!(failed, 0);
+            });
+            let doc = FileSource::open(path).unwrap();
+            fs::write(path, b"one\ntwo").unwrap();
+            assert!(doc.check().is_err(), "later changes are still refused");
+        });
+    }
+
+    #[test]
+    fn a_screen_longer_than_one_sample_still_finds_big5() {
+        let line = "中文測試資料".repeat(20);
+        let mut data = "plain\n".repeat(20_000).into_bytes();
+        data.extend(vec![b'A'; 100_000]);
+        for _ in 0..2 {
+            data.push(b'\n');
+            data.extend_from_slice(&encoding_rs::BIG5.encode(&line).0);
+        }
+        sample(&data, |path| {
+            let doc = FileSource::open(path).unwrap();
+            assert_eq!(doc.encoding(), UTF_8);
+            let flag = AtomicBool::new(false);
+            let view = Viewport {
+                top: 20_001,
+                left: 0,
+                rows: 3,
+                width: 240,
+            };
+            let tail = doc.tail(None, view, 0, &flag).unwrap().0;
+            let full = doc.full_page(view, Some(20_003), &flag).unwrap();
+            for page in [tail, full] {
+                assert_eq!(page.encoding, Some(encoding_rs::BIG5));
+                assert_eq!(page.rows[1..], [line.clone(), line.clone()]);
+            }
+        });
+    }
+
+    #[test]
+    fn a_cut_character_late_on_a_long_screen_keeps_utf8() {
+        let mut data = "plain\n".repeat(20_000).into_bytes();
+        for n in 0..40 {
+            let text: &[u8] = match n {
+                0..5 => "測試站".as_bytes(),
+                35 => &"測".as_bytes()[..2],
+                _ => b"",
+            };
+            data.extend_from_slice(text);
+            data.resize(data.len() + 3000, b'a');
+            data.push(b'\n');
+        }
+        data.pop();
+        sample(&data, |path| {
+            let doc = FileSource::open(path).unwrap();
+            let flag = AtomicBool::new(false);
+            let view = Viewport {
+                top: 20_001,
+                left: 0,
+                rows: 40,
+                width: 40,
+            };
+            let index = doc.start_index().unwrap().finish(&doc).unwrap();
+            let want = doc.page(Some(&index), view, &flag).unwrap();
+            assert!(want.rows[0].starts_with("測試站"));
+            let tail = doc.tail(None, view, 0, &flag).unwrap().0;
+            let full = doc.full_page(view, Some(20_040), &flag).unwrap();
+            for page in [tail, full] {
+                assert_eq!(page.encoding, Some(UTF_8));
+                assert_eq!(page.rows, want.rows);
+            }
+        });
+    }
+
+    #[test]
+    fn isolated_damage_keeps_utf8_but_not_over_real_big5() {
+        let line = "這是一份測試紀錄\n".as_bytes();
+        let mut cut = line.repeat(3);
+        cut.truncate(cut.len() - 2);
+        let mut late = b"plain ascii\n".repeat(SAMPLE / 8);
+        late.extend_from_slice(&line.repeat(3));
+        let mut damaged = [line, b"\xff\n", line].concat();
+        let short = damaged.clone();
+        damaged.splice(0..0, late.iter().copied());
+        late.truncate(late.len() - 2);
+        for data in [&short, &cut, &late, &damaged] {
+            sample(data, |p| {
+                let doc = FileSource::open(p).unwrap();
+                assert_eq!(doc.encoding(), UTF_8);
+                let idx = doc.start_index().unwrap().finish(&doc).unwrap();
+                assert_eq!(idx.encoding, UTF_8);
+            });
+        }
+        let (big5, _, _) = encoding_rs::BIG5.encode("這是一份測試紀錄\n");
+        let mut data = b"plain ascii\n".repeat(SAMPLE / 8);
+        data.extend_from_slice(&big5);
+        sample(&data, |p| {
+            let doc = FileSource::open(p).unwrap();
+            let idx = doc.start_index().unwrap().finish(&doc).unwrap();
+            assert_eq!(idx.encoding, encoding_rs::BIG5);
+        });
+    }
+
+    #[test]
+    fn binary_first_page_does_not_read_a_huge_row_to_its_end() {
+        let mut data = vec![0; 8 * BLOCK];
+        data.extend_from_slice(b"\nend");
+        sample(&data, |p| {
+            let doc = FileSource::open(p).unwrap();
+            doc.reads.store(0, Ordering::Relaxed);
+            let view = Viewport {
+                top: 1,
+                left: 0,
+                rows: 20,
+                width: 80,
+            };
+            let page = doc.page(None, view, &AtomicBool::new(false)).unwrap();
+            assert_eq!(page.rows, ["␀".repeat(80)]);
+            assert!(doc.reads.load(Ordering::Relaxed) <= 2 * BLOCK / SAMPLE);
+        });
+    }
+
+    #[test]
+    fn a_damaged_byte_in_a_long_row_stays_a_single_replacement() {
+        for pad in 0..12 {
+            let mut data = vec![b'a'; pad];
+            data.extend("中文e\u{301}".repeat(12_000).as_bytes());
+            // One case ends a measured block with the damaged byte.
+            data.insert(pad + 9 * 1819 + 6, 0xff);
+            sample(&data, |p| {
+                let flag = AtomicBool::new(false);
+                let doc = FileSource::open_as(p, "UTF-8").unwrap();
+                let idx = doc.start_index().unwrap().finish(&doc).unwrap();
+                let mut view = Viewport {
+                    top: 1,
+                    left: 0,
+                    rows: 1,
+                    width: 2000,
+                };
+                let mut broken = 0;
+                loop {
+                    let page = doc.page(Some(&idx), view, &flag).unwrap();
+                    broken += page.rows[0].matches('\u{fffd}').count();
+                    view.left += view.width;
+                    if view.left >= page.columns {
+                        assert_eq!(page.columns, pad + 5 * 12_000 + 1, "{pad}");
+                        break;
+                    }
+                }
+                assert_eq!(broken, 1, "{pad}");
+            });
+        }
+    }
+
+    #[test]
+    fn a_character_across_blocks_is_not_damage() {
+        let mut data = "中文測試資料".as_bytes().to_vec();
+        data.push(0xff);
+        data.resize(BLOCK - 1, b'a');
+        data.extend("中\n".as_bytes());
+        data.resize(BLOCK + 2 * SAMPLE, b'b');
+        sample(&data, |p| {
+            let doc = FileSource::open(p).unwrap();
+            let idx = doc.start_index().unwrap().finish(&doc).unwrap();
+            assert_eq!(idx.encoding, UTF_8);
+        });
+    }
+
+    #[test]
+    fn characters_that_break_a_row_are_shown_as_signs() {
+        sample("a\u{2028}b\u{2029}c\u{85}d\n".as_bytes(), |p| {
+            let doc = FileSource::open(p).unwrap();
+            let view = Viewport {
+                top: 1,
+                left: 0,
+                rows: 1,
+                width: 20,
+            };
+            let page = doc.page(None, view, &AtomicBool::new(false)).unwrap();
+            assert_eq!(page.rows, ["a␤b␤c�d"]);
+        });
+    }
+
+    #[test]
+    fn late_nul_in_utf16_stays_readable_without_an_index() {
+        let text = format!("{}a\0b\nend", "x\n".repeat(SAMPLE));
+        let mut data = vec![0xff, 0xfe];
+        data.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        sample(&data, |p| {
+            let doc = FileSource::open(p).unwrap();
+            let flag = AtomicBool::new(false);
+            let view = Viewport {
+                top: SAMPLE as u64 + 1,
+                left: 0,
+                rows: 2,
+                width: 20,
+            };
+            assert_eq!(doc.page(None, view, &flag).unwrap().rows, ["a␀b", "end"]);
+            assert_eq!(doc.count_lines(&flag).unwrap(), SAMPLE as u64 + 2);
+            assert!(doc.start_index().unwrap().finish(&doc).is_err());
+            assert!(doc.binary());
+        });
+    }
+
+    #[test]
+    fn explicit_encoding_survives_index_and_validates_bom() {
+        sample(&[0xa4, 0xa4, b'\n'], |p| {
+            let doc = FileSource::open_as(p, "UTF-8").unwrap();
+            assert_eq!(doc.preview, "��\n");
+            assert_eq!(
+                doc.start_index().unwrap().finish(&doc).unwrap().encoding,
+                UTF_8
+            );
+            assert_eq!(FileSource::open_as(p, "Big5").unwrap().preview, "中\n");
+            assert!(FileSource::open_as(p, "bad name").is_err());
+        });
+        sample(&[0xff, 0xfe, 65, 0, 13, 0, 10, 0], |p| {
+            assert!(FileSource::open_as(p, "UTF-8").is_err());
+            let doc = FileSource::open_as(p, "UTF-16LE").unwrap();
+            assert_eq!(doc.preview, "A\r\n");
+            assert_eq!(
+                doc.start_index()
+                    .unwrap()
+                    .finish(&doc)
+                    .unwrap()
+                    .offset(2)
+                    .unwrap(),
+                8
+            );
+        });
+    }
+
+    #[test]
+    fn viewport_clips_cells_and_crosses_long_rows() {
+        let mut bytes = "A中B\te\u{301}👩‍💻\r\n".as_bytes().to_vec();
+        bytes.extend(std::iter::repeat_n(b'x', 2 * BLOCK));
+        bytes.extend_from_slice(b"\rabc\n");
+        sample(&bytes, |path| {
+            let doc = FileSource::open(path).unwrap();
+            let idx = doc.start_index().unwrap().finish(&doc).unwrap();
+            let view = Viewport {
+                top: 1,
+                left: 2,
+                rows: 5,
+                width: 9,
+            };
+            let flag = AtomicBool::new(false);
+            let page = doc.page(Some(&idx), view, &flag).unwrap();
+            assert_eq!(page.rows, [" B    e\u{301}👩‍💻", "xxxxxxxxx", "c", ""]);
+            assert_eq!(page.columns, 2 * BLOCK);
+            assert_eq!(
+                doc.page(None, Viewport { rows: 1, ..view }, &flag)
+                    .unwrap()
+                    .rows,
+                &page.rows[..1]
+            );
+            let end = Viewport {
+                left: 2 * BLOCK - 2,
+                top: 2,
+                ..view
+            };
+            assert_eq!(
+                doc.page(Some(&idx), end, &flag).unwrap().rows,
+                ["xx", "", ""]
+            );
+            flag.store(true, Ordering::Relaxed);
+            assert!(doc.page(Some(&idx), view, &flag).is_err());
+        });
+    }
+
+    #[test]
+    fn viewport_seeks_wide_long_lines_by_cells_and_not_bytes() {
+        let text = format!("{}中\t👩‍💻e\u{301}終", "A".repeat(65535));
+        let wide = [0xfeffu16]
+            .into_iter()
+            .chain(text.encode_utf16())
+            .flat_map(u16::to_be_bytes)
+            .collect::<Vec<_>>();
+        for data in [&wide[..], text.as_bytes()] {
+            sample(data, |p| {
+                let doc = FileSource::open(p).unwrap();
+                let idx = doc.start_index().unwrap().finish(&doc).unwrap();
+                let view = Viewport {
+                    top: 1,
+                    left: 65535,
+                    rows: 2,
+                    width: 10,
+                };
+                let flag = AtomicBool::new(false);
+                let page = doc.page(Some(&idx), view, &flag).unwrap();
+                assert_eq!(page.rows, ["中   👩‍💻e\u{301}終"]);
+                assert_eq!(page.columns, 65545);
+                assert!(
+                    FileSource::open(p)
+                        .unwrap()
+                        .page(Some(&idx), view, &flag)
+                        .is_err()
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn tail_keeps_trailing_blank_and_handles_split_crlf_and_rotation() {
+        let body = format!("before\r\n{}\rfinal\n", "x".repeat(SAMPLE - 7));
+        let wide = [0xff, 0xfe]
+            .into_iter()
+            .chain(body.encode_utf16().flat_map(u16::to_le_bytes))
+            .collect::<Vec<_>>();
+        for bytes in [body.as_bytes(), &wide] {
+            sample(bytes, |path| {
+                let view = Viewport {
+                    top: 1,
+                    left: 0,
+                    rows: 3,
+                    width: 4,
+                };
+                let flag = AtomicBool::new(false);
+                let doc = FileSource::open(path).unwrap();
+                assert_eq!(
+                    doc.tail(None, view, 0, &flag).unwrap().0.rows,
+                    ["xxxx", "fina", ""]
+                );
+                assert_eq!(
+                    doc.tail(None, Viewport { rows: 2, ..view }, 0, &flag)
+                        .unwrap()
+                        .0
+                        .rows,
+                    ["fina", ""]
+                );
+                for (back, expected) in [(1, 1), (9, 2)] {
+                    let (page, back) = doc
+                        .tail(None, Viewport { rows: 2, ..view }, back, &flag)
+                        .unwrap();
+                    let rows = [["xxxx", "fina"], ["befo", "xxxx"]];
+                    assert_eq!(
+                        (back, page.rows),
+                        (expected, rows[back as usize - 1].map(String::from).to_vec())
+                    );
+                }
+                fs::write(path, b"new\nend").unwrap();
+                assert!(doc.tail(None, view, 0, &flag).is_err());
+                assert_eq!(
+                    FileSource::open(path)
+                        .unwrap()
+                        .tail(None, view, 0, &flag)
+                        .unwrap()
+                        .0
+                        .rows,
+                    ["new", "end"]
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn viewport_handles_unindexed_controls_and_wide_endings() {
+        for data in [
+            b"a\0b\r\nc\rd\n".as_slice(),
+            &[
+                255, 254, 97, 0, 0, 0, 98, 0, 13, 0, 10, 0, 99, 0, 13, 0, 100, 0, 10, 0,
+            ],
+        ] {
+            sample(data, |p| {
+                let doc = FileSource::open(p).unwrap();
+                let view = Viewport {
+                    top: 1,
+                    left: 0,
+                    rows: 20,
+                    width: 40,
+                };
+                assert_eq!(
+                    doc.page(None, view, &AtomicBool::new(false)).unwrap().rows,
+                    ["a␀b", "c", "d", ""]
+                );
+            });
+        }
     }
 
     #[test]
@@ -899,12 +1768,33 @@ mod tests {
     }
 
     #[test]
+    fn a_busy_index_read_does_not_delay_visible_rows() {
+        sample(b"visible", |path| {
+            let doc = FileSource::open(path).unwrap();
+            let index = doc.file.lock().unwrap();
+            let (tx, rx) = sync_channel(1);
+            let reader = doc.clone();
+            let foreground = thread::spawn(move || {
+                let mut data = [0; 7];
+                let _ = tx.send(reader.read_at(0, &mut data).map(|()| data));
+            });
+            let read = rx.recv_timeout(std::time::Duration::from_secs(2));
+            drop(index);
+            foreground.join().unwrap();
+            assert_eq!(
+                &read.expect("read waited for the index").unwrap(),
+                b"visible"
+            );
+        });
+    }
+
+    #[test]
     fn closing_does_not_wait_for_a_blocked_reader() {
         use std::time::Duration;
         sample(b"reading", |path| {
             let doc = FileSource::open(path).unwrap();
             let weak = Arc::downgrade(&doc);
-            let lock = doc.file.lock().unwrap();
+            let lock = (doc.file.lock().unwrap(), doc.spare.lock().unwrap());
             let job = doc.start_index().unwrap();
             let (tx, rx) = sync_channel(1);
             let closer = thread::spawn(move || {

@@ -65,6 +65,10 @@ impl FixtureError {
 mod volume;
 #[cfg(windows)]
 pub(crate) use volume::drive_hint;
+#[cfg(not(windows))]
+pub(crate) fn drive_hint(_: &Path) -> crate::Drive {
+    crate::Drive::Unknown
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Fixture {
