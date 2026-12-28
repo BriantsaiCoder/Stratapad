@@ -75,6 +75,9 @@ pub(crate) fn replace(old: &Path, new: &Path, backup: &Path) -> io::Result<()> {
 
 #[cfg(not(windows))]
 pub(crate) fn replace(old: &Path, new: &Path, _: &Path) -> io::Result<()> {
+    // They may have been tightened since the scratch file was created.
+    #[cfg(unix)]
+    copy_rights(old, new)?;
     std::fs::rename(new, old)
 }
 
@@ -84,37 +87,60 @@ pub(crate) fn draft(dir: &Path, old: Option<&Path>) -> io::Result<tempfile::Name
     let mut builder = tempfile::Builder::new();
     builder.prefix(".stratapad-save-");
     #[cfg(unix)]
-    {
-        use std::{
-            fs::Permissions,
-            os::unix::fs::{MetadataExt, PermissionsExt, fchown},
-        };
-        let Some(old) = old else {
-            // A new document gets the usual rights.
-            let usual = Permissions::from_mode(0o666);
-            return builder.permissions(usual).tempfile_in(dir);
-        };
-        let file = builder.tempfile_in(dir)?;
-        let meta = old.metadata()?;
-        let mut mode = meta.mode() & 0o7777;
-        if fchown(&file, Some(meta.uid()), Some(meta.gid())).is_err() {
-            // These rights would apply to another owner or group.
-            mode &= 0o707;
-        }
-        file.as_file()
-            .set_permissions(Permissions::from_mode(mode))?;
-        Ok(file)
+    if old.is_none() {
+        // A new document gets the usual rights.
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
     }
-    #[cfg(not(unix))]
-    {
-        // Nobody else can open it before it is complete. Then its rights count.
-        let file = builder.tempfile_in(dir)?;
-        #[cfg(windows)]
-        if let Some(old) = old {
-            copy_rights(old, file.path())?;
-        }
-        Ok(file)
+    #[cfg(not(windows))]
+    let file = builder.tempfile_in(dir)?;
+    // Nobody else can open it before it is complete. Then its rights count.
+    #[cfg(windows)]
+    let file = builder.make_in(dir, |path| {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Renaming and deleting it needs this while it is open here.
+        const SHARE_DELETE: u32 = 4;
+        let mut options = File::options();
+        options.read(true).write(true).create_new(true);
+        options.share_mode(SHARE_DELETE).open(path)
+    })?;
+    #[cfg(any(unix, windows))]
+    if let Some(old) = old {
+        copy_rights(old, file.path())?;
     }
+    Ok(file)
+}
+
+/// Give `new` the owner, mode and access list of `old`.
+#[cfg(unix)]
+fn copy_rights(old: &Path, new: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
+    let meta = old.metadata()?;
+    let mut mode = meta.mode() & 0o7777;
+    if chown(new, Some(meta.uid()), Some(meta.gid())).is_err() {
+        // These rights would apply to another owner or group.
+        mode &= 0o707;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::{ffi::CString, ffi::c_char, ffi::c_void, os::unix::ffi::OsStrExt};
+        unsafe extern "C" {
+            fn copyfile(
+                from: *const c_char,
+                to: *const c_char,
+                state: *mut c_void,
+                parts: u32,
+            ) -> i32;
+        }
+        const ACL: u32 = 1;
+        let from = CString::new(old.as_os_str().as_bytes())?;
+        let to = CString::new(new.as_os_str().as_bytes())?;
+        // SAFETY: Both names are NUL terminated. No state is needed.
+        if unsafe { copyfile(from.as_ptr(), to.as_ptr(), std::ptr::null_mut(), ACL) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    std::fs::set_permissions(new, std::fs::Permissions::from_mode(mode))
 }
 
 /// Give `new` the access list of `old`.
@@ -241,7 +267,10 @@ mod tests {
         icacls(&path, &["/inheritance:r", "/grant:r", &user]);
         let private = icacls(&path, &[]);
         assert_ne!(private, usual);
-        let draft = draft(dir.path(), Some(&path)).unwrap().into_temp_path();
+        let draft = draft(dir.path(), Some(&path)).unwrap();
+        let busy = File::open(draft.path()).unwrap_err();
+        assert_eq!(busy.raw_os_error(), Some(32));
+        let draft = draft.into_temp_path();
         assert_eq!(icacls(&draft, &[]), private);
         drop(draft);
 

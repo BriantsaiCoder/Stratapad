@@ -423,7 +423,12 @@ mod tests {
             let draft = draft(path.parent().unwrap(), Some(path)).unwrap();
             let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o7777;
             assert_eq!(mode(draft.path()), 0o600);
-            drop(draft);
+            // The rights changed while the content was being written.
+            fs::set_permissions(path, fs::Permissions::from_mode(0o400)).unwrap();
+            let kept = draft.into_temp_path().keep().unwrap();
+            replace(path, &kept, Path::new("")).unwrap();
+            assert_eq!(mode(path), 0o400);
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
             let (mut buffer, stamp) = open(path, "UTF-8");
             insert(&mut buffer, 0, "x");
             let (cancel, progress) = go();
