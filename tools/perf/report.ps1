@@ -65,6 +65,8 @@ function Get-ControlVerdict([object[]]$Runs, [object[]]$Segments) {
         UiDraw=Get-Distribution @($Runs | ForEach-Object { $_.DrawNs })
         DisplayIntervals=$intervals; DisplayLongIntervals=$long
         DisplayLongPercent=$(if ($intervals) { 100*$long/$intervals })
+        # The control never excuses a stall. Each one needs its own cause.
+        DisplayStalls=$(if ($intervals) { ($Runs | ForEach-Object { @($_['DisplayStalls'] | Where-Object { $_ }).Count } | Measure-Object -Sum).Sum })
         # Unpaired read-ahead leaves the page totals unknown.
         PageLimitMet=$(if (!@($Runs | Where-Object { $_.UnpairedPrefetch }).Count) { $pagesOver*$samples.Count -le $over*$pages })
     }
@@ -291,7 +293,7 @@ function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode, [switc
     $report.SlowWithPrefetch = @($frames | Where-Object WithPrefetch -ge 16000000 | ForEach-Object Row)
     $report.OverPages = @($frames | Where-Object {
         $_.WithPrefetch -ge 16000000 -or $_.Prepare -ge 8000000 -or $_.Apply -ge 8000000 -or
-        $_.Draw -ge 8000000 -or $_.Gap -ge 50000000 -or $_.DisplayGap -ge 50000000
+        $_.Draw -ge 8000000
     } | ForEach-Object Row)
     $report.CallbackBudgetMet = !$report.SlowWithPrefetch.Count -and $report.Draw.P99 -lt 2 -and
         $report.Prepare.Max -lt 8 -and $report.Apply.Max -lt 8 -and $report.Draw.Max -lt 8 -and
