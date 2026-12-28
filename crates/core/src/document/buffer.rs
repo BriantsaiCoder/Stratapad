@@ -240,6 +240,9 @@ impl Buffer {
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
     }
+    pub fn source(&self) -> &Arc<FileSource> {
+        &self.index.source
+    }
     /// The next edit starts a new undo step.
     pub fn seal(&mut self) {
         self.open = None;
@@ -757,9 +760,9 @@ impl Buffer {
         cells
     }
 
-    /// Caret positions with their columns around the goal, at least one on
-    /// each side unless the row ends there.
-    fn stops(&mut self, row: Row, goal: Goal) -> io::Result<Vec<(u64, usize)>> {
+    /// The text around the goal and its first column. It reaches at least one
+    /// caret position further on each side unless the row ends there.
+    fn near(&mut self, row: Row, goal: Goal) -> io::Result<(Slice, usize)> {
         let cancel = AtomicBool::new(false);
         let mut block = Block::default();
         let (mut column, mut from, mut to) = (0, row.start, row.end);
@@ -770,13 +773,49 @@ impl Buffer {
             to = cells.get(i + 1).map_or(row.end, |c| c.1);
         }
         let slice = self.slice(&mut block, from, to, u64::MAX, &cancel)?;
+        Ok((slice, column))
+    }
+
+    /// Caret positions with their columns around the goal.
+    fn stops(&mut self, row: Row, goal: Goal) -> io::Result<Vec<(u64, usize)>> {
+        let (slice, mut column) = self.near(row, goal)?;
         let mut stops = Vec::with_capacity(slice.text.len() + 1);
         for (i, g) in slice.text.grapheme_indices(true) {
             stops.push((slice.offset(i), column));
             column += page::cell_width(g, column);
         }
-        stops.push((to, column));
+        stops.push((slice.end, column));
         Ok(stops)
+    }
+
+    /// The start of the next word, or of the one before `at`.
+    pub fn word(&mut self, at: u64, forward: bool) -> io::Result<u64> {
+        let (_, row) = self.row_of(at)?;
+        if forward && at >= row.end || !forward && at <= row.start {
+            return self.step(at, forward);
+        }
+        let (slice, _) = self.near(row, Goal::Offset(at))?;
+        let starts = slice.text.split_word_bound_indices();
+        let mut starts = starts
+            .filter(|(_, word)| !word.trim().is_empty())
+            .map(|(i, _)| slice.offset(i));
+        Ok(if forward {
+            starts.find(|&start| start > at).unwrap_or(slice.end)
+        } else {
+            let last = starts.take_while(|&start| start < at).last();
+            last.unwrap_or(slice.offset(0))
+        })
+    }
+
+    /// The word, the gap between words or the sign at a position.
+    pub fn word_around(&mut self, at: u64) -> io::Result<Range<u64>> {
+        let (_, row) = self.row_of(at)?;
+        let (slice, _) = self.near(row, Goal::Offset(at))?;
+        let words = slice.text.split_word_bound_indices();
+        let mut words = words.map(|(i, word)| slice.offset(i)..slice.offset(i + word.len()));
+        Ok(words
+            .find(|word| at < word.end || word.end == row.end)
+            .unwrap_or(at..at))
     }
 
     fn row_of(&self, at: u64) -> io::Result<(u64, Row)> {

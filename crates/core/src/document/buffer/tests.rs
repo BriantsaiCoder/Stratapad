@@ -349,3 +349,35 @@ fn a_long_row_is_edited_far_from_its_start() {
         assert_eq!(all(&buffer), format!("top\n{body}\nend"));
     });
 }
+
+#[test]
+fn words_are_steps_and_cross_rows() {
+    sample("let a中 = foo(1);\r\n  end".as_bytes(), |path| {
+        let mut buffer = open(path, "UTF-8");
+        let mut at = 0;
+        let mut seen = vec![0];
+        while at < buffer.len() {
+            at = buffer.word(at, true).unwrap();
+            seen.push(at);
+        }
+        let text = all(&buffer);
+        let words: Vec<_> = seen
+            .windows(2)
+            .map(|w| &text[w[0] as usize..w[1] as usize])
+            .collect();
+        assert_eq!(
+            words,
+            [
+                "let ", "a", "中 ", "= ", "foo", "(", "1", ")", ";", "\r\n", "  ", "end"
+            ]
+        );
+        while at > 0 {
+            assert_eq!(seen.pop(), Some(at));
+            at = buffer.word(at, false).unwrap();
+        }
+        for (at, want) in [(1, "let"), (3, " "), (12, "foo"), (23, "end"), (25, "end")] {
+            let range = buffer.word_around(at).unwrap();
+            assert_eq!(&text[range.start as usize..range.end as usize], want);
+        }
+    });
+}

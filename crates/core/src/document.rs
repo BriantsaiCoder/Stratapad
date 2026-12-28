@@ -608,8 +608,13 @@ impl FileSource {
     pub fn is_large(&self) -> bool {
         self.bytes >= 100 * 1024 * 1024
     }
-    pub fn read_only(&self) -> bool {
-        self.protected || self.binary() || self.bytes > 200 * 1024 * 1024
+    /// Editing needs an explicit choice first, because the file is so large.
+    pub fn guarded(&self) -> bool {
+        self.bytes > 200 * 1024 * 1024
+    }
+    /// The file system marks the file as read-only.
+    pub fn protected(&self) -> bool {
+        self.protected
     }
     pub fn is_log(&self) -> bool {
         self.log
@@ -1543,13 +1548,13 @@ pub(crate) mod tests {
     fn conservative_modes_use_independent_size_and_content_hints() {
         sample(b"x\0y", |p| {
             let doc = FileSource::open(p).unwrap();
-            assert!(doc.binary() && doc.read_only() && !doc.is_large());
+            assert!(doc.binary() && !doc.is_large());
             assert_eq!(doc.preview, "x␀y");
         });
         sample(&[b'a'; 65536], |p| {
             let doc = FileSource::open(p).unwrap();
             assert!(doc.long_line() && doc.is_log());
-            assert!(!doc.binary() && !doc.read_only());
+            assert!(!doc.binary() && !doc.guarded());
         });
         sample(b"", |p| {
             let mut f = fs::File::options().write(true).open(p).unwrap();
@@ -1560,7 +1565,7 @@ pub(crate) mod tests {
                     f.set_len(size).unwrap();
                     let doc = FileSource::open(p).unwrap();
                     assert_eq!(doc.is_large(), mb == 200 || step >= 0);
-                    assert_eq!(doc.read_only(), mb == 200 && step > 0);
+                    assert_eq!(doc.guarded(), mb == 200 && step > 0);
                 }
             }
         });
@@ -1779,7 +1784,7 @@ pub(crate) mod tests {
                         .kind(),
                     io::ErrorKind::Unsupported
                 );
-                assert!(doc.binary() && doc.read_only() && doc.start_index().is_err());
+                assert!(doc.binary() && doc.start_index().is_err());
             });
         }
     }

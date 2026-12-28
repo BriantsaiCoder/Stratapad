@@ -75,23 +75,88 @@ pub(crate) fn replace(old: &Path, new: &Path, backup: &Path) -> io::Result<()> {
 
 #[cfg(not(windows))]
 pub(crate) fn replace(old: &Path, new: &Path, _: &Path) -> io::Result<()> {
-    std::fs::set_permissions(new, old.metadata()?.permissions())?;
     std::fs::rename(new, old)
 }
 
-/// Create a scratch file that disappears unless it is kept.
-pub(crate) fn draft(dir: &Path) -> io::Result<tempfile::NamedTempFile> {
+/// Create a scratch file that disappears unless it is kept. Nobody may read it
+/// who cannot read `old`, the file that it will replace.
+pub(crate) fn draft(dir: &Path, old: Option<&Path>) -> io::Result<tempfile::NamedTempFile> {
     let mut builder = tempfile::Builder::new();
     builder.prefix(".stratapad-save-");
-    // A new document gets the usual rights and not those of a scratch file.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let usual = std::fs::Permissions::from_mode(0o666);
-        return builder.permissions(usual).tempfile_in(dir);
+        use std::{
+            fs::Permissions,
+            os::unix::fs::{MetadataExt, PermissionsExt, fchown},
+        };
+        let Some(old) = old else {
+            // A new document gets the usual rights.
+            let usual = Permissions::from_mode(0o666);
+            return builder.permissions(usual).tempfile_in(dir);
+        };
+        let file = builder.tempfile_in(dir)?;
+        let meta = old.metadata()?;
+        let mut mode = meta.mode() & 0o7777;
+        if fchown(&file, Some(meta.uid()), Some(meta.gid())).is_err() {
+            // These rights would apply to another owner or group.
+            mode &= 0o707;
+        }
+        file.as_file()
+            .set_permissions(Permissions::from_mode(mode))?;
+        Ok(file)
     }
     #[cfg(not(unix))]
-    builder.tempfile_in(dir)
+    {
+        // Nobody else can open it before it is complete. Then its rights count.
+        let file = builder.tempfile_in(dir)?;
+        #[cfg(windows)]
+        if let Some(old) = old {
+            copy_rights(old, file.path())?;
+        }
+        Ok(file)
+    }
+}
+
+/// Give `new` the access list of `old`.
+#[cfg(windows)]
+fn copy_rights(old: &Path, new: &Path) -> io::Result<()> {
+    use std::{ffi::c_void, os::windows::ffi::OsStrExt};
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn GetFileSecurityW(
+            path: *const u16,
+            parts: u32,
+            descriptor: *mut c_void,
+            size: u32,
+            needed: *mut u32,
+        ) -> i32;
+        fn SetFileSecurityW(path: *const u16, parts: u32, descriptor: *const c_void) -> i32;
+    }
+    const DACL: u32 = 4;
+    const INSUFFICIENT_BUFFER: i32 = 122;
+    let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain([0]).collect() };
+    let (old, new) = (wide(old), wide(new));
+    // The descriptor starts with integers and offsets, so align it for them.
+    let mut descriptor = vec![0u64; 64];
+    loop {
+        let size = size_of_val(&descriptor[..]) as u32;
+        let mut needed = 0;
+        let data = descriptor.as_mut_ptr().cast();
+        // SAFETY: The name is NUL terminated and the buffer holds `size` bytes.
+        if unsafe { GetFileSecurityW(old.as_ptr(), DACL, data, size, &mut needed) } != 0 {
+            break;
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(INSUFFICIENT_BUFFER) || needed <= size {
+            return Err(error);
+        }
+        descriptor.resize(needed.div_ceil(8) as usize, 0);
+    }
+    // SAFETY: The name is NUL terminated and the descriptor was filled above.
+    if unsafe { SetFileSecurityW(new.as_ptr(), DACL, descriptor.as_ptr().cast()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 #[cfg(all(test, windows))]
@@ -154,5 +219,42 @@ mod tests {
         while buffer.undo().is_some() {}
         let all = buffer.text(0..buffer.len(), &cancel).unwrap();
         assert_eq!(all, "one\n");
+    }
+    #[test]
+    fn a_private_file_stays_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private.txt");
+        fs::write(&path, "secret\n").unwrap();
+        let icacls = |path: &Path, args: &[&str]| {
+            let run = std::process::Command::new("icacls")
+                .arg(path)
+                .args(args)
+                .output();
+            let run = run.unwrap();
+            assert!(run.status.success());
+            let text = String::from_utf8_lossy(&run.stdout).into_owned();
+            let text = text.replace(&*path.to_string_lossy(), "");
+            text.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        let usual = icacls(&path, &[]);
+        let user = format!("{}:F", std::env::var("USERNAME").unwrap());
+        icacls(&path, &["/inheritance:r", "/grant:r", &user]);
+        let private = icacls(&path, &[]);
+        assert_ne!(private, usual);
+        let draft = draft(dir.path(), Some(&path)).unwrap().into_temp_path();
+        assert_eq!(icacls(&draft, &[]), private);
+        drop(draft);
+
+        let source = FileSource::open(&path).unwrap();
+        let index = source.start_index().unwrap().finish(&source).unwrap();
+        let mut buffer = Buffer::new(index).unwrap();
+        buffer.edit(0..0, "x", Edit::Type, 0..0).unwrap();
+        let stamp = Stamp::new(&path.metadata().unwrap());
+        let (cancel, progress) = Default::default();
+        let snapshot = buffer.snapshot();
+        snapshot
+            .save(&path, Some(&stamp), &cancel, &progress)
+            .unwrap();
+        assert_eq!(icacls(&path, &[]), private);
     }
 }

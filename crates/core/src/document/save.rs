@@ -87,7 +87,8 @@ impl Snapshot {
         };
         check()?;
         let parent = path.parent().unwrap_or(Path::new(""));
-        let mut file = draft(parent)?;
+        let old = path.try_exists()?.then_some(path.as_path());
+        let mut file = draft(parent, old)?;
         // Find out about a full disk before writing.
         file.as_file()
             .set_len(self.pieces.iter().map(|p| p.len).sum())?;
@@ -101,7 +102,7 @@ impl Snapshot {
         if cancel.load(Ordering::Relaxed) {
             return Err(cancelled().into());
         }
-        if path.try_exists()? {
+        if old.is_some() {
             // Keeping it first turns the scratch file into an ordinary one.
             let new = file.into_temp_path().keep().map_err(|e| e.error)?;
             let new = tempfile::TempPath::try_from_path(new)?;
@@ -410,6 +411,27 @@ mod tests {
                 assert_eq!(fs::read(&other).unwrap(), b"new one\n");
             }
             assert_eq!(fs::read(path).unwrap(), b"one\n");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_file_stays_private() {
+        use std::os::unix::fs::PermissionsExt;
+        alone(b"secret", |path| {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+            let draft = draft(path.parent().unwrap(), Some(path)).unwrap();
+            let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o7777;
+            assert_eq!(mode(draft.path()), 0o600);
+            drop(draft);
+            let (mut buffer, stamp) = open(path, "UTF-8");
+            insert(&mut buffer, 0, "x");
+            let (cancel, progress) = go();
+            buffer
+                .snapshot()
+                .save(path, Some(&stamp), &cancel, &progress)
+                .unwrap();
+            assert_eq!(mode(path), 0o600);
         });
     }
 
