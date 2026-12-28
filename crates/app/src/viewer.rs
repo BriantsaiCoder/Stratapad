@@ -133,6 +133,8 @@ impl Document {
             Some(label) => FileSource::open_as(path, label)?,
             None => FileSource::open(path)?,
         };
+        // A busy log grows before its first page is read.
+        source.allow_growth(true);
         let modified = path.metadata()?.modified().ok();
         Ok(Self {
             source,
@@ -230,7 +232,9 @@ impl Document {
         cancel: &AtomicBool,
     ) -> io::Result<Frame> {
         let src = &self.source;
-        src.allow_growth(follow);
+        if follow {
+            src.allow_growth(true);
+        }
         // A replacement can be binary even when its predecessor was a text log.
         let stop_follow = follow && src.binary();
         if stop_follow {
@@ -311,6 +315,8 @@ impl Document {
             page = read(view, lines)?;
         }
         self.partial = settled && page.cut;
+        // From here on the reader is told when the file changes.
+        src.allow_growth(follow);
         if self.index.is_none() {
             self.count = lines;
         }
@@ -621,11 +627,34 @@ mod tests {
             .unwrap();
         let tail = doc.frame(view(1), None, 0, true, false, &cancel).unwrap();
         assert_eq!((tail.page.rows, tail.encoding), expected);
+        doc.frame(view(1), None, 0, false, true, &cancel).unwrap();
         let strict = doc.frame(view(1), None, 0, false, true, &cancel);
         assert_eq!(strict.err().unwrap().kind(), io::ErrorKind::InvalidData);
         fs::write(&path, b"short").unwrap();
         let short = doc.frame(view(1), None, 0, true, false, &cancel);
         assert_eq!(short.err().unwrap().kind(), io::ErrorKind::InvalidData);
+        drop(doc);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_keeps_growing_still_opens() {
+        let path = std::env::temp_dir().join(format!("stratapad-busy2-{}.log", std::process::id()));
+        fs::write(&path, "one\ntwo").unwrap();
+        let (tx, _) = std::sync::mpsc::sync_channel(1);
+        let mut doc = Document::open(&path, None, tx).unwrap();
+        fs::write(&path, "one\ntwo\nthree").unwrap();
+        let view = Viewport {
+            top: 1,
+            rows: 3,
+            width: 20,
+            left: 0,
+        };
+        let cancel = AtomicBool::new(false);
+        let first = doc.frame(view, None, 0, false, true, &cancel).unwrap();
+        assert_eq!(first.page.rows, ["one", "two"]);
+        let next = doc.frame(view, None, 0, false, true, &cancel);
+        assert_eq!(next.err().unwrap().kind(), io::ErrorKind::InvalidData);
         drop(doc);
         fs::remove_file(path).unwrap();
     }

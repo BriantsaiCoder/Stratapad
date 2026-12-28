@@ -39,7 +39,7 @@ pub struct FileSource {
     bom: usize,
     explicit: bool,
     bytes: u64,
-    // The end is being followed, so growth alone does not outdate a read.
+    // Growth alone does not outdate a read, see `allow_growth`.
     growing: AtomicBool,
     binary: AtomicBool,
     indexing: AtomicBool,
@@ -325,7 +325,7 @@ impl FileSource {
         }
         Ok(())
     }
-    /// While following, bytes appended after opening leave this snapshot valid.
+    /// Accept bytes appended after opening. They leave this snapshot valid.
     pub fn allow_growth(&self, allow: bool) {
         self.growing.store(allow, Ordering::Relaxed);
     }
