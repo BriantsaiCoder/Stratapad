@@ -45,6 +45,14 @@ impl Stamp {
     }
 }
 
+/// A save that succeeded.
+#[derive(Debug)]
+pub struct Saved {
+    pub stamp: Stamp,
+    /// The former version, if it could not be removed.
+    pub left: Option<PathBuf>,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum SaveError {
     #[error("line {line}: {character:?} does not exist in {encoding}")]
@@ -58,6 +66,9 @@ pub enum SaveError {
     Damaged { line: u64, encoding: &'static str },
     #[error("another program changed the file")]
     Changed,
+    /// The file lost its name. Its content is safe under another one.
+    #[error("the file is now {}: {source}", kept.display())]
+    Moved { kept: PathBuf, source: io::Error },
     #[error(transparent)]
     Io(#[from] io::Error),
 }
@@ -73,14 +84,15 @@ pub struct Snapshot {
 
 impl Snapshot {
     /// Without `expected` the caller agreed to replace whatever is there.
-    /// On an error the file at `path` still has its former content.
+    /// On an error the file at `path` still has its former content, except
+    /// for `SaveError::Moved`.
     pub fn save(
         &self,
         path: &Path,
         expected: Option<&Stamp>,
         cancel: &AtomicBool,
         progress: &AtomicU64,
-    ) -> Result<Stamp, SaveError> {
+    ) -> Result<Saved, SaveError> {
         // Replace the file that a link names, not the link.
         let path = match path.canonicalize() {
             Ok(path) => path,
@@ -111,6 +123,7 @@ impl Snapshot {
         if cancel.load(Ordering::Relaxed) {
             return Err(cancelled().into());
         }
+        let mut left = None;
         if let Some(old) = old {
             settle(file.as_file(), old)?;
             // Keeping it first turns the scratch file into an ordinary one.
@@ -118,11 +131,18 @@ impl Snapshot {
             let new = tempfile::TempPath::try_from_path(new)?;
             let mut backup = PathBuf::from(&*new).into_os_string();
             backup.push(".old");
-            replace(&path, &new, backup.as_ref())?;
+            let backup = PathBuf::from(backup);
+            let done = replace(&path, &new, &backup);
+            left = backup.try_exists().unwrap_or(false).then_some(backup);
+            match (done, left.clone()) {
+                (Err(source), Some(kept)) => return Err(SaveError::Moved { kept, source }),
+                (done, _) => done?,
+            }
         } else {
             file.persist_noclobber(&path).map_err(|e| e.error)?;
         }
-        Ok(Stamp::new(&fs::metadata(&path)?))
+        let stamp = Stamp::new(&fs::metadata(&path)?);
+        Ok(Saved { stamp, left })
     }
 
     /// Write everything and return the number of bytes.
@@ -304,9 +324,9 @@ mod tests {
                 assert!(buffer.dirty());
                 let snapshot = buffer.snapshot();
                 let (cancel, progress) = go();
-                let stamp = snapshot
-                    .save(path, Some(&stamp), &cancel, &progress)
-                    .unwrap();
+                let saved = snapshot.save(path, Some(&stamp), &cancel, &progress);
+                let Saved { stamp, left } = saved.unwrap();
+                assert!(left.is_none());
                 assert_eq!(fs::read(path).unwrap(), want, "{label}");
                 assert_eq!(progress.into_inner(), want.len() as u64);
                 buffer.saved(&snapshot);

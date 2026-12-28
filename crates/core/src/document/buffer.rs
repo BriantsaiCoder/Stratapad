@@ -6,6 +6,8 @@ use unicode_segmentation::UnicodeSegmentation;
 
 /// Horizontal step between known positions of a row longer than `SAMPLE`.
 const CELL: u64 = 16 * 1024;
+/// Longest piece of typed text, because an edit scans the pieces it touches.
+const TYPED: usize = 1 << 20;
 const CR: u16 = 13;
 const LF: u16 = 10;
 
@@ -234,11 +236,12 @@ impl Buffer {
     pub fn dirty(&self) -> bool {
         self.saved != Some(self.undo.len())
     }
-    pub fn can_undo(&self) -> bool {
-        !self.undo.is_empty()
-    }
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
+    }
+    /// The first edit locks the source file against other programs.
+    pub fn locks(&self) -> bool {
+        self.held.is_some()
     }
     pub fn source(&self) -> &Arc<FileSource> {
         &self.index.source
@@ -368,18 +371,23 @@ impl Buffer {
             None
         };
         if !text.is_empty() {
-            let mut start = self.added.len() as u64;
+            let mut start = self.added.len();
             Arc::make_mut(&mut self.added).push_str(text);
             // Typing on extends the last piece instead of adding one.
             let before = i.checked_sub(1).filter(|_| head == 0);
             if let Some(p) = before.map(|i| self.pieces[i])
                 && p.added
-                && p.start + p.len == start
+                && p.start + p.len == start as u64
+                && p.len as usize + text.len() <= TYPED
             {
-                start = p.start;
+                start = p.start as usize;
                 i -= 1;
             }
-            new.push(self.typed(start, self.added.len() as u64));
+            while start < self.added.len() {
+                let end = self.added.floor_char_boundary(start + TYPED);
+                new.push(self.typed(start as u64, end as u64));
+                start = end;
+            }
         }
         new.extend(rest);
         let step = Step {
@@ -895,13 +903,23 @@ impl Buffer {
         let Some(p) = self.pieces.get(i).filter(|p| !p.added) else {
             return Ok(None);
         };
-        let whole = i + 1 == self.pieces.len() && p.start + p.len == self.index.source.bytes;
-        if p.breaks - nth < view.rows as u64 && !whole {
+        let from = p.start + inner;
+        let Some((k, at)) = self.saved_at(false, from) else {
+            return Ok(None);
+        };
+        let saved = self.disk[k];
+        if saved.start + saved.len < p.start + p.len {
             return Ok(None);
         }
-        let from = p.start + inner;
-        let saved = self.saved_at(false, from).map(|(k, _)| self.disk[k]);
-        if saved.is_none_or(|s| s.start + s.len < p.start + p.len) {
+        // Rows up to the end are the same only if the file on disk ends there too.
+        let whole = p.start + p.len == self.index.source.bytes
+            && i + 1 == self.pieces.len()
+            && k + 1 == self.disk.len();
+        if p.breaks - nth <= view.rows as u64 && !whole {
+            return Ok(None);
+        }
+        // On disk the first row can start before this piece.
+        if at == 0 && k > 0 && !self.on_disk(self.row(view.top)?)? {
             return Ok(None);
         }
         let line = p.before + nth + 1;

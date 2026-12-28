@@ -82,11 +82,13 @@ slint::slint! {
         in property <[string]> choices;
         in-out property <int> choice;
         private property <bool> asking: root.choices.length > 0;
-        changed asking => { if (root.asking) { answers.focus(); } else { root.focus-document(); } }
+        changed asking => { root.focus-document(); }
+        changed about => { root.focus-document(); }
         changed editable => { if (nav.has-focus || proxy.has-focus) { root.focus-document(); } }
         callback answer(int);
         callback save();
         callback save-as();
+        callback stop-saving();
         callback allow(bool);
         callback run(string);
         callback edge(bool);
@@ -131,7 +133,13 @@ slint::slint! {
         callback follow();
         callback pause();
         pure callback runs(string) -> [Run];
-        public function focus-document() { if (root.editable) { proxy.focus(); } else { nav.focus(); } }
+        // Whatever covers the document gets the keys, so that none reach the text.
+        public function focus-document() {
+            if (root.asking) { answers.focus(); }
+            else if (root.about) { credits.focus(); }
+            else if (root.editable) { proxy.focus(); }
+            else { nav.focus(); }
+        }
         changed rows => { root.scroll(0); }
         changed cols => { root.scroll(0); }
         in property <bool> ime-control;
@@ -152,6 +160,8 @@ slint::slint! {
                 MenuItem { enabled: root.ready && root.free; title: "另存新檔…"; shortcut: @keys(Control + Shift + S); activated => { root.save-as(); } }
                 MenuItem { enabled: root.opened && root.free; title: "重新載入"; activated => { root.reload(""); } }
                 MenuItem { enabled: root.free; title: "關閉視窗"; shortcut: @keys(Control + W); activated => { root.close-window(); } }
+                // The system's own item would quit without asking about unsaved changes.
+                if root.mac: MenuItem { role: quit; title: "結束 Stratapad"; activated => { root.close-window(); } }
             }
             Menu {
                 title: "編輯";
@@ -362,21 +372,30 @@ slint::slint! {
                         text: root.status;
                         horizontal-stretch: 1; }
                     Text { vertical-alignment: center; font-size: 13px; text: root.progress; }
+                    if root.saving: Button { text: "停止儲存"; clicked => { root.stop-saving(); root.focus-document(); } }
                     if root.indexing || root.paused: Button { text: root.paused ? "重建索引" : "取消"; clicked => { root.pause(); root.focus-document(); } }
                     Text { vertical-alignment: center; font-size: 13px; font-weight: 600; text: root.position; }
                 }
             }
         }
-        if root.about: Rectangle {
-            background: Palette.background;
-            TouchArea { }
-            VerticalLayout {
-                alignment: center; spacing: 12px;
-                Text { text: "Stratapad   ·   M3"; horizontal-alignment: center; font-size: 22px; }
-                AboutSlint { height: 112px; }
-                HorizontalLayout {
-                    alignment: center;
-                    Button { text: "關閉"; clicked => { root.about = false; root.focus-document(); } }
+        credits := FocusScope {
+            visible: root.about;
+            enabled: root.about;
+            key-pressed(ev) => {
+                if (ev.text == Key.Escape || ev.text == Key.Return || ev.text == Key.Space) { root.about = false; }
+                accept
+            }
+            if root.about: Rectangle {
+                background: Palette.background;
+                TouchArea { }
+                VerticalLayout {
+                    alignment: center; spacing: 12px;
+                    Text { text: "Stratapad   ·   M3"; horizontal-alignment: center; font-size: 22px; }
+                    AboutSlint { height: 112px; }
+                    HorizontalLayout {
+                        alignment: center;
+                        Button { text: "關閉"; clicked => { root.about = false; } }
+                    }
                 }
             }
         }

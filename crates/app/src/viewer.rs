@@ -98,12 +98,12 @@ use std::{
     time::{Duration, Instant},
 };
 use stratapad_core::{
-    Buffer, Eol, FileSource, Format, IndexJob, Page, SaveError, Snapshot, Stamp, Viewport,
+    Buffer, Eol, FileSource, Format, IndexJob, Page, SaveError, Saved, Snapshot, Stamp, Viewport,
 };
 
 /// A save on its own thread, so that editing goes on.
 struct Saving {
-    thread: JoinHandle<Result<Stamp, SaveError>>,
+    thread: JoinHandle<Result<Saved, SaveError>>,
     snapshot: Arc<Snapshot>,
     cancel: Arc<AtomicBool>,
     progress: Arc<AtomicU64>,
@@ -123,6 +123,8 @@ pub struct Document {
     caret: Caret,
     // Where the caret goes once the text can be edited.
     home: (u64, usize),
+    /// A command moved the caret since a page was asked to stay.
+    moved: bool,
     // What the reader chose, instead of the default for this file.
     allow: Option<bool>,
     // Lines of a file without an index, counted only when scrolling needs them.
@@ -158,16 +160,16 @@ pub struct Frame {
     pub indexing: bool,
     pub log: bool,
     pub following: bool,
-    pub path: PathBuf,
     pub looks: Vec<Look>,
     /// The line and column of the caret while the text can be edited.
     pub caret: Option<(u64, usize)>,
     pub selected: Option<String>,
-    pub saving: bool,
     /// Why the text cannot be edited.
     pub locked: Option<&'static str>,
     /// Text can be selected.
     pub ready: bool,
+    /// Another program changed the file, but the edits stay open.
+    pub conflict: bool,
     pub notice: Option<String>,
 }
 
@@ -220,6 +222,7 @@ impl Document {
             wake,
             caret: Caret::default(),
             home: (1, 0),
+            moved: false,
             allow: None,
             detached: false,
             conflict: false,
@@ -260,7 +263,9 @@ impl Document {
                 .path
                 .metadata()
                 .is_ok_and(|meta| Stamp::new(&meta) == self.stamp);
-        if self.dirty() {
+        // Undoing everything meanwhile must not throw away what can be redone.
+        let undone = self.conflict && self.index.as_ref().is_some_and(Buffer::can_redo);
+        if self.dirty() || undone {
             if differs && !self.conflict {
                 self.notice =
                     Some("檔案已在外部變更。未存修改仍保留，儲存時會先詢問是否覆寫。".into());
@@ -294,6 +299,11 @@ impl Document {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn encoding(&self) -> &'static str {
+        let index = self.index.as_ref().map(|b| b.format.encoding);
+        index.unwrap_or(self.source.encoding()).name()
     }
 
     /// The caret position, for the next time this file is opened.
@@ -333,12 +343,14 @@ impl Document {
     /// Editing a small file must not have to wait for a second try, so give
     /// its index the moment that it needs.
     fn await_index(&mut self) -> io::Result<()> {
+        if self.index.is_some() || self.source.binary() || self.source.bytes() >= 4 << 20 {
+            return Ok(());
+        }
+        if self.job.is_none() {
+            self.start_index()?;
+        }
         let start = Instant::now();
-        while self.index.is_none()
-            && self.source.bytes() < 4 << 20
-            && (self.job.is_some() || self.waiting)
-            && start.elapsed() < Duration::from_secs(2)
-        {
+        while (self.job.is_some() || self.waiting) && start.elapsed() < Duration::from_secs(2) {
             if self.job.as_ref().is_none_or(IndexJob::is_finished) {
                 self.advance()?;
             }
@@ -351,7 +363,9 @@ impl Document {
         if commands.is_empty() {
             return Ok(());
         }
-        self.await_index()?;
+        if !follow {
+            self.await_index()?;
+        }
         for command in commands {
             match command {
                 Command::Allow(_) if self.source.binary() => {
@@ -369,8 +383,14 @@ impl Document {
                         continue;
                     }
                     let Some(buffer) = self.index.as_mut() else {
+                        if let Command::Point { line, column, .. }
+                        | Command::Word { line, column } = command
+                        {
+                            self.home = (line, column);
+                        }
                         continue;
                     };
+                    self.moved |= command.reveals();
                     match self.caret.run(buffer, command) {
                         Ok(note) => {
                             if let Some(note) = note {
@@ -393,7 +413,7 @@ impl Document {
             self.notice = Some("正在儲存，完成後再試一次。".into());
             return;
         }
-        if save == Save::default() && !self.dirty() {
+        if save == Save::default() && !self.dirty() && !self.conflict {
             self.ended = Some((Ended::Saved, String::new()));
             return;
         }
@@ -455,7 +475,11 @@ impl Document {
             return;
         };
         self.ended = Some(match result {
-            Ok(stamp) => {
+            Ok(Saved { stamp, left }) => {
+                if let Some(left) = left {
+                    let left = left.display();
+                    self.notice = Some(format!("已儲存，但舊版無法移除，仍留在「{left}」。"));
+                }
                 buffer.saved(&saving.snapshot);
                 self.stamp = stamp;
                 self.detached = true;
@@ -463,8 +487,7 @@ impl Document {
                 if saving.path != self.path {
                     self.watch = Watch::new(&saving.path, self.wake.clone());
                     self.path = saving.path;
-                    // The protection belonged to the first file.
-                    self.allow = Some(true);
+                    self.turn_over();
                 }
                 (Ended::Saved, String::new())
             }
@@ -473,6 +496,21 @@ impl Document {
                 trouble(&e, saving.cancel.load(Ordering::Relaxed))
             }
         });
+    }
+
+    /// Nothing protects the first file from other programs without an edit, so
+    /// go on with its copy. If that cannot be read, the first one has to do.
+    fn turn_over(&mut self) {
+        if self.index.as_ref().is_some_and(Buffer::locks) {
+            return;
+        }
+        let copy = Self::open(&self.path, Some(self.encoding()), self.wake.clone());
+        if let Ok(mut copy) = copy {
+            copy.home = self.caret.at;
+            copy.allow = self.allow;
+            copy.notice = self.notice.take();
+            *self = copy;
+        }
     }
 
     fn start_index(&mut self) -> io::Result<()> {
@@ -632,7 +670,8 @@ impl Document {
             self.job = None;
             self.waiting = false;
         }
-        if reveal
+        self.moved &= reveal;
+        if self.moved
             && !follow
             && let Some(buffer) = &self.index
             && let Some(top) = spot.line(Some(buffer.lines()), view.rows)
@@ -725,11 +764,10 @@ impl Document {
             looks,
             caret: (locked.is_none() || selected.is_some()).then_some(self.caret.at),
             selected,
-            saving: self.saving.is_some(),
+            conflict: self.conflict,
             locked,
             ready: index.is_some() && !follow,
             notice: self.notice.take(),
-            path: self.path.clone(),
             page,
             spot,
             left: view.left,
@@ -785,6 +823,14 @@ fn trouble(error: &SaveError, cancelled: bool) -> (Ended, String) {
         SaveError::Damaged { line, encoding } => (
             Ended::Damaged,
             format!("第 {line} 行有無法以 {encoding} 解讀的資料，轉換編碼會遺失內容。"),
+        ),
+        SaveError::Moved { kept, source } => (
+            Ended::Failed,
+            format!(
+                "原檔內容完整，但目前改名為「{}」。{}",
+                kept.display(),
+                platform::save_error(source)
+            ),
         ),
         SaveError::Io(e) => (Ended::Failed, platform::save_error(e).into()),
     }
@@ -1309,7 +1355,7 @@ mod tests {
         };
         doc.run(vec![insert("C"), save(other)], false).unwrap();
         assert_eq!(finish(&mut doc), Ended::Saved);
-        assert_eq!(frame(&mut doc).path, copy);
+        assert_eq!(doc.path(), copy);
         assert_eq!(std::fs::read(&copy).unwrap(), b"Aone\ntwoBC");
         assert_eq!(std::fs::read(&path).unwrap(), b"Aone\ntwoB");
         // From now on the copy is the file to watch.
@@ -1323,5 +1369,116 @@ mod tests {
         assert!(frame(&mut doc).notice.unwrap().contains("允許編輯"));
         drop(doc);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A document in its own folder, and what the tests do with it.
+    fn scratch(name: &str, text: &str, check: impl FnOnce(&Path, &mut Document)) {
+        let dir = std::env::temp_dir().join(format!("stratapad-{name}-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("sample.txt");
+        std::fs::write(&path, text).unwrap();
+        let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+        let mut doc = Document::open(&path, None, tx).unwrap();
+        check(&path, &mut doc);
+        drop(doc);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn page(doc: &mut Document, top: u64, reveal: bool) -> Frame {
+        let view = Viewport {
+            top,
+            left: 0,
+            rows: 5,
+            width: 40,
+        };
+        let cancel = AtomicBool::new(false);
+        doc.frame(view, Spot::Line(top), false, false, reveal, &cancel)
+            .unwrap()
+    }
+
+    fn insert(text: &str) -> Command {
+        Command::Insert(text.into())
+    }
+
+    fn save(doc: &mut Document, path: Option<PathBuf>) -> Ended {
+        let save = Save {
+            path,
+            ..Save::default()
+        };
+        doc.run(vec![Command::Save(save)], false).unwrap();
+        while doc.saving() {
+            doc.advance().unwrap();
+            std::thread::yield_now();
+        }
+        doc.take_ended().unwrap().0
+    }
+
+    #[test]
+    fn undoing_everything_after_an_outside_change_can_be_redone() {
+        scratch("redo", "one", |path, doc| {
+            doc.run(vec![insert("A")], false).unwrap();
+            std::fs::write(path.with_file_name("new"), "outside").unwrap();
+            std::fs::rename(path.with_file_name("new"), path).unwrap();
+            assert!(!doc.changed(true));
+            doc.run(vec![Command::Undo], false).unwrap();
+            assert!(!doc.dirty() && !doc.changed(true));
+            assert!(page(doc, 1, false).conflict);
+            // Nothing is unsaved, but the file does not have this text either.
+            assert_eq!(save(doc, None), Ended::Changed);
+            doc.run(vec![Command::Redo], false).unwrap();
+            assert!(doc.dirty() && !doc.changed(true));
+            assert_eq!(page(doc, 1, false).page.rows, ["Aone"]);
+        });
+    }
+
+    #[test]
+    fn an_unedited_copy_no_longer_depends_on_the_first_file() {
+        scratch("copy", "one\ntwo", |path, doc| {
+            let down = Command::Point {
+                line: 2,
+                column: 1,
+                select: false,
+            };
+            doc.run(vec![down, Command::Allow(true)], false).unwrap();
+            let copy = path.with_file_name("copy.txt");
+            assert_eq!(save(doc, Some(copy.clone())), Ended::Saved);
+            assert_eq!((doc.path(), doc.encoding()), (&*copy, "UTF-8"));
+            std::fs::write(path, "gone").unwrap();
+            assert!(!doc.changed(true));
+            // The caret and the switch stay as they were.
+            doc.run(vec![insert("x")], false).unwrap();
+            assert_eq!(page(doc, 1, false).page.rows, ["one", "txwo"]);
+        });
+    }
+
+    #[test]
+    fn only_a_moved_caret_moves_the_page() {
+        let text: String = (1..=99).map(|n| format!("{n}\n")).collect();
+        scratch("reveal", &text, |_, doc| {
+            // The first key of a new document counts, before any page.
+            doc.run(vec![insert("x")], false).unwrap();
+            assert_eq!(page(doc, 50, true).spot, Spot::Line(1));
+            page(doc, 50, false);
+            doc.run(vec![Command::Allow(false), insert("y")], false)
+                .unwrap();
+            let shown = page(doc, 50, true);
+            assert!(shown.spot == Spot::Line(50) && shown.notice.is_some());
+        });
+    }
+
+    #[test]
+    fn a_line_chosen_before_the_index_is_ready_gets_the_caret() {
+        scratch("home", "one\ntwo\nthree", |_, doc| {
+            let point = Command::Point {
+                line: 3,
+                column: 2,
+                select: false,
+            };
+            // Following keeps the index away, as a large file does for a while.
+            doc.run(vec![point], true).unwrap();
+            assert_eq!(doc.home(), (3, 2));
+            doc.run(vec![insert("x")], false).unwrap();
+            assert_eq!(page(doc, 1, false).page.rows, ["one", "two", "thxree"]);
+        });
     }
 }

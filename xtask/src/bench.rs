@@ -107,7 +107,8 @@ pub fn save(path: &Path, mut out: impl io::Write) -> io::Result<()> {
             let stamp = buffer
                 .snapshot()
                 .save(&copy, None, &Default::default(), &Default::default())
-                .map_err(|e| file_error("save", &copy, io::Error::other(e)))?;
+                .map_err(|e| file_error("save", &copy, io::Error::other(e)))?
+                .stamp;
             let elapsed = start.elapsed().as_secs_f64() * 1000.;
             if stamp.bytes != doc.bytes() + 21 * (round as u64 + 1) {
                 return Err(io::Error::other("the copy has a wrong size"));

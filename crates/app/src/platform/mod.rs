@@ -225,6 +225,57 @@ pub fn window_id(window: &slint::Window) -> isize {
         .unwrap_or(0)
 }
 
+/// Make the system ask before it signs out or shuts down while `unsaved` holds.
+#[cfg(windows)]
+#[allow(unsafe_code, reason = "Win32 window subclass for WM_QUERYENDSESSION")]
+pub fn hold_sign_out<F: Fn() -> bool + 'static>(window: &slint::Window, unsaved: F) {
+    use std::ffi::c_void;
+    type Proc = unsafe extern "system" fn(isize, u32, usize, isize, usize, usize) -> isize;
+    #[link(name = "comctl32")]
+    unsafe extern "system" {
+        fn SetWindowSubclass(window: isize, run: Proc, id: usize, data: usize) -> i32;
+        fn DefSubclassProc(window: isize, message: u32, w: usize, l: isize) -> isize;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn ShutdownBlockReasonCreate(window: isize, reason: *const u16) -> i32;
+        fn ShutdownBlockReasonDestroy(window: isize) -> i32;
+    }
+    unsafe extern "system" fn run<F: Fn() -> bool>(
+        window: isize,
+        message: u32,
+        w: usize,
+        l: isize,
+        _: usize,
+        data: usize,
+    ) -> isize {
+        const QUERY_END_SESSION: u32 = 0x11;
+        const END_SESSION: u32 = 0x16;
+        // SAFETY: The closure was leaked below, so it outlives the window. The
+        // system calls this on the thread of the window with valid arguments.
+        unsafe {
+            if message == QUERY_END_SESSION && (*(data as *const F))() {
+                let reason = "有未儲存的修改。請先回到 Stratapad 儲存。\0";
+                let reason: Vec<u16> = reason.encode_utf16().collect();
+                ShutdownBlockReasonCreate(window, reason.as_ptr());
+                return 0;
+            }
+            if message == END_SESSION {
+                ShutdownBlockReasonDestroy(window);
+            }
+            DefSubclassProc(window, message, w, l)
+        }
+    }
+    let data = Box::into_raw(Box::new(unsaved)).cast::<c_void>() as usize;
+    // SAFETY: This runs on the thread of the window, which `run` belongs to.
+    if unsafe { SetWindowSubclass(window_id(window), run::<F>, 1, data) } == 0 {
+        tracing::error!("signing out will not ask about unsaved changes");
+    }
+}
+
+#[cfg(not(windows))]
+pub fn hold_sign_out(_: &slint::Window, _: impl Fn() -> bool + 'static) {}
+
 pub fn is_mac() -> bool {
     cfg!(target_os = "macos")
 }

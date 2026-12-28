@@ -31,7 +31,8 @@ pub(crate) fn hold(file: &File) -> io::Result<File> {
 }
 
 /// Put `new` in the place of `old`, which keeps its permissions. `backup` is a
-/// free name next to them. On an error `old` still has its content.
+/// free name next to them. If it exists afterwards, it holds the old content:
+/// after an error because `old` could not get its name back.
 #[cfg(windows)]
 pub(crate) fn replace(old: &Path, new: &Path, backup: &Path) -> io::Result<()> {
     use std::{ffi::c_void, os::windows::ffi::OsStrExt, ptr::null_mut};
@@ -49,13 +50,17 @@ pub(crate) fn replace(old: &Path, new: &Path, backup: &Path) -> io::Result<()> {
     const UNABLE_TO_MOVE_REPLACEMENT_2: i32 = 1177;
     let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain([0]).collect() };
     let (from, to, spare) = (wide(old), wide(new), wide(backup));
+    // Without the right to change access lists it can only skip that step.
+    const IGNORE_MERGE_ERRORS: u32 = 2;
+    let same = Rights::of(old)?.same(&Rights::of(new)?);
+    let flags = if same { IGNORE_MERGE_ERRORS } else { 0 };
     // SAFETY: All names are live and NUL terminated. The other pointers may be null.
     let done = unsafe {
         ReplaceFileW(
             from.as_ptr(),
             to.as_ptr(),
             spare.as_ptr(),
-            0,
+            flags,
             null_mut(),
             null_mut(),
         )
@@ -64,11 +69,11 @@ pub(crate) fn replace(old: &Path, new: &Path, backup: &Path) -> io::Result<()> {
         let error = io::Error::last_os_error();
         // Only this failure leaves the file under its backup name.
         if error.raw_os_error() == Some(UNABLE_TO_MOVE_REPLACEMENT_2) {
-            std::fs::rename(backup, old)?;
+            let _ = std::fs::rename(backup, old);
         }
         return Err(error);
     }
-    // The new version is in place. A leftover backup must not look like a failure.
+    // The new version is in place, so this is no failure. The caller looks.
     let _ = std::fs::remove_file(backup);
     Ok(())
 }
@@ -170,43 +175,83 @@ fn copy_list(old: &File, new: &File) -> io::Result<()> {
     }
 }
 
-/// Give `new` the access list of `old`.
+/// The security descriptor of a file with its access list.
+#[cfg(windows)]
+struct Rights(Vec<u64>);
+
+#[cfg(windows)]
+impl Rights {
+    fn of(path: &Path) -> io::Result<Self> {
+        use std::{ffi::c_void, os::windows::ffi::OsStrExt};
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            fn GetFileSecurityW(
+                path: *const u16,
+                parts: u32,
+                descriptor: *mut c_void,
+                size: u32,
+                needed: *mut u32,
+            ) -> i32;
+        }
+        const INSUFFICIENT_BUFFER: i32 = 122;
+        let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // The descriptor starts with integers and offsets, so align it for them.
+        let mut descriptor = vec![0u64; 64];
+        loop {
+            let size = size_of_val(&descriptor[..]) as u32;
+            let mut needed = 0;
+            let data = descriptor.as_mut_ptr().cast();
+            // SAFETY: The name is NUL terminated and the buffer holds `size` bytes.
+            if unsafe { GetFileSecurityW(path.as_ptr(), DACL, data, size, &mut needed) } != 0 {
+                return Ok(Self(descriptor));
+            }
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(INSUFFICIENT_BUFFER) || needed <= size {
+                return Err(error);
+            }
+            descriptor.resize(needed.div_ceil(8) as usize, 0);
+        }
+    }
+
+    /// Whether the access is protected from inheritance, and its list.
+    fn list(&self) -> (bool, Vec<u8>) {
+        const PROTECTED: u16 = 0x1000;
+        let bytes: Vec<u8> = self.0.iter().flat_map(|n| n.to_ne_bytes()).collect();
+        let short = |at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+        // The offset of the list follows those of the owner, group and audit list.
+        let at = usize::from(short(16)) + (usize::from(short(18)) << 16);
+        // Without a list everyone has access. Otherwise its size follows its version.
+        let list = match at {
+            0 => Vec::new(),
+            at => bytes[at..at + usize::from(short(at + 2))].to_vec(),
+        };
+        (short(2) & PROTECTED != 0, list)
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        self.list() == other.list()
+    }
+}
+
+#[cfg(windows)]
+const DACL: u32 = 4;
+
+/// Give `new` the access list of `old`. Skip it if the folder already did,
+/// because a shared folder can deny changing access lists.
 #[cfg(windows)]
 fn copy_rights(old: &Path, new: &Path) -> io::Result<()> {
     use std::{ffi::c_void, os::windows::ffi::OsStrExt};
     #[link(name = "advapi32")]
     unsafe extern "system" {
-        fn GetFileSecurityW(
-            path: *const u16,
-            parts: u32,
-            descriptor: *mut c_void,
-            size: u32,
-            needed: *mut u32,
-        ) -> i32;
         fn SetFileSecurityW(path: *const u16, parts: u32, descriptor: *const c_void) -> i32;
     }
-    const DACL: u32 = 4;
-    const INSUFFICIENT_BUFFER: i32 = 122;
-    let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain([0]).collect() };
-    let (old, new) = (wide(old), wide(new));
-    // The descriptor starts with integers and offsets, so align it for them.
-    let mut descriptor = vec![0u64; 64];
-    loop {
-        let size = size_of_val(&descriptor[..]) as u32;
-        let mut needed = 0;
-        let data = descriptor.as_mut_ptr().cast();
-        // SAFETY: The name is NUL terminated and the buffer holds `size` bytes.
-        if unsafe { GetFileSecurityW(old.as_ptr(), DACL, data, size, &mut needed) } != 0 {
-            break;
-        }
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() != Some(INSUFFICIENT_BUFFER) || needed <= size {
-            return Err(error);
-        }
-        descriptor.resize(needed.div_ceil(8) as usize, 0);
+    let rights = Rights::of(old)?;
+    if rights.same(&Rights::of(new)?) {
+        return Ok(());
     }
-    // SAFETY: The name is NUL terminated and the descriptor was filled above.
-    if unsafe { SetFileSecurityW(new.as_ptr(), DACL, descriptor.as_ptr().cast()) } == 0 {
+    let new: Vec<u16> = new.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: The name is NUL terminated and the descriptor came from the system.
+    if unsafe { SetFileSecurityW(new.as_ptr(), DACL, rights.0.as_ptr().cast()) } == 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
@@ -257,7 +302,8 @@ mod tests {
             let snapshot = buffer.snapshot();
             stamp = snapshot
                 .save(&path, Some(&stamp), &cancel, &progress)
-                .unwrap();
+                .unwrap()
+                .stamp;
             buffer.saved(&snapshot);
             assert_eq!(fs::read_to_string(&path).unwrap(), text);
             let meta = path.metadata().unwrap();
@@ -312,6 +358,35 @@ mod tests {
             .save(&path, Some(&stamp), &cancel, &progress)
             .unwrap();
         assert_eq!(icacls(&path, &[]), private);
+    }
+    #[test]
+    fn the_right_to_change_files_is_enough() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("shared");
+        fs::create_dir(&folder).unwrap();
+        let icacls = |args: &[&str]| {
+            let run = std::process::Command::new("icacls")
+                .arg(&folder)
+                .args(args)
+                .output();
+            assert!(run.unwrap().status.success());
+        };
+        // Without the second entry the owner may always change the list.
+        let user = format!("{}:(OI)(CI)M", std::env::var("USERNAME").unwrap());
+        icacls(&["/grant:r", &user, "*S-1-3-4:(OI)(CI)M", "/inheritance:r"]);
+        let path = folder.join("sample.txt");
+        fs::write(&path, "one\n").unwrap();
+        let source = FileSource::open(&path).unwrap();
+        let index = source.start_index().unwrap().finish(&source).unwrap();
+        let mut buffer = Buffer::new(index).unwrap();
+        buffer.edit(0..0, "x", Edit::Type, 0..0).unwrap();
+        let stamp = Stamp::new(&path.metadata().unwrap());
+        let (cancel, progress) = Default::default();
+        let snapshot = buffer.snapshot();
+        let saved = snapshot.save(&path, Some(&stamp), &cancel, &progress);
+        assert!(saved.is_ok(), "{saved:?}");
+        assert_eq!(fs::read(&path).unwrap(), b"xone\n");
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
     }
 }
 

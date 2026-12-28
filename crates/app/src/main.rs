@@ -24,7 +24,7 @@ use platform::text;
 use std::{
     cell::RefCell,
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -145,6 +145,13 @@ impl Request {
         self.commands.clear();
         self.edited = None;
         self.reveal = false;
+    }
+    /// Saving can give the document another name or encoding.
+    fn saved(&mut self, path: &Path, encoding: &str) {
+        self.path = Some(path.into());
+        let same = |label: &String| label.eq_ignore_ascii_case(encoding);
+        self.encoding = self.encoding.take().filter(same);
+        self.shown.2 = self.encoding.clone();
     }
     fn scroll(&mut self, delta: i32) {
         self.reveal = false;
@@ -346,6 +353,13 @@ fn worker(
             requests.lock().expect("request mutex").notice = Some(notice);
         }
         if let Some((ended, why)) = ended {
+            if let (Ended::Saved, Some(doc)) = (ended, &document) {
+                // Whatever comes next reads the file that was written.
+                let mut latest = requests.lock().expect("request mutex");
+                if latest.generation == generation {
+                    latest.saved(doc.path(), doc.encoding());
+                }
+            }
             let (latest, revision, dirty) = (requests.clone(), req.revision, req.dirty);
             let tell = move |ui: Pad| {
                 let edited = latest.lock().expect("request mutex").edited;
@@ -411,13 +425,8 @@ fn worker(
                     pending.view.left = frame.left;
                     pending.extent = frame.page.columns.saturating_sub(req.view.width);
                     pending.total = frame.total;
-                    // Saving can give the document another name or encoding.
-                    let named = |label: &String| label.eq_ignore_ascii_case(frame.encoding);
-                    if frame.ready && !frame.saving && !pending.encoding.as_ref().is_some_and(named)
-                    {
-                        pending.encoding = None;
-                    }
-                    pending.path = Some(frame.path.clone());
+                    // The caret is on this page, so later ones may stay as they are.
+                    pending.reveal = false;
                     req.path = pending.path.clone();
                     pending.settle();
                     show_mode(&ui, &pending);
@@ -596,6 +605,7 @@ fn display(ui: &Pad, req: &Request, frame: Frame) {
     ui.set_across(frame.left as f32 / extent.max(1) as f32);
     let state = match frame.locked {
         Some(why) => format!("唯讀（{why}）"),
+        None if frame.conflict => "可編輯（檔案已在外部變更）".into(),
         None => "可編輯".into(),
     };
     ui.set_status(
@@ -942,19 +952,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     return false;
                 }
                 req.follow = false;
-                if ui.get_ready() {
-                    command = Some(Command::Point {
-                        line,
-                        column: 0,
-                        select: false,
-                    });
-                }
+                command = Some(Command::Point {
+                    line,
+                    column: 0,
+                    select: false,
+                });
                 req.reveal = false;
                 req.spot = Spot::Line(line);
             }
             Action::Follow if !req.follow && (ui.get_dirty() || req.edited.is_some()) => {
                 drop(req);
                 ui.set_read_error("有未儲存的修改，無法跟隨檔尾。請先儲存。".into());
+                return false;
+            }
+            Action::Follow if !req.follow && ui.get_saving() => {
+                drop(req);
+                ui.set_read_error("正在儲存。完成後再跟隨檔尾。".into());
                 return false;
             }
             Action::Follow => {
@@ -971,7 +984,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             Action::Do(next) => {
-                req.reveal |= next.reveals();
+                // Selecting everything must not lead away from what is being read.
+                req.reveal = next != Command::SelectAll && (req.reveal || next.reveals());
                 command = Some(next);
             }
             Action::Page(rows, select) => {
@@ -1039,6 +1053,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let (submit, leave, weak) = (submit.clone(), leave.clone(), ui.as_weak());
         Rc::new(move |step| {
             let Some(ui) = weak.upgrade() else { return };
+            let send = |save: Save| {
+                leave.borrow_mut().sending(&save);
+                submit(Action::Do(Command::Save(save)));
+            };
             let state = leave.borrow();
             if state.asking() {
                 ui.set_question(state.question.as_str().into());
@@ -1059,9 +1077,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Step::Go(After::Reload(label)) => {
                     submit(Action::Reload(label));
                 }
-                Step::Save(save) => {
-                    submit(Action::Do(Command::Save(save)));
-                }
+                Step::Save(save) => send(save),
                 Step::StopSaving => {
                     submit(Action::Do(Command::StopSaving));
                 }
@@ -1069,13 +1085,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let path = files.lock().expect("request mutex").path.clone();
                     // The dialog runs its own event loop, so hold nothing here.
                     match platform::pick(ui.window(), Some(&path.unwrap_or_default())) {
-                        Ok(Some(path)) => {
-                            submit(Action::Do(Command::Save(Save {
-                                path: Some(std::path::absolute(&path).unwrap_or(path)),
-                                utf8,
-                                overwrite: true,
-                            })));
-                        }
+                        Ok(Some(path)) => send(Save {
+                            path: Some(std::path::absolute(&path).unwrap_or(path)),
+                            utf8,
+                            overwrite: true,
+                        }),
                         Ok(None) => leave.borrow_mut().abandon(),
                         Err(()) => {
                             leave.borrow_mut().abandon();
@@ -1087,18 +1101,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
+    let unsaved = {
+        let weak = ui.as_weak();
+        move || {
+            let edited = edits.lock().expect("request mutex").edited.is_some();
+            edited || weak.upgrade().is_some_and(|ui| ui.get_dirty())
+        }
+    };
     // Return whether the document is out of the way already.
     let request: Rc<dyn Fn(After) -> bool> = {
         let (leave, proceed, weak) = (leave.clone(), proceed.clone(), ui.as_weak());
+        let unsaved = unsaved.clone();
         Rc::new(move |after| {
             let Some(ui) = weak.upgrade() else {
                 return true;
             };
-            let edited = edits.lock().expect("request mutex").edited.is_some();
-            let (name, dirty) = (ui.get_label(), ui.get_dirty() || edited);
-            let step = leave
-                .borrow_mut()
-                .request(after, &name, dirty, ui.get_saving());
+            let (name, saving) = (ui.get_label(), ui.get_saving());
+            let step = leave.borrow_mut().request(after, &name, unsaved(), saving);
             let done = matches!(step, Step::Go(_));
             proceed(step);
             done
@@ -1166,6 +1185,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         if !probe {
             ask(After::Reload(s.to_string()));
         }
+    });
+    let stop = submit.clone();
+    ui.on_stop_saving(move || {
+        stop(Action::Do(Command::StopSaving));
     });
     let edit = submit.clone();
     ui.on_allow(move |on| {
@@ -1295,6 +1318,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     ui.show()?;
+    let weak = ui.as_weak();
+    platform::hold_sign_out(ui.window(), move || {
+        unsaved() || weak.upgrade().is_some_and(|ui| ui.get_saving())
+    });
     let dropped = move |path| {
         if !probe {
             request(After::Open(path));
@@ -1303,7 +1330,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (weak, compose) = (ui.as_weak(), painter.clone());
     platform::protect_ime_shortcuts(&ui, dropped, move |text, cursor| {
         let Some(ui) = weak.upgrade() else { return };
-        if !ui.get_writing() {
+        // The end of a composition counts even after the focus has moved on.
+        if !text.is_empty() && !ui.get_writing() {
             return;
         }
         show_preedit(&ui, compose.as_deref(), text, cursor);
@@ -1548,6 +1576,26 @@ mod tests {
         assert!(document.is_none());
         std::fs::remove_file(path).unwrap();
     }
+    #[test]
+    fn a_reload_after_a_save_reads_the_file_that_was_written() {
+        let mut req = Request::initial(Instant::now());
+        req.open("a.txt".into());
+        for (label, written, kept) in [
+            (None, "UTF-8", None),
+            (Some("big5"), "Big5", Some("big5")),
+            (Some("Big5"), "UTF-8", None),
+        ] {
+            req.encoding = label.map(Into::into);
+            req.settle();
+            req.saved(Path::new("b.txt"), written);
+            assert_eq!(req.path.as_deref(), Some(Path::new("b.txt")));
+            assert_eq!(
+                (req.encoding.as_deref(), &req.shown.2),
+                (kept, &req.encoding)
+            );
+        }
+    }
+
     #[test]
     fn a_failed_read_returns_to_the_page_on_screen() {
         let mut req = Request::initial(Instant::now());

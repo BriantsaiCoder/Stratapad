@@ -91,9 +91,14 @@ pub struct Leave {
     choices: Vec<Choice>,
     /// The choice that Enter takes.
     pub first: usize,
+    /// The save that ran last. Trying it again must not change where it goes.
+    last: Save,
 }
 
 impl Leave {
+    pub fn sending(&mut self, save: &Save) {
+        self.last = save.clone();
+    }
     pub fn labels(&self) -> impl Iterator<Item = &'static str> {
         self.choices.iter().map(|c| c.label())
     }
@@ -128,15 +133,16 @@ impl Leave {
             return Step::Done;
         };
         self.choices.clear();
-        let save = Save::default();
+        let save = self.last.clone();
         match choice {
-            Choice::Save | Choice::Retry => Step::Save(save),
+            Choice::Save => Step::Save(Save::default()),
+            Choice::Retry => Step::Save(save),
             Choice::SaveUtf8 => Step::Save(Save { utf8: true, ..save }),
             Choice::Overwrite => Step::Save(Save {
                 overwrite: true,
                 ..save
             }),
-            Choice::SaveAs => Step::SaveAs { utf8: false },
+            Choice::SaveAs => Step::SaveAs { utf8: save.utf8 },
             Choice::SaveAsUtf8 => Step::SaveAs { utf8: true },
             Choice::Discard => self.after.take().map_or(Step::Done, Step::Go),
             Choice::Stop => {
@@ -158,6 +164,9 @@ impl Leave {
     pub fn saved(&mut self, ended: Ended, why: &str, name: &str, dirty: bool) -> Step {
         use Choice::*;
         self.choices.clear();
+        let target = self.last.path.as_ref().and_then(|p| p.file_name());
+        let target = target.map(|n| n.to_string_lossy().into_owned());
+        let name = target.as_deref().unwrap_or(name);
         match ended {
             Ended::Saved => match self.after.take() {
                 Some(after) => self.request(after, name, dirty, false),
@@ -238,6 +247,30 @@ mod tests {
             let next = leave.saved(Ended::Saved, "", "a", false);
             assert_eq!(next, Step::Go(After::Close));
         }
+        // Trying again keeps the chosen name and everything agreed to before.
+        let copy = Save {
+            path: Some("dir/copy.txt".into()),
+            overwrite: true,
+            ..Save::default()
+        };
+        let utf8 = Save {
+            utf8: true,
+            ..copy.clone()
+        };
+        leave.sending(&copy);
+        leave.saved(Ended::Failed, "", "a", true);
+        assert!(leave.question.contains("copy.txt"));
+        assert_eq!(leave.answer(0), Step::Save(copy.clone()));
+        leave.saved(Ended::Unencodable, "", "a", true);
+        assert_eq!(leave.answer(0), Step::Save(utf8.clone()));
+        leave.sending(&utf8);
+        leave.saved(Ended::Changed, "", "a", true);
+        assert_eq!(leave.answer(1), Step::Save(utf8.clone()));
+        leave.saved(Ended::Failed, "", "a", true);
+        assert_eq!(leave.answer(1), Step::SaveAs { utf8: true });
+        // Another save starts over.
+        leave.request(After::Close, "a", true, false);
+        assert_eq!(leave.answer(0), Step::Save(Save::default()));
         // Nothing dangerous is one Enter away.
         leave.saved(Ended::Changed, "", "a", true);
         assert_eq!(leave.answer(leave.first), Step::Done);

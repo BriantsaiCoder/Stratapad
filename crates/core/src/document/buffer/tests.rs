@@ -143,12 +143,12 @@ fn compare(buffer: &mut Buffer, model: &Model, base: &Model, spot: Index, left: 
         };
         rows.iter().map(whole).collect()
     };
-    if page.changed.contains(&false) {
-        let (disk, now) = (whole(base), whole(model));
-        for (i, _) in page.changed.iter().enumerate().filter(|c| !c.1) {
-            assert!(disk.contains(&now[first + i]), "{i} of {text:?}");
-        }
+    let (disk, now) = (whole(base), whole(model));
+    for i in 0..page.rows.len() {
+        let marked = page.changed.get(i) == Some(&true);
+        assert!(marked || disk.contains(&now[first + i]), "{i} of {text:?}");
     }
+    assert!(buffer.dirty() || text == base.text());
 }
 
 #[derive(Clone, Debug)]
@@ -156,6 +156,7 @@ enum Action {
     Replace(Index, usize, String),
     Undo,
     Redo,
+    Save,
 }
 
 fn action() -> impl Strategy<Value = Action> {
@@ -164,6 +165,7 @@ fn action() -> impl Strategy<Value = Action> {
         4 => (any::<Index>(), 0..4usize, text).prop_map(|(at, n, s)| Action::Replace(at, n, s)),
         1 => Just(Action::Undo),
         1 => Just(Action::Redo),
+        1 => Just(Action::Save),
     ]
 }
 
@@ -183,7 +185,7 @@ proptest! {
         let text = base.repeat(repeat);
         sample(&encoded(&text, encoding), |path| {
             let mut buffer = open(path, encoding.name());
-            let base = Model::new(&text, encoding);
+            let mut base = Model::new(&text, encoding);
             let mut model = base.clone();
             let (mut undo, mut redo) = (Vec::new(), Vec::new());
             for (action, spot, left) in actions {
@@ -211,12 +213,17 @@ proptest! {
                             undo.push(std::mem::replace(&mut model, new));
                         }
                     }
+                    Action::Save => {
+                        let snapshot = buffer.snapshot();
+                        buffer.saved(&snapshot);
+                        base = model.clone();
+                    }
                 }
                 compare(&mut buffer, &model, &base, spot, left);
             }
             while buffer.undo().is_some() {}
             prop_assert_eq!(all(&buffer), text);
-            prop_assert!(!buffer.dirty() && buffer.untouched());
+            prop_assert!(buffer.untouched());
             Ok(())
         })?;
     }
@@ -263,17 +270,18 @@ fn typing_is_undone_by_words_and_erasing_as_a_whole() {
 
 #[test]
 fn marks_follow_the_file_on_disk() {
-    let marks = |buffer: &mut Buffer| {
+    let part = |buffer: &mut Buffer, top: u64, rows: usize| {
         let view = Viewport {
-            top: 1,
+            top,
             left: 0,
-            rows: 20,
+            rows,
             width: 20,
         };
         let page = buffer.visible(view, &AtomicBool::new(false)).unwrap();
         let changed = page.changed.iter().map(|&c| if c { '*' } else { '.' });
         changed.collect::<String>()
     };
+    let marks = |buffer: &mut Buffer| part(buffer, 1, 20);
     let edit = |buffer: &mut Buffer, range: Range<u64>, text: &str| {
         buffer
             .edit(range.clone(), text, Edit::Other, range)
@@ -306,6 +314,51 @@ fn marks_follow_the_file_on_disk() {
         buffer.undo();
         edit(&mut buffer, end - 1..end, "");
         assert_eq!(marks(&mut buffer), "..**");
+    });
+    // Undoing past a save changes rows that look like the opened file again.
+    for (at, text, want) in [(4, "x", ".*."), (0, "new\n", ""), (8, "end", "..*")] {
+        sample(b"one\ntwo\n", |path| {
+            let mut buffer = open(path, "UTF-8");
+            edit(&mut buffer, at..at, text);
+            let snapshot = buffer.snapshot();
+            buffer.saved(&snapshot);
+            buffer.undo();
+            assert_eq!(marks(&mut buffer), want, "{text:?} at {at}");
+            if text == "x" {
+                assert_eq!(part(&mut buffer, 2, 1), "*");
+            }
+        });
+    }
+    // The last row on the page gets a longer line ending from its neighbour.
+    sample(b"1\r2\r3\r", |path| {
+        let mut buffer = open(path, "UTF-8");
+        edit(&mut buffer, 4..4, "\n");
+        assert_eq!(part(&mut buffer, 1, 2), ".*");
+    });
+}
+
+#[test]
+fn a_large_paste_is_split_and_undone_as_a_whole() {
+    sample(b"one\n", |path| {
+        let mut buffer = open(path, "UTF-8");
+        let text = "中\r\n".repeat(TYPED / 2);
+        buffer.edit(4..4, &text, Edit::Other, 4..4).unwrap();
+        assert!(buffer.pieces.iter().all(|p| p.len <= TYPED as u64));
+        assert_eq!(buffer.lines(), 2 + TYPED as u64 / 2);
+        let pieces = buffer.pieces.len();
+        for _ in 0..3 {
+            let at = buffer.len();
+            enter(&mut buffer, at, "x");
+        }
+        assert_eq!(
+            buffer.pieces.len(),
+            pieces,
+            "typing goes on in the last one"
+        );
+        assert_eq!(all(&buffer), format!("one\n{text}xxx"));
+        buffer.undo();
+        buffer.undo();
+        assert!(buffer.untouched() && !buffer.dirty());
     });
 }
 
