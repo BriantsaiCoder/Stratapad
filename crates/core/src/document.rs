@@ -1273,6 +1273,27 @@ mod tests {
     }
 
     #[test]
+    fn an_unindexed_row_keeps_a_joined_emoji_across_chunks() {
+        for back in 0..=16 {
+            let mut data = vec![b'a'; SAMPLE - back];
+            data.extend("👩\u{200d}💻".as_bytes());
+            data.resize(3 * SAMPLE, b'b');
+            sample(&data, |p| {
+                let doc = FileSource::open(p).unwrap();
+                let view = Viewport {
+                    top: 1,
+                    left: SAMPLE - 20,
+                    rows: 1,
+                    width: 40,
+                };
+                let page = doc.page(None, view, &AtomicBool::new(false)).unwrap();
+                let (left, right) = ("a".repeat(20 - back), "b".repeat(18 + back));
+                assert_eq!(page.rows, [format!("{left}👩\u{200d}💻{right}")], "{back}");
+            });
+        }
+    }
+
+    #[test]
     fn a_character_across_blocks_is_not_damage() {
         let mut data = "中文測試資料".as_bytes().to_vec();
         data.push(0xff);

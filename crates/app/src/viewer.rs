@@ -487,6 +487,10 @@ mod tests {
                 flag.swap(false, Ordering::AcqRel)
             })
         };
+        let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(b"\nfirst").unwrap();
+        drop(f);
+        assert!(seen(&watch.unsure) && !watch.changed());
         // Attributes change without the content.
         let normal = fs::metadata(&path).unwrap().permissions();
         let mut locked = normal.clone();
@@ -494,10 +498,6 @@ mod tests {
         fs::set_permissions(&path, locked).unwrap();
         assert!(seen(&watch.unsure) && !watch.changed());
         fs::set_permissions(&path, normal).unwrap();
-        let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
-        f.write_all(b"\nfirst").unwrap();
-        drop(f);
-        assert!(seen(&watch.unsure) && !watch.changed());
         let old = dir.join("old");
         fs::rename(&path, &old).unwrap();
         fs::write(&path, b"after rotation").unwrap();

@@ -98,6 +98,7 @@ impl Request {
         self.encoding = None;
         self.spot = Spot::Line(1);
         self.view.left = 0;
+        self.extent = 0;
         self.settle();
         self.reopen();
     }
@@ -123,7 +124,6 @@ impl Request {
         self.unseen = true;
         self.paused = false;
         self.total = None;
-        self.extent = 0;
     }
     fn scroll(&mut self, delta: i32) {
         self.delta = self.delta.saturating_add(delta);
@@ -1034,12 +1034,16 @@ mod tests {
         let mut req = Request::initial(Instant::now());
         req.follow = true;
         req.spot = Spot::Line(501);
-        req.view.left = 42;
-        let state = |req: &Request| (req.follow, req.spot, req.view.left);
+        (req.view.left, req.extent) = (42, 90);
+        let state = |req: &Request| (req.follow, req.spot, req.view.left, req.extent);
         req.reopen();
-        assert_eq!(state(&req), (true, Spot::Line(501), 42), "reload stays put");
+        assert_eq!(
+            state(&req),
+            (true, Spot::Line(501), 42, 90),
+            "reload stays put"
+        );
         req.open("next.log".into());
-        assert_eq!(state(&req), (false, Spot::Line(1), 0));
+        assert_eq!(state(&req), (false, Spot::Line(1), 0, 0));
     }
 
     #[test]

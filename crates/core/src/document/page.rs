@@ -675,8 +675,16 @@ impl FileSource {
                 if ending.is_none() && !eof && text.len() < SAMPLE {
                     continue;
                 }
-                page.append(&text, &mut col, view);
-                text.clear();
+                // The next chunk can continue the last grapheme.
+                let split = if ending.is_some() || eof {
+                    text.len()
+                } else {
+                    let last = text.grapheme_indices(true).next_back();
+                    last.map_or(0, |(i, _)| i)
+                };
+                let split = if split == 0 { text.len() } else { split };
+                page.append(&text[..split], &mut col, view);
+                text.drain(..split);
                 if ending.is_some() {
                     let pair = &data[n..data.len().min(n + 2 * unit)];
                     at += if encoding.decode_without_bom_handling(pair).0 == "\r\n" {

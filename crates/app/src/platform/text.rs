@@ -297,7 +297,14 @@ mod surface {
         // When the compositor takes the last page, or 0 before the opening one.
         let mut taken = 0;
         while next(rx, page, || idle(&canvas)) {
-            if taken != 0 {
+            // Only pages that answer an input are worth waiting awake for.
+            let answers = |(job, _): &(Job, Instant)| job.sent.is_some();
+            let paced = mailbox
+                .lock()
+                .expect("text mailbox")
+                .as_ref()
+                .is_some_and(answers);
+            if taken != 0 && paced {
                 hold(taken, || idle(&canvas));
             }
             let Some((job, queued)) = mailbox.lock().expect("text mailbox").take() else {
