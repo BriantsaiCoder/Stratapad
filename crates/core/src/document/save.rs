@@ -20,11 +20,20 @@ pub struct Format {
     pub bom: bool,
 }
 
+impl Format {
+    pub fn to_utf8(self) -> Self {
+        Self {
+            encoding: UTF_8,
+            ..self
+        }
+    }
+}
+
 /// What a file looked like, to notice that another program changed it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stamp {
-    bytes: u64,
-    modified: Option<SystemTime>,
+    pub bytes: u64,
+    pub modified: Option<SystemTime>,
 }
 
 impl Stamp {

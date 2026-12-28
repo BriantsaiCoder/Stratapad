@@ -20,11 +20,17 @@ pub struct Style {
     pub ink: u32,
     pub paper: u32,
     pub gutter: u32,
+    pub select: u32,
+    pub mark: u32,
     pub visible: bool,
 }
 
-/// Line number and visible text.
-pub type Row = (String, String);
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct Row {
+    pub number: String,
+    pub text: String,
+    pub look: crate::editor::Look,
+}
 
 #[derive(Default)]
 pub struct Job {
@@ -556,7 +562,11 @@ mod surface {
             }
             let resized =
                 (old.width, old.height, old.scale) != (style.width, style.height, style.scale);
-            let look = |s: &Style| (s.ink, s.paper, s.gutter, s.cell, s.control);
+            let look = |s: &Style| {
+                (
+                    s.ink, s.paper, s.gutter, s.cell, s.control, s.select, s.mark,
+                )
+            };
             if resized || look(&old) != look(style) {
                 self.slots.clear();
             }
@@ -677,6 +687,7 @@ mod surface {
                 let brush = |argb: u32, alpha| d2d.CreateSolidColorBrush(&color(argb, alpha), None);
                 let (ink, faint) = (brush(style.ink, 1.)?, brush(style.ink, 0.7)?);
                 let (paper, gutter) = (brush(style.paper, 1.)?, brush(style.gutter, 1.)?);
+                let (select, mark) = (brush(style.select, 1.)?, brush(style.mark, 1.)?);
                 let area = |left, right, slot: usize| D2D_RECT_F {
                     left,
                     right,
@@ -689,12 +700,24 @@ mod surface {
                 };
                 let count = (style.height / strip).max(1) as usize;
                 blank(count);
-                for ((number, line), &(slot, _)) in
-                    rows.iter().zip(plan).filter(|(_, (_, new))| *new)
-                {
+                for (entry, &(slot, _)) in rows.iter().zip(plan).filter(|(_, (_, new))| *new) {
+                    let Row { number, text, look } = entry;
                     d2d.PushAxisAlignedClip(&area(0., width, slot), D2D1_ANTIALIAS_MODE_ALIASED);
                     blank(slot);
-                    let text = |s: &str, format: &IDWriteTextFormat, left, right, brush| {
+                    let column = |at: usize| TEXT_LEFT + style.cell * at as f32;
+                    let bar = |left, right, top, bottom, brush| {
+                        let mut bar = area(left, right, slot);
+                        bar.bottom = bar.top + bottom;
+                        bar.top += top;
+                        d2d.FillRectangle(&bar, brush);
+                    };
+                    if look.changed {
+                        bar(GUTTER - 5., GUTTER - 1., 0., row, &mark);
+                    }
+                    if let Some((from, to)) = look.select {
+                        bar(column(from), column(to), 0., row, &select);
+                    }
+                    let write = |s: &str, format: &IDWriteTextFormat, left, right, brush| {
                         d2d.DrawText(
                             &s.encode_utf16().collect::<Vec<_>>(),
                             format,
@@ -704,19 +727,19 @@ mod surface {
                             DWRITE_MEASURING_MODE_NATURAL,
                         );
                     };
-                    text(number, &fonts.number, 0., NUMBER_RIGHT, &faint);
-                    let runs = stratapad_core::display_runs(line);
+                    write(number, &fonts.number, 0., NUMBER_RIGHT, &faint);
+                    let runs = stratapad_core::display_runs(text);
                     // Neighbors of one kind mean another font steps in.
                     for group in runs.chunk_by(|a, b| a.1 == b.1) {
-                        let (column, kind, run) = group[0];
+                        let (origin, kind, run) = group[0];
                         let format = match kind {
                             RunKind::Mono => &fonts.mono,
                             RunKind::Wide => &fonts.wide,
                             RunKind::Control => &fonts.control,
                         };
-                        let left = TEXT_LEFT + style.cell * column as f32;
+                        let left = TEXT_LEFT + style.cell * origin as f32;
                         if group.len() == 1 {
-                            text(run, format, left, width.max(left), &ink);
+                            write(run, format, left, width.max(left), &ink);
                             continue;
                         }
                         let size = ((width - left).max(0.), row);
@@ -725,6 +748,12 @@ mod surface {
                         (origin.X, origin.Y) = (left, slot as f32 * row);
                         let options = D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
                         d2d.DrawTextLayout(origin, &layout, &ink, options);
+                    }
+                    if let Some((from, to)) = look.underline {
+                        bar(column(from), column(to), row - 3., row - 1.5, &ink);
+                    }
+                    if let Some(at) = look.caret {
+                        bar(column(at), column(at) + 2., 2., row - 2., &ink);
                     }
                     d2d.PopAxisAlignedClip();
                 }
@@ -838,9 +867,12 @@ mod surface {
 #[test]
 fn scrolling_reuses_drawn_rows_and_never_shows_a_stale_slot() {
     let page = |start: usize, len: usize| -> Vec<Row> {
-        (start..start + len)
-            .map(|i| (i.to_string(), format!("第{i}行")))
-            .collect()
+        let row = |i: usize| Row {
+            number: i.to_string(),
+            text: format!("第{i}行"),
+            ..Row::default()
+        };
+        (start..start + len).map(row).collect()
     };
     let mut slots = vec![None; 25];
     for (start, len, fresh) in [
@@ -860,7 +892,11 @@ fn scrolling_reuses_drawn_rows_and_never_shows_a_stale_slot() {
         }
     }
     // Identical rows still need one slot each.
-    let same = vec![(String::new(), "x".to_owned()); 3];
+    let row = |text: &str| Row {
+        text: text.into(),
+        ..Row::default()
+    };
+    let same = vec![row("x"); 3];
     let plan = assign(&mut slots, &same);
     assert_eq!(
         plan.iter()
@@ -884,7 +920,12 @@ fn a_style_update_keeps_the_page_it_overtakes() {
             ink,
             ..Style::default()
         },
-        rows: rows.map(|s| vec![(String::new(), s.to_owned())]),
+        rows: rows.map(|s| {
+            vec![Row {
+                text: s.into(),
+                ..Row::default()
+            }]
+        }),
         sent,
     };
     let sent = Some(Instant::now());
@@ -896,14 +937,14 @@ fn a_style_update_keeps_the_page_it_overtakes() {
         let slot = painter.mailbox.lock().unwrap();
         let (kept, since) = slot.as_ref().unwrap();
         assert_eq!((kept.style.ink, kept.sent, *since), (2, sent, queued));
-        assert_eq!(kept.rows.as_ref().unwrap()[0].1, "page");
+        assert_eq!(kept.rows.as_ref().unwrap()[0].text, "page");
     }
     // A newer page replaces both the rows and the waiting time.
     painter.submit(job(3, Some("next"), Some(Instant::now())));
     let slot = painter.mailbox.lock().unwrap();
     let (kept, since) = slot.as_ref().unwrap();
     assert!(kept.sent > sent && *since > queued);
-    assert_eq!(kept.rows.as_ref().unwrap()[0].1, "next");
+    assert_eq!(kept.rows.as_ref().unwrap()[0].text, "next");
 }
 
 #[test]

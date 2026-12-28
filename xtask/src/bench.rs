@@ -73,7 +73,7 @@ pub fn run(path: &Path, mut out: impl io::Write) -> io::Result<()> {
         index.encoding.name(),
         index.eol,
         doc.is_large(),
-        doc.read_only(),
+        doc.guarded(),
         doc.is_log(),
         doc.drive,
         index.long_line

@@ -85,14 +85,46 @@ impl Watch {
     }
 }
 
-use std::{io, time::Duration};
-use stratapad_core::{Eol, FileSource, IndexJob, LineIndex, Page, Viewport};
+use crate::{
+    editor::{Caret, Command, Look, Save},
+    leave::Ended,
+    platform,
+};
+use std::{
+    io,
+    path::PathBuf,
+    sync::atomic::AtomicU64,
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
+use stratapad_core::{
+    Buffer, Eol, FileSource, Format, IndexJob, Page, SaveError, Snapshot, Stamp, Viewport,
+};
+
+/// A save on its own thread, so that editing goes on.
+struct Saving {
+    thread: JoinHandle<Result<Stamp, SaveError>>,
+    snapshot: Arc<Snapshot>,
+    cancel: Arc<AtomicBool>,
+    progress: Arc<AtomicU64>,
+    size: u64,
+    path: PathBuf,
+    /// The format to return to if the save fails.
+    before: Format,
+}
 
 pub struct Document {
+    path: PathBuf,
     source: Arc<FileSource>,
     watch: Watch,
+    wake: SyncSender<()>,
     job: Option<IndexJob>,
-    index: Option<LineIndex>,
+    index: Option<Buffer>,
+    caret: Caret,
+    // Where the caret goes once the text can be edited.
+    home: (u64, usize),
+    // What the reader chose, instead of the default for this file.
+    allow: Option<bool>,
     // Lines of a file without an index, counted only when scrolling needs them.
     count: Option<u64>,
     // Every index slot was busy. Try again shortly.
@@ -100,8 +132,16 @@ pub struct Document {
     // The first page stopped at a huge row. Read the rest without being asked.
     partial: bool,
     progress: u64,
-    modified: Option<std::time::SystemTime>,
+    /// The file on disk that the document belongs to.
+    stamp: Stamp,
     stale: bool,
+    // The document was saved, so the source is no longer the file on disk.
+    detached: bool,
+    // The file changed while there are unsaved changes.
+    conflict: bool,
+    saving: Option<Saving>,
+    ended: Option<(Ended, String)>,
+    notice: Option<String>,
 }
 
 pub struct Frame {
@@ -118,10 +158,26 @@ pub struct Frame {
     pub indexing: bool,
     pub log: bool,
     pub following: bool,
+    pub path: PathBuf,
+    pub looks: Vec<Look>,
+    /// The line and column of the caret while the text can be edited.
+    pub caret: Option<(u64, usize)>,
+    pub selected: Option<String>,
+    pub saving: bool,
+    /// Why the text cannot be edited.
+    pub locked: Option<&'static str>,
+    /// Text can be selected.
+    pub ready: bool,
+    pub notice: Option<String>,
 }
 
 impl Frame {
     pub fn position(&self, view: Viewport) -> String {
+        if let Some((line, column)) = self.caret {
+            let selected = self.selected.as_ref().map(|s| format!("{s}   "));
+            let selected = selected.unwrap_or_default();
+            return format!("{selected}行 {line}   欄 {}", column + 1);
+        }
         let top = match self.spot {
             Spot::End(0) => return "檔尾".into(),
             Spot::End(n) => return format!("檔尾前 {n} 行"),
@@ -145,7 +201,7 @@ impl Frame {
 
 impl Document {
     pub fn open(path: &Path, label: Option<&str>, wake: SyncSender<()>) -> io::Result<Self> {
-        let watch = Watch::new(path, wake);
+        let watch = Watch::new(path, wake.clone());
         let modified = path.metadata()?.modified().ok();
         let source = match label {
             Some(label) => FileSource::open_as(path, label)?,
@@ -154,9 +210,22 @@ impl Document {
         // A busy log grows before its first page is read.
         source.allow_growth(true);
         Ok(Self {
+            path: path.into(),
+            stamp: Stamp {
+                bytes: source.bytes(),
+                modified,
+            },
             source,
             watch,
-            modified,
+            wake,
+            caret: Caret::default(),
+            home: (1, 0),
+            allow: None,
+            detached: false,
+            conflict: false,
+            saving: None,
+            ended: None,
+            notice: None,
             job: None,
             index: None,
             count: None,
@@ -168,7 +237,7 @@ impl Document {
     }
 
     pub fn interval(&self, follow: bool) -> Duration {
-        if self.job.is_some() || self.waiting || self.partial {
+        if self.job.is_some() || self.waiting || self.partial || self.saving.is_some() {
             Duration::from_millis(50)
         } else if follow {
             Duration::from_millis(350)
@@ -179,21 +248,231 @@ impl Document {
         }
     }
 
-    pub fn changed(&mut self, path: &Path, check: bool) -> bool {
-        let changed = self.watch.changed();
+    pub fn changed(&mut self, check: bool) -> bool {
+        if self.saving.is_some() {
+            // The save compares the file itself and is about to replace it.
+            return false;
+        }
+        let replaced = self.watch.changed();
         let check = self.watch.unsure.swap(false, Ordering::AcqRel) || check;
-        if changed
-            || check
-                && !path.metadata().is_ok_and(|m| {
-                    m.len() == self.source.bytes() && m.modified().ok() == self.modified
-                })
-        {
+        let differs = (check || replaced)
+            && !self
+                .path
+                .metadata()
+                .is_ok_and(|meta| Stamp::new(&meta) == self.stamp);
+        if self.dirty() {
+            if differs && !self.conflict {
+                self.notice =
+                    Some("檔案已在外部變更。未存修改仍保留，儲存時會先詢問是否覆寫。".into());
+            }
+            if check || replaced {
+                self.conflict = differs;
+            }
+            return false;
+        }
+        // Replacing the file is also how a save ends.
+        if differs || self.conflict || replaced && !self.detached {
             self.stale = true;
             self.job = None;
             self.waiting = false;
             self.partial = false;
         }
         self.stale
+    }
+
+    pub fn dirty(&self) -> bool {
+        self.index.as_ref().is_some_and(Buffer::dirty)
+    }
+
+    pub fn detached(&self) -> bool {
+        self.detached
+    }
+
+    pub fn saving(&self) -> bool {
+        self.saving.is_some()
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The caret position, for the next time this file is opened.
+    pub fn home(&self) -> (u64, usize) {
+        if self.index.is_some() {
+            self.caret.at
+        } else {
+            self.home
+        }
+    }
+
+    pub fn set_home(&mut self, home: (u64, usize)) {
+        self.home = home;
+    }
+
+    /// Why the text cannot be edited, or None if it can.
+    pub fn locked(&self, follow: bool) -> Option<&'static str> {
+        if self.source.binary() {
+            Some("二進位檔")
+        } else if follow {
+            Some("跟隨檔尾中")
+        } else if self.index.is_none() {
+            Some("索引未完成")
+        } else if self.allow == Some(true) {
+            None
+        } else if self.allow == Some(false) {
+            Some("已設為唯讀")
+        } else if self.source.protected() {
+            Some("唯讀屬性")
+        } else if self.source.guarded() {
+            Some("大檔保護")
+        } else {
+            None
+        }
+    }
+
+    /// Editing a small file must not have to wait for a second try, so give
+    /// its index the moment that it needs.
+    fn await_index(&mut self) -> io::Result<()> {
+        let start = Instant::now();
+        while self.index.is_none()
+            && self.source.bytes() < 4 << 20
+            && (self.job.is_some() || self.waiting)
+            && start.elapsed() < Duration::from_secs(2)
+        {
+            if self.job.as_ref().is_none_or(IndexJob::is_finished) {
+                self.advance()?;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    }
+
+    pub fn run(&mut self, commands: Vec<Command>, follow: bool) -> io::Result<()> {
+        if commands.is_empty() {
+            return Ok(());
+        }
+        self.await_index()?;
+        for command in commands {
+            match command {
+                Command::Allow(_) if self.source.binary() => {
+                    self.notice = Some("二進位檔只能閱讀，無法編輯。".into());
+                }
+                Command::Allow(on) => self.allow = Some(on),
+                Command::Save(save) => self.save(save),
+                Command::StopSaving => self.stop_saving(),
+                command => {
+                    let locked = self.locked(follow);
+                    if command.edits()
+                        && let Some(why) = locked
+                    {
+                        self.notice = Some(refusal(why));
+                        continue;
+                    }
+                    let Some(buffer) = self.index.as_mut() else {
+                        continue;
+                    };
+                    match self.caret.run(buffer, command) {
+                        Ok(note) => {
+                            if let Some(note) = note {
+                                self.notice = Some(note.into());
+                            }
+                        }
+                        Err(e) => self.notice = Some(platform::edit_error(&e).into()),
+                    }
+                }
+            }
+        }
+        if let Some(buffer) = self.index.as_mut() {
+            self.caret.settle(buffer)?;
+        }
+        Ok(())
+    }
+
+    fn save(&mut self, save: Save) {
+        if self.saving.is_some() {
+            self.notice = Some("正在儲存，完成後再試一次。".into());
+            return;
+        }
+        if save == Save::default() && !self.dirty() {
+            self.ended = Some((Ended::Saved, String::new()));
+            return;
+        }
+        let Some(buffer) = self.index.as_mut() else {
+            let why = self.locked(false).unwrap_or_default();
+            self.ended = Some((Ended::Failed, format!("{why}，目前無法儲存。")));
+            return;
+        };
+        let path = save.path.clone().unwrap_or_else(|| self.path.clone());
+        let before = buffer.format;
+        if save.utf8 {
+            buffer.format = before.to_utf8();
+        }
+        let size = buffer.len();
+        let snapshot = Arc::new(buffer.snapshot());
+        // Whoever picked a name in the file dialog has agreed to replace it.
+        let asked = save.path.is_some() || save.overwrite;
+        let expected = (!asked).then(|| self.stamp.clone());
+        let (cancel, progress) = <(Arc<AtomicBool>, Arc<AtomicU64>)>::default();
+        let thread = std::thread::spawn({
+            let (snapshot, path) = (snapshot.clone(), path.clone());
+            let (cancel, progress) = (cancel.clone(), progress.clone());
+            let wake = self.wake.clone();
+            move || {
+                let result = snapshot.save(&path, expected.as_ref(), &cancel, &progress);
+                let _ = wake.try_send(());
+                result
+            }
+        });
+        self.saving = Some(Saving {
+            thread,
+            snapshot,
+            cancel,
+            progress,
+            size,
+            path,
+            before,
+        });
+    }
+
+    pub fn stop_saving(&self) {
+        if let Some(saving) = &self.saving {
+            saving.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// How the last save ended, once.
+    pub fn take_ended(&mut self) -> Option<(Ended, String)> {
+        self.ended.take()
+    }
+
+    fn finish_saving(&mut self, saving: Saving) {
+        let result = saving.thread.join().unwrap_or_else(|_| {
+            Err(SaveError::Io(io::Error::other(
+                "the save stopped unexpectedly",
+            )))
+        });
+        let Some(buffer) = self.index.as_mut() else {
+            return;
+        };
+        self.ended = Some(match result {
+            Ok(stamp) => {
+                buffer.saved(&saving.snapshot);
+                self.stamp = stamp;
+                self.detached = true;
+                self.conflict = false;
+                if saving.path != self.path {
+                    self.watch = Watch::new(&saving.path, self.wake.clone());
+                    self.path = saving.path;
+                    // The protection belonged to the first file.
+                    self.allow = Some(true);
+                }
+                (Ended::Saved, String::new())
+            }
+            Err(e) => {
+                buffer.format = saving.before;
+                trouble(&e, saving.cancel.load(Ordering::Relaxed))
+            }
+        });
     }
 
     fn start_index(&mut self) -> io::Result<()> {
@@ -207,6 +486,13 @@ impl Document {
     }
 
     pub fn advance(&mut self) -> io::Result<bool> {
+        if let Some(saving) = self.saving.take_if(|s| s.thread.is_finished()) {
+            self.finish_saving(saving);
+            return Ok(true);
+        }
+        if self.saving.is_some() {
+            return Ok(true);
+        }
         if self.waiting {
             self.start_index()?;
         }
@@ -218,7 +504,11 @@ impl Document {
         };
         if job.is_finished() {
             match self.job.take().unwrap().finish(&self.source) {
-                Ok(i) => self.index = Some(i),
+                Ok(index) => {
+                    let mut buffer = Buffer::new(index)?;
+                    self.caret.place(&mut buffer, self.home)?;
+                    self.index = Some(buffer);
+                }
                 Err(_) if self.source.binary() => {}
                 Err(e) => return Err(e),
             }
@@ -253,7 +543,7 @@ impl Document {
         cancel: &AtomicBool,
     ) -> io::Result<(Page, Option<u64>)> {
         let src = &self.source;
-        let mut lines = self.index.as_ref().map(LineIndex::lines).or(self.count);
+        let mut lines = self.index.as_ref().map(Buffer::lines).or(self.count);
         // On rotation the previous line may not exist in the new file. Keep
         // reading from EOF until the new index can number the final screen.
         let tail = follow || lines.is_none() && matches!(spot, Spot::End(_));
@@ -280,21 +570,20 @@ impl Document {
                     Spot::End(back) => back,
                     _ => 0,
                 };
-                src.tail(self.index.as_ref(), *view, back, cancel)
+                src.tail(self.index.as_ref().map(|b| &b.index), *view, back, cancel)
                     .map(|(page, distance)| {
                         *spot = Spot::End(distance);
                         page
                     })
             } else if settled && (view.top > 1 || lines.is_some() || partial) {
                 src.full_page(*view, lines, cancel)
-            } else if !paused
-                && !src.binary()
-                && let Some(index) = self.index.as_mut()
+            } else if !src.binary()
+                && let Some(buffer) = self.index.as_mut()
             {
-                index.visible(*view, cancel)
+                buffer.visible(*view, cancel)
             } else {
                 // Show the first page at once and complete it right after.
-                src.page(self.index.as_ref(), *view, cancel)
+                src.page(self.index.as_ref().map(|b| &b.index), *view, cancel)
             };
             let ended = match &page {
                 Ok(page) => settled && page.rows.len() < view.rows,
@@ -321,6 +610,7 @@ impl Document {
         mut spot: Spot,
         follow: bool,
         paused: bool,
+        reveal: bool,
         cancel: &AtomicBool,
     ) -> io::Result<Frame> {
         let src = &self.source;
@@ -340,6 +630,15 @@ impl Document {
         if paused || follow {
             self.job = None;
             self.waiting = false;
+        }
+        if reveal
+            && !follow
+            && let Some(buffer) = &self.index
+            && let Some(top) = spot.line(Some(buffer.lines()), view.rows)
+        {
+            view.top = top;
+            self.caret.reveal(&mut view);
+            spot = Spot::Line(view.top);
         }
         let (page, lines) = self.locate(&mut view, &mut spot, follow, paused, cancel)?;
         let src = &self.source;
@@ -361,7 +660,10 @@ impl Document {
         let index = self.index.as_ref();
         // A cancelled text index stays absent, so the reader can rebuild it.
         let total = lines.filter(|_| index.is_some() || src.binary());
-        let progress = if stop_follow {
+        let progress = if let Some(saving) = &self.saving {
+            let done = saving.progress.load(Ordering::Relaxed).min(saving.size);
+            format!("儲存中 {}%", done * 100 / saving.size.max(1))
+        } else if stop_follow {
             "已停止跟隨 · 二進位檔".into()
         } else if follow {
             "跟隨中".into()
@@ -385,24 +687,48 @@ impl Document {
                 (top - 1) as f32 / n.saturating_sub(view.rows as u64).max(1) as f32
             }),
         };
-        let size = if src.bytes() < 1024 {
-            format!("{} B", src.bytes())
-        } else if src.bytes() < 1024 * 1024 {
-            format!("{:.1} KiB", src.bytes() as f64 / 1024.)
+        let bytes = if self.detached {
+            self.stamp.bytes
         } else {
-            format!("{:.1} MiB", src.bytes() as f64 / 1048576.)
+            src.bytes()
         };
-        let eol = match index.and_then(|i| i.eol).or(src.first_eol) {
+        let size = if bytes < 1024 {
+            format!("{bytes} B")
+        } else if bytes < 1024 * 1024 {
+            format!("{:.1} KiB", bytes as f64 / 1024.)
+        } else {
+            format!("{:.1} MiB", bytes as f64 / 1048576.)
+        };
+        let eol = match index.and_then(|b| b.index.eol).or(src.first_eol) {
             Some(Eol::Lf) => "LF",
             Some(Eol::CrLf) => "CRLF",
             Some(Eol::Cr) => "CR",
             None => "無換行",
         };
         let encoding = index
-            .map(|i| i.encoding)
+            .map(|b| b.format.encoding)
             .or(page.encoding)
             .unwrap_or(src.encoding());
+        let locked = self.locked(follow);
+        let top = spot.line(None, 0).filter(|_| index.is_some());
+        let looks = page.rows.iter().zip(0..).map(|(text, i)| match top {
+            Some(top) => Look {
+                changed: page.changed.get(i as usize) == Some(&true),
+                ..self.caret.look(top + i, text, view, locked.is_none())
+            },
+            None => Look::default(),
+        });
+        let looks = looks.collect();
+        let selected = index.and_then(|_| self.caret.selected());
         Ok(Frame {
+            looks,
+            caret: (locked.is_none() || selected.is_some()).then_some(self.caret.at),
+            selected,
+            saving: self.saving.is_some(),
+            locked,
+            ready: index.is_some() && !follow,
+            notice: self.notice.take(),
+            path: self.path.clone(),
             page,
             spot,
             left: view.left,
@@ -423,6 +749,43 @@ impl Document {
             following: follow,
             indexing: self.job.is_some() || self.waiting,
         })
+    }
+}
+
+impl Drop for Document {
+    fn drop(&mut self) {
+        // Nobody waits for the result any more.
+        self.stop_saving();
+    }
+}
+
+fn refusal(why: &str) -> String {
+    match why {
+        "二進位檔" => "二進位檔只能閱讀，無法編輯。".into(),
+        "跟隨檔尾中" => "跟隨檔尾時無法編輯。請先停止跟隨。".into(),
+        "索引未完成" => "行索引完成後才能編輯。".into(),
+        why => format!("目前為唯讀（{why}）。若要修改，請選「編輯 → 允許編輯」。"),
+    }
+}
+
+/// Tell why a save failed in the words of the reader.
+fn trouble(error: &SaveError, cancelled: bool) -> (Ended, String) {
+    match error {
+        _ if cancelled => (Ended::Cancelled, String::new()),
+        SaveError::Changed => (Ended::Changed, String::new()),
+        SaveError::Unencodable {
+            line,
+            character,
+            encoding,
+        } => (
+            Ended::Unencodable,
+            format!("第 {line} 行的「{character}」無法以 {encoding} 儲存。"),
+        ),
+        SaveError::Damaged { line, encoding } => (
+            Ended::Damaged,
+            format!("第 {line} 行有無法以 {encoding} 解讀的資料，轉換編碼會遺失內容。"),
+        ),
+        SaveError::Io(e) => (Ended::Failed, platform::save_error(e).into()),
     }
 }
 
@@ -456,15 +819,19 @@ mod tests {
             width: 10,
         };
         let flag = AtomicBool::new(false);
-        let end = doc.frame(view, Spot::Line(1), false, false, &flag).unwrap();
+        let end = doc
+            .frame(view, Spot::Line(1), false, false, false, &flag)
+            .unwrap();
         assert_eq!(end.position(view), "行 1   欄 91   水平 100.0%");
         assert_eq!(end.fraction, 0.);
-        let paused = doc.frame(view, Spot::Line(1), false, true, &flag).unwrap();
+        let paused = doc
+            .frame(view, Spot::Line(1), false, true, false, &flag)
+            .unwrap();
         assert!(!paused.indexing);
         assert_eq!(paused.page.rows, ["AAAAAAAAAA"]);
         // Without an index the scrollbar returns to the page that is shown.
         let stuck = doc
-            .frame(view, Spot::Part(0.5), false, true, &flag)
+            .frame(view, Spot::Part(0.5), false, true, false, &flag)
             .unwrap();
         assert_eq!((stuck.spot, stuck.fraction), (Spot::Line(1), 0.));
         drop(doc);
@@ -526,7 +893,7 @@ mod tests {
         };
         let cancel = AtomicBool::new(false);
         let frame = doc
-            .frame(view, Spot::Line(800_000), true, false, &cancel)
+            .frame(view, Spot::Line(800_000), true, false, false, &cancel)
             .unwrap();
         assert_eq!(frame.mode, "二進位");
         assert!(!frame.log && !frame.following && !frame.indexing);
@@ -552,7 +919,7 @@ mod tests {
         let busy = doc.source.start_index().unwrap();
         let cancel = AtomicBool::new(false);
         let page = doc
-            .frame(view, Spot::Line(1), false, false, &cancel)
+            .frame(view, Spot::Line(1), false, false, false, &cancel)
             .unwrap();
         assert_eq!(page.page.rows, ["one", "two"]);
         assert!(page.indexing);
@@ -582,12 +949,12 @@ mod tests {
             let mut doc = Document::open(&path, None, tx).unwrap();
             for top in [9, 11, 800_000] {
                 let end = doc
-                    .frame(view, Spot::Line(top), false, paused, &cancel)
+                    .frame(view, Spot::Line(top), false, paused, false, &cancel)
                     .unwrap();
                 assert_eq!((end.spot, end.page.rows), (Spot::Line(8), rows(8..=10)));
             }
             let near = doc
-                .frame(view, Spot::Line(6), false, paused, &cancel)
+                .frame(view, Spot::Line(6), false, paused, false, &cancel)
                 .unwrap();
             assert_eq!((near.spot, near.page.rows), (Spot::Line(6), rows(6..=8)));
         }
@@ -595,7 +962,7 @@ mod tests {
         fs::write(&path, "a\0\n2\n3\n4\n5\n6\n7\n8\n9\n10").unwrap();
         let mut doc = Document::open(&path, None, tx).unwrap();
         let mid = doc
-            .frame(view, Spot::Part(0.5), false, false, &cancel)
+            .frame(view, Spot::Part(0.5), false, false, false, &cancel)
             .unwrap();
         assert_eq!((mid.spot, mid.page.rows), (Spot::Line(5), rows(5..=7)));
         assert_eq!(mid.total, Some(10));
@@ -626,7 +993,7 @@ mod tests {
             let mut doc = Document::open(&path, None, tx).unwrap();
             let show = |doc: &mut Document, top| {
                 let f = doc
-                    .frame(view, Spot::Line(top), false, paused, &cancel)
+                    .frame(view, Spot::Line(top), false, paused, false, &cancel)
                     .unwrap();
                 (f.spot, f.page.rows.len(), f.page.rows.last().cloned())
             };
@@ -649,7 +1016,7 @@ mod tests {
             assert_eq!(show(&mut doc, 1).1, 5);
             assert!(doc.interval(false) < Duration::from_millis(100));
             fs::write(&path, "new").unwrap();
-            assert!(doc.changed(&path, true));
+            assert!(doc.changed(true));
             assert!(doc.interval(false) > Duration::from_secs(1));
         }
         fs::remove_file(path).unwrap();
@@ -673,12 +1040,12 @@ mod tests {
         let mut doc = Document::open(&path, None, tx).unwrap();
         let expected = (vec!["測試站".to_owned(), "晶圓".to_owned()], "Big5");
         let tail = doc
-            .frame(view, Spot::Line(1), true, false, &cancel)
+            .frame(view, Spot::Line(1), true, false, false, &cancel)
             .unwrap();
         assert_eq!((tail.page.rows, tail.encoding), expected);
         // Cancelled indexing leaves the same guess to each page.
         let page = doc
-            .frame(view, Spot::Line(20_001), false, true, &cancel)
+            .frame(view, Spot::Line(20_001), false, true, false, &cancel)
             .unwrap();
         assert_eq!((page.page.rows, page.encoding), expected);
         // The writer never waits for the reader.
@@ -689,15 +1056,15 @@ mod tests {
             .write_all(b"\nmore")
             .unwrap();
         let tail = doc
-            .frame(view, Spot::Line(1), true, false, &cancel)
+            .frame(view, Spot::Line(1), true, false, false, &cancel)
             .unwrap();
         assert_eq!((tail.page.rows, tail.encoding), expected);
-        doc.frame(view, Spot::Line(1), false, true, &cancel)
+        doc.frame(view, Spot::Line(1), false, true, false, &cancel)
             .unwrap();
-        let strict = doc.frame(view, Spot::Line(1), false, true, &cancel);
+        let strict = doc.frame(view, Spot::Line(1), false, true, false, &cancel);
         assert_eq!(strict.err().unwrap().kind(), io::ErrorKind::InvalidData);
         fs::write(&path, b"short").unwrap();
-        let short = doc.frame(view, Spot::Line(1), true, false, &cancel);
+        let short = doc.frame(view, Spot::Line(1), true, false, false, &cancel);
         assert_eq!(short.err().unwrap().kind(), io::ErrorKind::InvalidData);
         drop(doc);
         fs::remove_file(path).unwrap();
@@ -718,10 +1085,10 @@ mod tests {
         };
         let cancel = AtomicBool::new(false);
         let first = doc
-            .frame(view, Spot::Line(1), false, true, &cancel)
+            .frame(view, Spot::Line(1), false, true, false, &cancel)
             .unwrap();
         assert_eq!(first.page.rows, ["one", "two"]);
-        let next = doc.frame(view, Spot::Line(1), false, true, &cancel);
+        let next = doc.frame(view, Spot::Line(1), false, true, false, &cancel);
         assert_eq!(next.err().unwrap().kind(), io::ErrorKind::InvalidData);
         drop(doc);
         fs::remove_file(path).unwrap();
@@ -735,11 +1102,11 @@ mod tests {
         let mut doc = Document::open(&path, None, tx).unwrap();
         doc.watch.dirty.store(false, Ordering::Release);
         doc.watch.unsure.store(true, Ordering::Release);
-        assert!(!doc.changed(&path, false));
+        assert!(!doc.changed(false));
         fs::write(&path, "one more").unwrap();
         doc.watch.dirty.store(false, Ordering::Release);
         doc.watch.unsure.store(true, Ordering::Release);
-        assert!(doc.changed(&path, false));
+        assert!(doc.changed(false));
         drop(doc);
         fs::remove_file(path).unwrap();
     }
@@ -759,7 +1126,7 @@ mod tests {
         };
         let cancel = AtomicBool::new(false);
         let first = doc
-            .frame(view, Spot::End(500), false, true, &cancel)
+            .frame(view, Spot::End(500), false, true, false, &cancel)
             .unwrap();
         assert_eq!(first.spot, Spot::Line(1));
         drop(doc);
@@ -787,11 +1154,11 @@ mod tests {
         };
         let cancel = AtomicBool::new(false);
         let tail = doc
-            .frame(view, Spot::Line(800_000), true, false, &cancel)
+            .frame(view, Spot::Line(800_000), true, false, false, &cancel)
             .unwrap();
         assert_eq!(tail.page.rows, ["second", "third"]);
         let preview = doc
-            .frame(view, Spot::End(0), false, false, &cancel)
+            .frame(view, Spot::End(0), false, false, false, &cancel)
             .unwrap();
         assert_eq!(preview.page.rows, tail.page.rows);
         assert!(preview.indexing);
@@ -799,7 +1166,7 @@ mod tests {
         assert_eq!(preview.spot, Spot::End(0));
         assert_eq!(preview.fraction, 1.);
         let up = doc
-            .frame(view, Spot::End(9), false, false, &cancel)
+            .frame(view, Spot::End(9), false, false, false, &cancel)
             .unwrap();
         assert_eq!(up.page.rows, ["first", "second"]);
         let up_rows = up.page.rows.clone();
@@ -812,13 +1179,13 @@ mod tests {
         }
         doc.advance().unwrap();
         let indexed = doc
-            .frame(view, Spot::End(0), false, false, &cancel)
+            .frame(view, Spot::End(0), false, false, false, &cancel)
             .unwrap();
         assert_eq!(indexed.page.rows, tail.page.rows);
         assert_eq!(indexed.spot, Spot::Line(2));
         assert_eq!(indexed.total, Some(3));
         let up = doc
-            .frame(view, Spot::End(1), false, false, &cancel)
+            .frame(view, Spot::End(1), false, false, false, &cancel)
             .unwrap();
         assert_eq!((up.spot, up.page.rows), (Spot::Line(1), up_rows));
         drop(doc);
@@ -842,21 +1209,27 @@ mod tests {
             width: 20,
             left: 0,
         };
-        let first = doc.frame(view, Spot::Line(1), false, false, &flag).unwrap();
+        let first = doc
+            .frame(view, Spot::Line(1), false, false, false, &flag)
+            .unwrap();
         assert!(first.indexing);
         assert_eq!(first.page.rows, ["one", "two"]);
         while !doc.job.as_ref().unwrap().is_finished() {
             std::thread::yield_now();
         }
         doc.advance().unwrap();
-        let last = doc.frame(view, Spot::End(0), false, false, &flag).unwrap();
+        let last = doc
+            .frame(view, Spot::End(0), false, false, false, &flag)
+            .unwrap();
         assert_eq!(last.spot, Spot::Line(2));
         assert_eq!(last.total, Some(3));
         assert_eq!(last.page.rows, ["two", "three"]);
         fs::write(&path, b"one\ntwo\nthree\nfour").unwrap();
-        assert!(doc.changed(&path, true));
+        assert!(doc.changed(true));
         doc = Document::open(&path, None, tx).unwrap();
-        let tail = doc.frame(view, Spot::Line(1), true, false, &flag).unwrap();
+        let tail = doc
+            .frame(view, Spot::Line(1), true, false, false, &flag)
+            .unwrap();
         assert!(!tail.indexing);
         assert_eq!(tail.page.rows, ["three", "four"]);
         drop(doc);
