@@ -56,10 +56,15 @@ function Get-ControlVerdict([object[]]$Runs, [object[]]$Segments) {
     $over = @($samples | Where-Object { $_ -ge 16000000 }).Count
     $pages = ($Runs | ForEach-Object { $_.Frames } | Measure-Object -Sum).Sum
     $pagesOver = ($Runs | ForEach-Object { $_.OverPages.Count + $_.SlowUi.Count } | Measure-Object -Sum).Sum
+    $intervals = ($Runs | ForEach-Object { [int]$_['DisplayIntervals'] } | Measure-Object -Sum).Sum
+    $long = ($Runs | ForEach-Object { [int]$_['DisplayLongIntervals'] } | Measure-Object -Sum).Sum
     [ordered]@{
         Computation=$spread; Samples=$samples.Count; Over=$over; OverPercent=100*$over/$samples.Count
         SegmentOver=@($Segments | ForEach-Object { @($_ | Where-Object { $_ -ge 16000000 }).Count })
         Pages=$pages; PagesOver=$pagesOver; PagesOverPercent=100*$pagesOver/$pages
+        UiDraw=Get-Distribution @($Runs | ForEach-Object { $_.DrawNs })
+        DisplayIntervals=$intervals; DisplayLongIntervals=$long
+        DisplayLongPercent=$(if ($intervals) { 100*$long/$intervals })
         # Unpaired read-ahead leaves the page totals unknown.
         PageLimitMet=$(if (!@($Runs | Where-Object { $_.UnpairedPrefetch }).Count) { $pagesOver*$samples.Count -le $over*$pages })
     }
@@ -276,6 +281,7 @@ function Read-FrameTrace([string[]]$Lines, [string]$Mode, [int]$ExitCode, [switc
             }
         }
     }
+    $report.DrawNs = [long[]]$frames.Draw
     $report.SlowRows = @($frames | Where-Object Work -ge 16000000 | ForEach-Object Row)
     $report.StallCandidates = @($frames | Where-Object Gap -ge 50000000 | ForEach-Object Row)
     $report.SlowWithPrefetch = @($frames | Where-Object WithPrefetch -ge 16000000 | ForEach-Object Row)

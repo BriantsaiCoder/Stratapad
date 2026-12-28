@@ -79,13 +79,13 @@ $r=Read-FrameTrace ($heavy+'frame 361 20000001 20000001 20000001 20000001 200000
     'frame 364 30000001 30000001 30000001 30000001 30000001 30000001 30000001 30000002'+'trace_end') Drag 0
 if ($r.CallbackBudgetMet -or $r.OverBudget.Count -ne 2) { throw 'Opening work before a movement' }
 # Over-limit pages pass only when a computation without the viewer is over at least as often.
-$page=@{Frames=300; OverPages=@(4); SlowUi=@(); UnpairedPrefetch=0}
+$page=@{DrawNs=@(1000000,3000000); DisplayIntervals=200; DisplayLongIntervals=1; Frames=300; OverPages=@(4); SlowUi=@(); UnpairedPrefetch=0}
 $calm=[long[]](@(2000000)*300)
 $busy=[long[]]($calm[0..298]+16000000L)
 if ((Get-ControlVerdict @($page) @($calm,$busy)).PageLimitMet -or !(Get-ControlVerdict @($page) @($busy,$busy)).PageLimitMet) { throw 'Control comparison' }
 $page.OverPages=@()
 $r=Get-ControlVerdict @($page) @($calm,$calm)
-if (!$r.PageLimitMet -or $r.Samples -ne 600 -or $r.SegmentOver.Count -ne 2) { throw 'Control totals' }
+if (!$r.PageLimitMet -or $r.DisplayLongPercent -ne .5 -or $r.UiDraw.P99 -ne 3 -or $r.Samples -ne 600 -or $r.SegmentOver.Count -ne 2) { throw 'Control totals' }
 $page.SlowUi=@(@{Ms=9})
 if ((Get-ControlVerdict @($page) @($calm,$calm)).PageLimitMet) { throw 'Lost slow UI work' }
 $page.UnpairedPrefetch=1
