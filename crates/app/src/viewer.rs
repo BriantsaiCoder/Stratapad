@@ -272,7 +272,7 @@ impl Document {
         // happens to the file. It may be the only copy, or have a redo.
         if self.index.as_ref().is_some_and(Buffer::locks) {
             if gone && !self.gone {
-                let kept = "檔案已不在原處，內容只剩這裡。請儲存並選擇覆寫，或另存新檔。";
+                let kept = "檔案已不在原處，內容只剩這裡。請儲存後依提示處理，或另存新檔。";
                 self.notice = Some(kept.into());
             } else if differs && !gone && (self.gone || !self.conflict) {
                 let kept = if self.index.as_ref().is_some_and(Buffer::dirty) {
@@ -858,7 +858,8 @@ fn trouble(error: &SaveError, cancelled: bool) -> (Ended, String) {
         SaveError::Changed => (Ended::Changed, String::new()),
         SaveError::Unlinked => (
             Ended::Failed,
-            "這個檔名是符號連結，它指向的檔案已不存在。請另存新檔。".into(),
+            "這個檔名是符號連結，找不到它指向的檔案。請確認磁碟或資料夾仍在後重試，或另存新檔。"
+                .into(),
         ),
         SaveError::Unencodable {
             line,
@@ -1609,7 +1610,7 @@ mod tests {
     }
 
     #[test]
-    fn a_moved_file_is_named_even_after_stopping() {
+    fn a_failed_save_says_what_became_of_the_file() {
         let (kept, source) = (
             "dir/kept.old".into(),
             io::ErrorKind::PermissionDenied.into(),
@@ -1619,6 +1620,8 @@ mod tests {
         assert!(why.contains("kept.old"));
         let stopped = trouble(&SaveError::Io(io::ErrorKind::Interrupted.into()), true);
         assert_eq!(stopped.0, Ended::Cancelled);
+        let (ended, why) = trouble(&SaveError::Unlinked, false);
+        assert!(ended == Ended::Failed && why.contains("連結"));
     }
 
     #[test]
