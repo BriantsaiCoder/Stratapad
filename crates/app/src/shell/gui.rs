@@ -345,6 +345,14 @@ fn a_message_from_behind_is_told_before_its_tab_goes(desk: &Desk) {
     desk.rest();
     let told = desk.told();
     assert!(told.contains("a.txt") && told.contains("b.txt"), "{told}");
+    // The tab that comes to the front has something to tell as well.
+    let [a, b] = ["a.txt", "b.txt"].map(|name| desk.open(name));
+    save_from_behind(desk, a, c);
+    save_from_behind(desk, b, c);
+    desk.shell.close(vec![c, a], false);
+    desk.rest();
+    let told = desk.told();
+    assert_eq!(told.matches("舊版無法保留").count(), 2, "{told}");
     assert!(desk.shell.quit());
 }
 

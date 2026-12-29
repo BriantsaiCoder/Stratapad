@@ -248,6 +248,17 @@ impl Request {
         self.reveal = false;
         self.notice = None;
     }
+    /// Leave a message for the next page. One that waits already counts too.
+    pub fn tell(&mut self, message: String) {
+        match &mut self.notice {
+            Some(known) if known.lines().any(|line| line == message) => {}
+            Some(known) => {
+                known.push('\n');
+                known.push_str(&message);
+            }
+            None => self.notice = Some(message),
+        }
+    }
     /// An edit counts as soon as it is typed.
     pub fn unsaved(&self) -> bool {
         self.dirty || self.edited.is_some()
@@ -554,8 +565,8 @@ pub fn worker(
                     latest.near = Some(near);
                 }
             }
-            if ended.is_none() && notice.is_some() {
-                latest.notice = notice.take();
+            if ended.is_none() {
+                notice.take().into_iter().for_each(|told| latest.tell(told));
             }
             if let (Some((Ended::Saved, _)), Some(doc)) = (&ended, &document) {
                 // Whatever comes next reads the file that was written.
@@ -574,7 +585,7 @@ pub fn worker(
             let tell = move |ui: Pad| {
                 let dirty = {
                     let mut req = latest.lock().expect("request mutex");
-                    req.notice = notice.or(req.notice.take());
+                    notice.into_iter().for_each(|told| req.tell(told));
                     req.dirty || req.edited.is_some_and(|r| r > revision)
                 };
                 ui.invoke_save_done(id, ended as i32, why.into(), dirty);

@@ -636,7 +636,7 @@ impl Shell {
             let mut req = tab.request();
             if req.fresh {
                 // The first page would wipe the message.
-                req.notice = Some(message.into());
+                req.tell(message.into());
             }
         });
     }
