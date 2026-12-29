@@ -655,3 +655,85 @@ fn words_are_steps_and_cross_rows() {
         }
     });
 }
+
+fn marked(buffer: &Buffer) -> Vec<u64> {
+    buffer.marks.iter().copied().collect()
+}
+
+#[test]
+fn bookmarks_follow_their_lines() {
+    sample(b"a\nb\nc\nd\ne\n", |path| {
+        let mut buffer = open(path, "UTF-8");
+        buffer.marks.extend([2, 4]);
+        for (range, text, marks) in [
+            (0..0, "new\n", vec![3, 5]), // a line before
+            (0..4, "", vec![2, 4]),      // and gone again
+            (2..2, "x\n", vec![3, 5]),   // above the marked line
+            (5..5, "\ny", vec![3, 6]),   // from its end
+            (4..8, "", vec![4]),         // the marked line and the one after
+            (3..5, "", vec![3]),         // a line joins the one before
+            (0..0, "same row", vec![3]),
+        ] {
+            buffer.edit(range.clone(), text, Edit::Other, 0..0).unwrap();
+            assert_eq!(marked(&buffer), marks, "{range:?} {text:?}");
+        }
+        while buffer.undo().is_some() {}
+        assert_eq!(marked(&buffer), [2, 4], "a removed mark comes back");
+        while buffer.redo().is_some() {}
+        assert_eq!(marked(&buffer), [3]);
+        // A mark set in between moves back with its line.
+        buffer.marks.insert(1);
+        while buffer.undo().is_some() {}
+        assert_eq!(marked(&buffer), [1, 2, 4]);
+        buffer.redo();
+        buffer.redo();
+        buffer.clear_marks();
+        while buffer.redo().is_some() || buffer.can_redo() {}
+        while buffer.undo().is_some() {}
+        assert!(buffer.marks.is_empty(), "cleared marks stay away");
+    });
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::with_cases(192) })]
+
+    /// A row that is still whole keeps its bookmark, wherever it is now.
+    #[test]
+    fn bookmarks_stay_on_untouched_rows(
+        marks in vec(1..9u64, 0..6),
+        ending in prop_oneof![Just("\n"), Just("\r\n"), Just("\r")],
+        actions in vec((any::<Index>(), any::<Index>(), "[x\n]{0,4}"), 1..8),
+    ) {
+        let rows: Vec<String> = (1..9).map(|n| format!("row{n}")).collect();
+        sample(rows.join(ending).as_bytes(), |path| {
+            let mut buffer = open(path, "UTF-8");
+            buffer.marks.extend(marks.iter().copied());
+            let first = marked(&buffer);
+            let mut text = rows.join(ending);
+            for (from, to, new) in actions {
+                let (a, b) = (from.index(text.len() + 1), to.index(text.len() + 1));
+                let range = a.min(b)..a.max(b).min(a.min(b) + 9);
+                // The caret never stops inside an ending.
+                let snap = |at: usize| at - usize::from(text[..at].ends_with('\r') && text[at..].starts_with('\n'));
+                let range = snap(range.start)..snap(range.end);
+                let new = new.replace('\n', ending);
+                buffer.edit(range.start as u64..range.end as u64, &new, Edit::Other, 0..0).unwrap();
+                text.replace_range(range, &new);
+            }
+            let split = text.replace("\r\n", "\n").replace('\r', "\n");
+            for (row, line) in split.split('\n').zip(1..) {
+                let origin = rows.iter().position(|r| r == row);
+                if origin.is_some_and(|n| first.contains(&(n as u64 + 1))) {
+                    prop_assert!(buffer.marks.contains(&line), "{} of {:?}", line, split);
+                }
+            }
+            prop_assert!(marked(&buffer).iter().all(|&line| line <= buffer.lines()));
+            let last = marked(&buffer);
+            while buffer.undo().is_some() {}
+            prop_assert_eq!(marked(&buffer), first);
+            while buffer.redo().is_some() {}
+            prop_assert_eq!(marked(&buffer), last);
+            Ok(())
+        })?;
+    }
+}

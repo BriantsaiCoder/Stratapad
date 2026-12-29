@@ -52,6 +52,8 @@ pub struct FileSource {
     log: bool,
     long: bool,
     protected: bool,
+    /// A new document. There is no file that could change.
+    blank: bool,
 }
 
 /// Each multibyte UTF-8 character has exactly one byte in this range.
@@ -321,6 +323,9 @@ impl FileSource {
         self.validate(&*self.reader()?)
     }
     fn validate(&self, file: &File) -> io::Result<()> {
+        if self.blank {
+            return Ok(());
+        }
         let meta = file.metadata()?;
         let grown = self.growing.load(Ordering::Relaxed) && meta.len() >= self.bytes;
         // The lock denies writing, but other programs can still set the time.
@@ -607,7 +612,11 @@ impl FileSource {
     /// Keep other programs from writing into this file from now on.
     fn hold(&self) -> io::Result<()> {
         if self.held.get().is_none() {
-            let held = crate::file_source::hold(&*self.reader()?)?;
+            let held = if self.blank {
+                self.reader()?.try_clone()?
+            } else {
+                crate::file_source::hold(&*self.reader()?)?
+            };
             // An edit needs the file to stay as it is, a page does not.
             let grows = self.growing.swap(false, Ordering::Relaxed);
             let same = self.check();
@@ -639,6 +648,32 @@ impl FileSource {
     }
     pub fn open(path: &Path) -> io::Result<Arc<Self>> {
         Self::open_with(path, None)
+    }
+    /// An empty document that has no file yet.
+    pub fn blank() -> io::Result<Arc<Self>> {
+        let nothing = Path::new(crate::file_source::NOTHING);
+        Ok(Arc::new(Self {
+            #[cfg(test)]
+            reads: std::sync::atomic::AtomicUsize::new(0),
+            drive: Drive::Fixed,
+            first_eol: None,
+            file: Mutex::new(File::open(nothing)?),
+            spare: Mutex::new(File::open(nothing)?),
+            modified: None,
+            held: OnceLock::new(),
+            preview: String::new(),
+            encoding: UTF_8,
+            bom: 0,
+            explicit: true,
+            bytes: 0,
+            growing: AtomicBool::new(false),
+            binary: AtomicBool::new(false),
+            indexing: AtomicBool::new(false),
+            log: false,
+            long: false,
+            protected: false,
+            blank: true,
+        }))
     }
 
     /// A BOM is authoritative. Refuse conflicting choices rather than hiding bytes.
@@ -740,6 +775,7 @@ impl FileSource {
             log,
             long,
             protected: metadata.permissions().readonly(),
+            blank: false,
         });
         // A log may grow while it opens. Its first bytes stay valid.
         doc.check()?;

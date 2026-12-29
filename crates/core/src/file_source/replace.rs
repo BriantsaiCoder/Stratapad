@@ -5,6 +5,9 @@ use std::fs::Metadata;
 /// Whether nobody can write into a file that `hold` keeps.
 pub(crate) const DENIES_WRITING: bool = cfg!(windows);
 
+/// A device that is always there and always empty.
+pub(crate) const NOTHING: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
 /// Describe the file that `path` names now. The number belongs to this file
 /// only, even if another one takes its name. Not every disk has such numbers.
 #[cfg(windows)]

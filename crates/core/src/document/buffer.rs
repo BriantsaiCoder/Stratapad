@@ -1,8 +1,14 @@
 //! An editable view of an indexed file. A piece names a range of the unchanged
 //! file or of the text typed since, so an edit never copies the document.
 use super::{page::Page, *};
-use std::{collections::BTreeMap, ops::Range};
+use marks::Move;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 use unicode_segmentation::UnicodeSegmentation;
+
+mod marks;
 
 /// Horizontal step between known positions of a row longer than `SAMPLE`.
 const CELL: u64 = 16 * 1024;
@@ -11,14 +17,14 @@ const TYPED: usize = 1 << 20;
 const CR: u16 = 13;
 const LF: u16 = 10;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Piece {
     /// Typed text in UTF-8. Otherwise bytes of the file in its own encoding.
     pub(super) added: bool,
     pub(super) start: u64,
     pub(super) len: u64,
     /// Line endings of the file before `start`. Unused for typed text.
-    before: u64,
+    pub(super) before: u64,
     /// Line endings inside, as if nothing followed. A CR at the end is one.
     pub(super) breaks: u64,
     /// The first code unit is LF, or the last one is CR. Both together with a
@@ -34,6 +40,7 @@ struct Step {
     new: Vec<Piece>,
     before: Range<u64>,
     after: u64,
+    moves: Vec<Move>,
 }
 
 /// Consecutive edits of one kind form one undo step.
@@ -109,6 +116,8 @@ pub struct Buffer {
     disk: Arc<Vec<Piece>>,
     places: BTreeMap<(bool, u64), usize>,
     longs: Vec<Long>,
+    /// The lines with a bookmark.
+    pub marks: BTreeSet<u64>,
 }
 
 fn invalid(what: &'static str) -> io::Error {
@@ -219,6 +228,7 @@ impl Buffer {
             disk: Arc::default(),
             places: BTreeMap::new(),
             longs: Vec::new(),
+            marks: BTreeSet::new(),
             index,
         };
         if buffer.len > 0 {
@@ -362,6 +372,13 @@ impl Buffer {
             return Ok(());
         }
         self.index.source.hold()?;
+        let moves = !range.is_empty() || text.contains(['\r', '\n']);
+        let spot = if moves {
+            let line = self.line(range.start)?;
+            Some((line, self.offset(line)? < range.start, self.lines))
+        } else {
+            None
+        };
         let joins = self.joins(&range, text, kind);
         let (mut i, base) = self.find(range.start);
         let (mut j, last) = self.find(range.end);
@@ -397,16 +414,33 @@ impl Buffer {
             }
         }
         new.extend(rest);
-        let step = Step {
+        let mut step = Step {
             at: i,
             old: self.pieces[i..j].to_vec(),
             new,
             before: caret,
             after: range.start + text.len() as u64,
+            moves: Vec::new(),
         };
         self.shift(&range, text.len() as u64);
         self.pieces.splice(i..j, step.new.iter().copied());
         self.count();
+        if let Some((line, head, lines)) = spot {
+            let added = endings(text.as_bytes()).count() as u64;
+            let removed = (lines + added).saturating_sub(self.lines);
+            if removed + added > 0 {
+                let mut lines = Move {
+                    line,
+                    head,
+                    removed,
+                    added,
+                    before: Vec::new(),
+                    after: Vec::new(),
+                };
+                lines.run(&mut self.marks);
+                step.moves.push(lines);
+            }
+        }
         self.redo.clear();
         for depth in [&mut self.saved, &mut self.taken] {
             *depth = depth.filter(|&depth| depth <= self.undo.len());
@@ -442,6 +476,9 @@ impl Buffer {
         let step = self.undo.pop()?;
         let caret = step.before.clone();
         self.apply(step.at, step.new.len(), &step.old);
+        for lines in step.moves.iter().rev() {
+            lines.back(&mut self.marks);
+        }
         self.redo.push(step);
         Some(caret)
     }
@@ -450,8 +487,21 @@ impl Buffer {
         let step = self.redo.pop()?;
         let caret = step.after;
         self.apply(step.at, step.old.len(), &step.new);
+        for lines in &step.moves {
+            lines.again(&mut self.marks);
+        }
         self.undo.push(step);
         Some(caret)
+    }
+
+    /// Remove every bookmark, also those that an undo would bring back.
+    pub fn clear_marks(&mut self) {
+        self.marks.clear();
+        let steps = self.undo.iter_mut().chain(&mut self.redo);
+        for lines in steps.flat_map(|step| &mut step.moves) {
+            lines.before.clear();
+            lines.after.clear();
+        }
     }
 
     fn apply(&mut self, at: usize, n: usize, pieces: &[Piece]) {
@@ -1078,6 +1128,7 @@ impl Step {
         }
         self.new.splice(from..end, next.new);
         self.after = next.after;
+        self.moves.extend(next.moves);
     }
 }
 
