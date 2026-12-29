@@ -184,7 +184,12 @@ impl Snapshot {
                 (done, _) => done?,
             }
         } else {
-            file.persist_noclobber(&path).map_err(|e| e.error)?;
+            file.persist_noclobber(&path)
+                .map_err(|e| match e.error.kind() {
+                    // The name was free when the caller chose it.
+                    io::ErrorKind::AlreadyExists => SaveError::Changed,
+                    _ => e.error.into(),
+                })?;
             stamp = look();
         }
         Ok(Saved {
@@ -598,6 +603,28 @@ mod tests {
             assert!(progress.load(Ordering::Relaxed) > 0);
             assert!(matches!(saved, Err(SaveError::Changed)));
             assert_eq!(fs::read(path).unwrap(), b"theirs");
+        });
+    }
+
+    #[test]
+    fn a_new_name_taken_during_the_save_is_not_replaced() {
+        alone(b"one", |path| {
+            let (mut buffer, _) = open(path, "UTF-8");
+            insert(&mut buffer, 3, &"x".repeat(32 << 20));
+            let snapshot = buffer.snapshot();
+            let (cancel, progress) = go();
+            let new = path.with_file_name("new");
+            let saved = std::thread::scope(|scope| {
+                let save = scope.spawn(|| snapshot.save(&new, None, &cancel, &progress));
+                while progress.load(Ordering::Relaxed) == 0 && !save.is_finished() {
+                    std::thread::yield_now();
+                }
+                fs::write(&new, b"theirs").unwrap();
+                save.join().unwrap()
+            });
+            // Nobody was asked about this file, so trying again must not replace it.
+            assert!(matches!(saved, Err(SaveError::Changed)), "{saved:?}");
+            assert_eq!(fs::read(&new).unwrap(), b"theirs");
         });
     }
 

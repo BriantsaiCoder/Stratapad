@@ -13,7 +13,7 @@ mod viewer;
 use slint::{
     ComponentHandle, Model, ModelRc, SharedString, VecModel, winit_030::WinitWindowAccessor,
 };
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Instant;
 use ui::Pad;
 
@@ -346,8 +346,9 @@ fn worker(
         let busy = document.as_ref().is_some_and(Document::saving);
         if (saving || to_save) && !busy && ended.is_none() {
             // Whoever waits for this save has to hear that it did not happen.
-            let why = result.as_ref().err().map(platform::read_error);
-            ended = Some((Ended::Failed, why.unwrap_or_default().into()));
+            let changed = "儲存途中檔案已在外部變更。";
+            let why = result.as_ref().err().map_or(changed, platform::read_error);
+            ended = Some((Ended::Failed, why.into()));
         }
         saving = busy;
         req.dirty = document.as_ref().is_some_and(Document::dirty);
@@ -1143,7 +1144,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
-    let unsaved = move || edits.lock().expect("request mutex").unsaved();
+    // Windows asks this at sign-out, where a panic would end the program.
+    let unsaved = move || {
+        let request = edits.lock().unwrap_or_else(PoisonError::into_inner);
+        request.unsaved()
+    };
     // Return whether the document is out of the way already.
     let request: Rc<dyn Fn(After) -> bool> = {
         let (leave, proceed, weak) = (leave.clone(), proceed.clone(), ui.as_weak());

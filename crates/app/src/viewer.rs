@@ -280,7 +280,7 @@ impl Document {
                     "檔案已在外部變更，這裡仍是先前的內容。可重新載入，或儲存後選擇覆寫。"
                 };
                 self.notice = Some(kept.into());
-            } else if (check || replaced) && self.gone && !gone {
+            } else if (check || replaced) && (self.gone || self.conflict && !differs) && !gone {
                 self.notice = Some("檔案已回到原處。".into());
             }
             if check || replaced {
@@ -1523,6 +1523,18 @@ mod tests {
             std::fs::write(path, "other").unwrap();
             assert!(!doc.changed(true) && !doc.dirty());
             assert!(!page(doc, 1, false).notice.unwrap().contains("未存"));
+        });
+        // Replaced for a while. The page has to stop calling it changed.
+        scratch("restored", "one", |path, doc| {
+            let away = path.with_file_name("away");
+            doc.run(vec![insert("A")], false).unwrap();
+            std::fs::rename(path, &away).unwrap();
+            std::fs::write(path, "other").unwrap();
+            assert!(!doc.changed(true) && page(doc, 1, false).conflict);
+            std::fs::rename(&away, path).unwrap();
+            assert!(!doc.changed(true) && doc.advance().unwrap());
+            let shown = page(doc, 1, false);
+            assert!(!shown.conflict && shown.notice.unwrap().contains("回到原處"));
         });
     }
 
