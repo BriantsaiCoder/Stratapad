@@ -539,7 +539,7 @@ fn connect(ui: &Pad, shell: &Rc<Shell>, typing: bool) {
         match platform::pick(ui.window(), None) {
             Ok(Some(path)) => open.open(path),
             Ok(None) => {}
-            Err(()) => ui.set_read_error("無法開啟選檔視窗，請將檔案拖到閱讀區。".into()),
+            Err(()) => open.tell("無法開啟選檔視窗，請將檔案拖到閱讀區。"),
         }
     });
     on!(on_reload, |s, label| s.reload(label.into()));

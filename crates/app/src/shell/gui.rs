@@ -152,7 +152,7 @@ const DISCARD: usize = 1;
 fn windows() {
     let (tx, events) = mpsc::channel();
     slint::platform::set_platform(Box::new(Screen(tx))).unwrap();
-    let scenes: [(&str, Scene); 17] = [
+    let scenes: [(&str, Scene); 23] = [
         ("messages stay", messages_stay_until_the_reader_goes_on),
         ("undo", undoing_everything_is_no_unsaved_change),
         ("quit", quitting_asks_about_what_was_typed_meanwhile),
@@ -182,6 +182,12 @@ fn windows() {
             a_file_from_the_command_line_opens_where_it_was,
         ),
         ("behind", a_change_behind_the_reader_is_not_written_over),
+        ("lost", input_that_was_not_taken_is_never_lost_silently),
+        ("refused", a_refusal_from_behind_is_told_before_its_tab_goes),
+        ("too early", input_before_the_page_is_there_is_not_forgotten),
+        ("list", the_list_of_bookmarks_comes_back_with_its_tab),
+        ("composing", a_question_waits_while_text_is_composed),
+        ("stay", staying_leaves_no_question_behind),
     ];
     let mut failed = Vec::new();
     for (name, scene) in scenes {
@@ -213,6 +219,13 @@ fn messages_stay_until_the_reader_goes_on(desk: &Desk) {
     assert_eq!(desk.told(), "read me");
     desk.shell.submit(Action::Move(1));
     desk.until(|desk| desk.told().is_empty());
+    // The page that answers an earlier input does not wipe a later message,
+    // and one message does not push out another.
+    desk.shell.submit(Action::Move(1));
+    desk.shell.tell("read me");
+    desk.shell.tell("me too");
+    desk.rest();
+    assert_eq!(desk.told(), "read me\nme too");
     // One that was dismissed does not come back with the new layout.
     desk.shell.open(desk.dir.join("missing.txt"));
     desk.until(|desk| !desk.told().is_empty());
@@ -462,6 +475,148 @@ fn a_change_behind_the_reader_is_not_written_over(desk: &Desk) {
     }
 }
 
+/// Type into a tab in one step with whatever the reader does next. The worker
+/// knows of all or nothing.
+fn type_and(desk: &Desk, id: i32, next: impl FnOnce(&mut Request)) {
+    desk.shell.with(id, |tab| {
+        let mut req = tab.request();
+        req.commands.push(Command::Insert("x".into()));
+        req.revision += 1;
+        (req.typed, req.input) = (req.revision, req.revision);
+        req.edited = Some(req.typed);
+        next(&mut req);
+        drop(req);
+        let _ = tab.wake.try_send(());
+    });
+}
+
+fn unanswered(desk: &Desk, id: i32) -> bool {
+    let waits = |tab: &mut Tab| tab.request().edited.is_some();
+    desk.shell.with(id, waits).unwrap()
+}
+
+fn input_that_was_not_taken_is_never_lost_silently(desk: &Desk) {
+    let other = desk.open("b.txt");
+    // The reader leaves before, while and after the input is taken.
+    for wait in [0, 100, 200, 400, 700, 1100, 5000] {
+        let id = desk.open("a.txt");
+        desk.rest();
+        fs::write(desk.dir.join("a.txt"), "from outside\n").unwrap();
+        desk.edit(id);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_micros(wait) {}
+        desk.shell.select(other);
+        desk.until(|desk| !unanswered(desk, id));
+        desk.shell.select(id);
+        desk.rest();
+        let told = desk.told();
+        let kept = desk.dirty(id) && told.contains("未存修改仍保留");
+        assert!(kept || told.contains("沒有套用"), "{wait}: {told}");
+        desk.shell.close(vec![id], false);
+        if desk.ui.get_choices().row_count() > 0 {
+            desk.shell.answer(DISCARD);
+        }
+    }
+}
+
+fn a_refusal_from_behind_is_told_before_its_tab_goes(desk: &Desk) {
+    let other = desk.open("b.txt");
+    let refused = |desk: &Desk| {
+        let id = desk.open("a.txt");
+        desk.shell.submit(Action::Do(Command::Allow(false)));
+        desk.rest();
+        type_and(desk, id, Request::hide);
+        desk.shell.select(other);
+        desk.until(|desk| !unanswered(desk, id));
+        id
+    };
+    let id = refused(desk);
+    desk.shell.close(vec![id], false);
+    desk.rest();
+    assert!(desk.told().contains("已設為唯讀"), "{}", desk.told());
+    // The file changes before the reader comes back.
+    let id = refused(desk);
+    fs::write(desk.dir.join("a.txt"), "from outside\n").unwrap();
+    desk.shell.select(id);
+    desk.rest();
+    assert!(desk.told().contains("已設為唯讀"), "{}", desk.told());
+    desk.shell.close(vec![id], false);
+    refused(desk);
+    assert!(!desk.shell.quit() && desk.asks("已設為唯讀"));
+    desk.shell.answer(0);
+    assert!(desk.shell.done.get());
+}
+
+fn input_before_the_page_is_there_is_not_forgotten(desk: &Desk) {
+    let id = desk.open("a.txt");
+    desk.rest();
+    fs::write(desk.dir.join("a.txt"), "from outside\n").unwrap();
+    type_and(desk, id, |req| req.unseen = true);
+    desk.until(|desk| !unanswered(desk, id));
+    // The file is read again on its own, which takes two seconds without events.
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(2500) {
+        desk.rest();
+    }
+    let told = desk.told();
+    assert!(told.contains("沒有套用") || desk.dirty(id), "{told}");
+}
+
+fn the_list_of_bookmarks_comes_back_with_its_tab(desk: &Desk) {
+    let path = desk.dir.join("long.txt");
+    fs::write(&path, "line\n".repeat(1200)).unwrap();
+    desk.shell.open(path);
+    desk.until(|desk| desk.ui.get_ready());
+    let id = desk.shell.active();
+    let marks = Command::Marks((1..=1001).collect());
+    desk.shell.submit(Action::Do(marks));
+    desk.ui.set_panel(MARKS);
+    desk.shell.panel_changed();
+    let listed = |desk: &Desk| desk.ui.get_mark_rows().row_count() == 1000;
+    desk.until(listed);
+    assert!(desk.ui.get_marks_note().contains("1001"));
+    // There and back again while the worker is busy with something else.
+    desk.shell.with(id, |tab| {
+        let mut req = tab.request();
+        req.hide();
+        req.show();
+        req.listing = true;
+        let _ = tab.wake.try_send(());
+    });
+    desk.ui.set_mark_rows(ModelRc::default());
+    desk.until(listed);
+}
+
+fn a_question_waits_while_text_is_composed(desk: &Desk) {
+    let [a, b, c] = ["a.txt", "b.txt", "c.txt"].map(|name| desk.open(name));
+    desk.edit(a);
+    desk.edit(b);
+    desk.until(|desk| desk.dirty(a) && desk.dirty(b));
+    desk.shell.close(vec![a, b], false);
+    desk.shell.answer(SAVE);
+    desk.shell.select(c);
+    desk.ui.set_ime_control(true);
+    desk.until(|desk| desk.ui.get_tabs().row_count() == 2);
+    desk.rest();
+    assert_eq!(desk.shell.active(), c);
+    desk.ui.set_ime_control(false);
+    desk.until(|desk| desk.shell.active() == b && desk.asks("b.txt"));
+}
+
+fn staying_leaves_no_question_behind(desk: &Desk) {
+    let [a, b] = ["a.txt", "b.txt"].map(|name| desk.open(name));
+    desk.edit(a);
+    desk.edit(b);
+    desk.until(|desk| desk.dirty(a) && desk.dirty(b));
+    desk.shell.close(vec![b], false);
+    assert!(desk.asks("b.txt") && !desk.shell.quit());
+    assert!(desk.asks("a.txt"));
+    desk.shell.answer(2);
+    desk.rest();
+    assert_eq!(desk.ui.get_choices().row_count(), 0);
+    assert!(desk.dirty(a) && desk.dirty(b));
+}
+
 fn an_undone_edit_leaves_no_trace_behind(desk: &Desk) {
     let (other, id) = (desk.open("b.txt"), desk.open("a.txt"));
     desk.edit(id);
@@ -581,6 +736,13 @@ fn two_windows_do_not_undo_each_others_settings(desk: &Desk) {
     desk.shell.flush();
     second.shell.change(|now| now.restore = false);
     second.shell.flush();
+    // Neither does this one keep versions now, and it says so.
+    second.open("c.txt");
+    second.ui.set_panel(HISTORY);
+    second.shell.panel_changed();
+    second.until(|desk| !desk.ui.get_versions_note().is_empty());
+    let note = second.ui.get_versions_note();
+    assert!(note.contains("目前不保留舊版"), "{note}");
     let store = desk.shell.state.borrow().store.clone().unwrap();
     let (settings, _) = store.settings();
     assert_eq!(settings.exclude, ["*.one", "*.two"]);

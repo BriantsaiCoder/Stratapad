@@ -7,8 +7,11 @@ use crate::{
     shelf::Shelf,
     show_page,
     ui::{self, Pad},
-    viewer::Spot,
-    worker::{BACKLOG, Origin, Request, stop_reads, worker},
+    viewer::{BUSY, Spot},
+    worker::{
+        BACKLOG, ENDED, FOLLOW_LATER, FOLLOW_UNSAVED, Origin, Request, SETTLED, say, stop_reads,
+        unsay, worker,
+    },
 };
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::{
@@ -475,6 +478,7 @@ impl Shell {
         }
         ui.set_read_error(SharedString::default());
         ui.set_mark_rows(ModelRc::default());
+        ui.set_marks_note(SharedString::default());
         let (weak, requests) = (self.window.clone(), self.requests(id));
         let painter = self.painter.clone();
         slint::Timer::single_shot(PATIENCE, move || {
@@ -631,14 +635,10 @@ impl Shell {
 
     pub fn tell(&self, message: &str) {
         let Some(ui) = self.ui() else { return };
-        ui.set_read_error(message.into());
-        self.with(self.active(), |tab| {
-            let mut req = tab.request();
-            if req.fresh {
-                // The first page would wipe the message.
-                req.tell(message.into());
-            }
-        });
+        let said = self.with(self.active(), |tab| tab.request().say(&ui, message));
+        if said.is_none() {
+            say(&ui, message);
+        }
     }
 
     /// Close tabs, or the window, once nothing in them would be lost.
@@ -729,7 +729,10 @@ impl Shell {
                 return;
             }
             if self.busy(id) {
-                self.select(id);
+                // The question waits while text is composed in another tab.
+                if self.ui().is_some_and(|ui| !ui.get_composing()) {
+                    self.select(id);
+                }
                 self.leave(id, After::Close);
                 return;
             }
@@ -898,15 +901,19 @@ impl Shell {
     pub fn saved(&self, id: i32, code: i32, why: &str, dirty: bool) {
         let Some(ui) = self.ui() else { return };
         let ended = Ended::from_code(code);
+        let old = match ended {
+            Ended::Saved => &SETTLED[..],
+            _ => &ENDED,
+        };
         if id == self.active() {
             ui.set_saving(false);
-            // It may still speak of a save that runs or a conflict that is settled.
-            ui.set_read_error(SharedString::default());
+            unsay(&ui, old);
         }
         let step = self.with(id, |tab| {
             tab.saving = false;
             let (name, notice) = {
-                let req = tab.request();
+                let mut req = tab.request();
+                req.forget(old);
                 (req.name(), req.notice.clone())
             };
             (tab.leave.saved(ended, why, &name, dirty), notice)
@@ -926,17 +933,12 @@ impl Shell {
             self.list_versions();
         }
         self.refresh();
-        let reads = matches!(step, Step::Go(After::Reload(_)));
         self.proceed(id, step);
-        if reads {
-            // It is about the file, not about the document that is given up.
-            self.with(id, |tab| tab.request().notice.clone_from(&notice));
-        }
         if id == self.active()
             && let Some(notice) = notice
         {
             // The page that brings it may be there already.
-            ui.set_read_error(notice.into());
+            say(&ui, &notice);
         }
     }
 
@@ -955,7 +957,7 @@ impl Shell {
         if writes && saving {
             // The answers after a failure belong to the save that is running.
             self.present();
-            ui.set_read_error("正在儲存，完成後再試一次。".into());
+            self.tell(BUSY);
             return;
         }
         let mut gone = false;
@@ -1036,7 +1038,7 @@ impl Shell {
             // The name was picked for the document of that time.
             Ok(Some(_)) if current().is_none_or(|now| now.1 != generation) => {
                 abandon();
-                ui.set_read_error("文件已經更換，沒有另存。請再試一次。".into());
+                self.tell("文件已經更換，沒有另存。請再試一次。");
             }
             Ok(Some(path)) => self.send(
                 id,
@@ -1053,7 +1055,7 @@ impl Shell {
             }
             Err(()) => {
                 abandon();
-                ui.set_read_error("無法開啟另存新檔視窗，檔案尚未儲存。".into());
+                self.tell("無法開啟另存新檔視窗，檔案尚未儲存。");
             }
         }
         ui.invoke_focus_document();
@@ -1107,8 +1109,8 @@ impl Shell {
         let Some(tab) = state.tab_mut(id) else {
             return false;
         };
-        let refuse = |why: &str| {
-            ui.set_read_error(why.into());
+        let refuse = |req: &mut Request, why: &str| {
+            req.say(&ui, why);
             false
         };
         let requests = tab.requests.clone();
@@ -1127,6 +1129,8 @@ impl Shell {
             Action::Reload(label) => {
                 if !label.is_empty() {
                     req.encoding = (label != "auto").then_some(label);
+                    // Lines can end elsewhere in another encoding.
+                    req.near = None;
                 }
                 req.reopen();
             }
@@ -1157,7 +1161,7 @@ impl Shell {
             }
             Action::Jump(line) => {
                 if line == 0 || req.total.is_some_and(|max| line > max) {
-                    return refuse("請輸入檔案範圍內的正整數行號。");
+                    return refuse(&mut req, "請輸入檔案範圍內的正整數行號。");
                 }
                 req.follow = false;
                 command = Some(Command::Point {
@@ -1169,10 +1173,10 @@ impl Shell {
                 req.spot = Spot::Line(line);
             }
             Action::Follow if !req.follow && req.unsaved() => {
-                return refuse("有未儲存的修改，無法跟隨檔尾。請先儲存。");
+                return refuse(&mut req, FOLLOW_UNSAVED);
             }
             Action::Follow if !req.follow && tab.saving => {
-                return refuse("正在儲存。完成後再跟隨檔尾。");
+                return refuse(&mut req, FOLLOW_LATER);
             }
             Action::Follow => {
                 req.reveal = false;
@@ -1238,7 +1242,10 @@ impl Shell {
         }
         if let Some(command) = command {
             if req.commands.len() >= BACKLOG {
-                return refuse("檔案沒有回應，最後的輸入沒有套用。請確認磁碟和連線。");
+                return refuse(
+                    &mut req,
+                    "檔案沒有回應，最後的輸入沒有套用。請確認磁碟和連線。",
+                );
             }
             if command.edits() {
                 req.typed = req.revision.wrapping_add(1);
@@ -1265,7 +1272,8 @@ impl Shell {
         if let Err(mpsc::TrySendError::Disconnected(_)) = wake {
             tab.saving = false;
             ui.set_saving(false);
-            return refuse("讀取程序已結束，請重新開啟程式。");
+            say(&ui, "讀取程序已結束，請重新開啟程式。");
+            return false;
         }
         true
     }
@@ -1282,7 +1290,10 @@ impl Shell {
     pub fn panel_changed(&self) {
         let Some(ui) = self.ui() else { return };
         self.with(self.active(), |tab| {
-            tab.request().listing = ui.get_panel() == MARKS;
+            let mut req = tab.request();
+            req.listing = ui.get_panel() == MARKS;
+            req.lists += 1;
+            drop(req);
             let _ = tab.wake.try_send(());
         });
         self.list_versions();
@@ -1302,19 +1313,25 @@ impl Shell {
         if ui.get_panel() != HISTORY {
             return;
         }
-        let history = self.state.borrow().store.as_ref().map(Store::history);
-        let (Some(history), Some(path)) = (history, self.current()) else {
+        let store = self.state.borrow().store.clone();
+        let (Some(store), Some(path)) = (store, self.current()) else {
             self.versions.lock().expect("versions").1.clear();
             ui.set_picked(-1);
             ui.set_versions(ModelRc::default());
             ui.set_versions_note("文件儲存成檔案後，才會保留舊版。".into());
             return;
         };
-        let kept = self.state.borrow().settings.history;
+        let settings = self.state.borrow().settings.clone();
+        let (done, written) = mpsc::channel();
+        self.note(&self.state.borrow(), Note::Flush(done));
         let (newest, shown) = (self.look.clone(), self.versions.clone());
         let window = self.window.clone();
         std::thread::spawn(move || {
-            let (found, note) = match history.versions(&path) {
+            // Another window may keep nothing. What this one changed has to be
+            // on disk before that is known.
+            let _ = written.recv_timeout(Duration::from_secs(1));
+            let kept = settings.stricter(store.settings().0).history;
+            let (found, note) = match store.history().versions(&path) {
                 Ok(found) if found.is_empty() && kept => (
                     found,
                     "還沒有舊版。儲存時會保留儲存前的內容，已排除的檔案除外。",

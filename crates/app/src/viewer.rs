@@ -105,6 +105,34 @@ use stratapad_core::{
 };
 use stratapad_session::{Kept, Near};
 
+/// What stops being true when a save ends, or once it succeeded.
+pub const BUSY: &str = "正在儲存，完成後再試一次。";
+pub const CHANGED: &str = "檔案已在外部變更，這裡仍是先前的內容。可重新載入，或儲存後選擇覆寫。";
+pub const CHANGED_UNSAVED: &str = "檔案已在外部變更。未存修改仍保留，儲存時會先詢問是否覆寫。";
+pub const GONE: &str = "檔案已不在原處，內容只剩這裡。請儲存後依提示處理，或另存新檔。";
+
+const LOST: &str = "最後的輸入沒有套用。";
+
+/// What to tell about commands that never ran.
+pub fn unrun(commands: &[Command]) -> Option<&'static str> {
+    if commands.iter().any(Command::edits) {
+        Some(LOST)
+    } else if commands.iter().any(|c| matches!(c, Command::Restore(_))) {
+        Some("沒有還原。")
+    } else {
+        None
+    }
+}
+
+/// Lines with more lines behind them, without telling any of them twice.
+pub fn append(text: &str, more: &str) -> String {
+    let new: Vec<&str> = more.lines().collect();
+    let old = text.lines().filter(|line| !new.contains(line));
+    old.chain(new.iter().copied())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 const LARGE: &str = "已儲存。檔案超過 10 MB，所以沒有保留舊版。";
 
 /// More bookmarks than this are not listed.
@@ -167,6 +195,8 @@ pub struct Document {
     moved: bool,
     // What the reader chose, instead of the default for this file.
     allow: Option<bool>,
+    /// The reader chose the encoding, so it stays after a restore.
+    chosen: bool,
     // Lines of a file without an index, counted only when scrolling needs them.
     count: Option<u64>,
     // Every index slot was busy. Try again shortly.
@@ -257,7 +287,9 @@ impl Document {
             bytes: source.bytes(),
             ..stamp
         };
-        Ok(Self::new(path, source, stamp, watch, wake))
+        let mut doc = Self::new(path, source, stamp, watch, wake);
+        doc.chosen = label.is_some();
+        Ok(doc)
     }
 
     /// Open a file that only looks binary until its encoding is known, like
@@ -265,9 +297,10 @@ impl Document {
     pub fn open_like(path: &Path, encoding: &str, wake: SyncSender<()>) -> io::Result<Self> {
         let doc = Self::open(path, None, wake.clone())?;
         if doc.source.binary()
-            && let Ok(text) = Self::open(path, Some(encoding), wake)
+            && let Ok(mut text) = Self::open(path, Some(encoding), wake)
             && !text.source.binary()
         {
+            text.chosen = false;
             return Ok(text);
         }
         Ok(doc)
@@ -309,6 +342,7 @@ impl Document {
             warned: false,
             moved: false,
             allow: None,
+            chosen: false,
             detached: false,
             conflict: false,
             gone: false,
@@ -392,6 +426,7 @@ impl Document {
             };
             let text = match self.index.as_mut() {
                 Some(buffer) => buffer.visible(view, cancel)?.rows.pop(),
+                None if self.source.binary() => Some("（二進位檔不顯示行內容）".into()),
                 // Finding a line without an index can take long.
                 None => Some("（行索引完成後顯示內容）".into()),
             };
@@ -434,17 +469,16 @@ impl Document {
         // happens to the file. It may be the only copy, or have a redo.
         if self.index.as_ref().is_some_and(Buffer::locks) {
             if gone && !self.gone {
-                let kept = "檔案已不在原處，內容只剩這裡。請儲存後依提示處理，或另存新檔。";
-                self.notice = Some(kept.into());
+                self.tell(GONE);
             } else if differs && !gone && (self.gone || !self.conflict) {
                 let kept = if self.index.as_ref().is_some_and(Buffer::dirty) {
-                    "檔案已在外部變更。未存修改仍保留，儲存時會先詢問是否覆寫。"
+                    CHANGED_UNSAVED
                 } else {
-                    "檔案已在外部變更，這裡仍是先前的內容。可重新載入，或儲存後選擇覆寫。"
+                    CHANGED
                 };
-                self.notice = Some(kept.into());
+                self.tell(kept);
             } else if (check || replaced) && self.conflict && !differs {
-                self.notice = Some("檔案已回到原處。".into());
+                self.tell("檔案已回到原處。");
             }
             if check || replaced {
                 (self.conflict, self.gone) = (differs, gone);
@@ -530,7 +564,7 @@ impl Document {
             self.start_index()?;
         }
         // `advance` does nothing while a message waits for its page.
-        let told = self.notice.take();
+        let mut told = Vec::from_iter(self.notice.take());
         let mut done = Ok(true);
         let start = Instant::now();
         while done.is_ok()
@@ -539,10 +573,11 @@ impl Document {
         {
             if self.job.as_ref().is_none_or(IndexJob::is_finished) {
                 done = self.advance();
+                told.extend(self.notice.take());
             }
             std::thread::sleep(Duration::from_millis(1));
         }
-        self.notice = told;
+        told.iter().for_each(|told| self.tell(told));
         done.map(drop)
     }
 
@@ -550,15 +585,20 @@ impl Document {
         if commands.is_empty() {
             return Ok(());
         }
-        if !follow {
-            self.await_index()?;
+        if !follow && let Err(e) = self.await_index() {
+            if let Some(lost) = unrun(&commands) {
+                self.tell(lost);
+                // A hidden tab shows no page that would tell the reason.
+                self.tell(platform::read_error(&e));
+            }
+            return Err(e);
         }
         for command in commands {
             match command {
                 Command::Allow(_) if self.source.binary() => {
-                    self.notice = Some("二進位檔只能閱讀，無法編輯。".into());
+                    self.tell("二進位檔只能閱讀，無法編輯。");
                 }
-                Command::Allow(_) if self.version => self.notice = Some(refusal("歷史版本")),
+                Command::Allow(_) if self.version => self.tell(&refusal("歷史版本")),
                 Command::Allow(on) => self.allow = Some(on),
                 Command::Save(save) => self.save(save),
                 Command::StopSaving => self.stop_saving(),
@@ -585,7 +625,7 @@ impl Document {
                     if command.edits()
                         && let Some(why) = locked
                     {
-                        self.notice = Some(refusal(why));
+                        self.tell(&refusal(why));
                         continue;
                     }
                     let Some(buffer) = self.index.as_mut() else {
@@ -601,13 +641,17 @@ impl Document {
                     }
                     self.moved |= command.reveals();
                     self.edits += u64::from(command.edits());
+                    let lost = command.edits().then_some(LOST);
                     match self.caret.run(buffer, command) {
                         Ok(note) => {
                             if let Some(note) = note {
-                                self.notice = Some(note.into());
+                                self.tell(note);
                             }
                         }
-                        Err(e) => self.notice = Some(platform::edit_error(&e).into()),
+                        Err(e) => {
+                            lost.into_iter().for_each(|lost| self.tell(lost));
+                            self.tell(platform::edit_error(&e));
+                        }
                     }
                 }
             }
@@ -646,7 +690,7 @@ impl Document {
 
     fn mark(&mut self, line: Option<u64>, rows: Rows, follow: bool) {
         let Some(line) = line.or_else(|| self.here(rows)).filter(|_| !follow) else {
-            self.notice = Some("這裡還沒有行號，無法加入書籤。請先停止跟隨或等候行索引。".into());
+            self.tell("這裡還沒有行號，無法加入書籤。請先停止跟隨或等候行索引。");
             return;
         };
         if line <= self.last_line() {
@@ -659,7 +703,7 @@ impl Document {
 
     fn next_mark(&mut self, forward: bool, rows: Rows, follow: bool) {
         let Some(line) = self.here(rows).filter(|_| !follow) else {
-            self.notice = Some("這裡還沒有行號，無法前往書籤。請先停止跟隨或等候行索引。".into());
+            self.tell("這裡還沒有行號，無法前往書籤。請先停止跟隨或等候行索引。");
             return;
         };
         let marks = self.marks();
@@ -670,13 +714,13 @@ impl Document {
             marks.range(..line).next_back().or_else(|| marks.last())
         };
         let Some(&line) = next else {
-            self.notice = Some("這個檔案沒有書籤。按 Ctrl+F2 或點行號可加入。".into());
+            self.tell("這個檔案沒有書籤。按 Ctrl+F2 或點行號可加入。");
             return;
         };
         match self.index.as_mut() {
             Some(buffer) => match self.caret.place(buffer, (line, 0)) {
                 Ok(()) => self.moved = true,
-                Err(e) => self.notice = Some(platform::edit_error(&e).into()),
+                Err(e) => self.tell(platform::edit_error(&e)),
             },
             None => (self.home, self.leap) = ((line, 0), Some(line)),
         }
@@ -684,7 +728,7 @@ impl Document {
 
     fn save(&mut self, save: Save) {
         if self.saving.is_some() {
-            self.notice = Some("正在儲存，完成後再試一次。".into());
+            self.tell(BUSY);
             return;
         }
         if save == Save::default() && !self.dirty() && !self.conflict {
@@ -763,14 +807,14 @@ impl Document {
     /// unsaved, becomes a version first. Otherwise nothing changes.
     fn restore(&mut self, version: PathBuf, follow: bool) {
         let refused = if self.saving.is_some() {
-            Some("正在儲存，完成後再試一次。")
+            Some(BUSY)
         } else if follow {
             Some("跟隨檔尾時無法還原。請先停止跟隨。")
         } else {
             None
         };
         if let Some(why) = refused {
-            self.notice = Some(why.into());
+            self.tell(why);
             self.ended = Some((Ended::Cancelled, String::new()));
             return;
         }
@@ -834,6 +878,10 @@ impl Document {
         self.ended.take()
     }
 
+    fn tell(&mut self, message: &str) {
+        self.notice = Some(append(self.notice.as_deref().unwrap_or_default(), message));
+    }
+
     /// What no page has told yet.
     pub fn take_notice(&mut self) -> Option<String> {
         self.notice.take()
@@ -847,18 +895,23 @@ impl Document {
         let Some(snapshot) = &saving.snapshot else {
             return self.finish_restoring(result, told);
         };
+        let large = told.as_deref() == Some(LARGE);
+        let mut told = Vec::from_iter(told);
+        if let Ok(saved) = &result {
+            told.retain(|_| !(large && self.warned));
+            self.warned = large;
+            let left = saved.left.as_ref();
+            told.extend(left.map(|left| leftover(left, saved.foreign)));
+        }
+        told.iter().for_each(|told| self.tell(told));
         let Some(buffer) = self.index.as_mut() else {
             return;
         };
         self.ended = Some(match result {
             Ok(saved) => {
-                let large = told.as_deref() == Some(LARGE);
-                let told = told.filter(|_| !(large && self.warned));
-                self.warned = large;
-                let left = saved.left.as_ref();
-                let left = left.map(|left| leftover(left, saved.foreign));
-                self.notice = left.or(told).or(self.notice.take());
                 buffer.saved(snapshot);
+                // The reader chose the other encoding, if any.
+                self.chosen &= saving.before == Some(buffer.format);
                 self.places = saving.places;
                 self.stamp = saved.stamp;
                 self.detached = true;
@@ -879,19 +932,23 @@ impl Document {
     }
 
     fn finish_restoring(&mut self, result: Result<Saved, SaveError>, told: Option<String>) {
-        self.notice = told;
+        told.iter().for_each(|told| self.tell(told));
         self.ended = Some((Ended::Cancelled, String::new()));
         let Ok(saved) = result else { return };
         self.ended = Some((Ended::Saved, String::new()));
         if let Some(left) = &saved.left {
-            self.notice = Some(leftover(left, saved.foreign));
+            self.tell(&leftover(left, saved.foreign));
         }
-        let again = Self::open_like(&self.path, self.encoding(), self.wake.clone());
+        let again = if self.chosen {
+            Self::open(&self.path, Some(self.encoding()), self.wake.clone())
+        } else {
+            Self::open_like(&self.path, self.encoding(), self.wake.clone())
+        };
         if let Err(e) = again.map(|copy| self.start_over(copy)) {
             // The text here is the former one, so saving it has to ask.
             self.conflict = true;
             let why = platform::read_error(&e);
-            self.notice = Some(format!("檔案已還原，但這裡無法重新讀取。{why}"));
+            self.tell(&format!("檔案已還原，但這裡無法重新讀取。{why}"));
         }
     }
 
@@ -905,6 +962,7 @@ impl Document {
             shelf: self.shelf.clone(),
         });
         copy.allow = self.allow;
+        copy.chosen = self.chosen;
         copy.edits = self.edits + 1;
         copy.warned = self.warned;
         copy.notice = self.notice.take();
@@ -1652,6 +1710,35 @@ mod tests {
     }
 
     #[test]
+    fn a_restore_keeps_the_encoding_that_the_reader_chose() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        let text = b"\xb3o\xacO\xb4\xfa\xb8\xd5\xc0\xc9\xae\xd7\xa1A\xa4\xba\xaee\xacO\xa4\xa4\xa4\xe5\xa1C\n";
+        fs::write(&path, text).unwrap();
+        let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+        for chosen in [None, Some("windows-1252")] {
+            let mut doc = Document::open(&path, chosen, tx.clone()).unwrap();
+            doc.resume(Before {
+                shelf: shelf(dir.path(), Default::default()).0,
+                ..Before::default()
+            });
+            doc.run(vec![insert("x")], false).unwrap();
+            assert_eq!(save(&mut doc, None), Ended::Saved);
+            let old = dir.path().join("old");
+            fs::write(&old, text).unwrap();
+            doc.run(vec![Command::Restore(old)], false).unwrap();
+            assert_eq!(wait(&mut doc).0, Ended::Saved);
+            assert_eq!(doc.encoding(), chosen.unwrap_or("Big5"));
+        }
+    }
+
+    #[test]
+    fn a_message_pushes_out_no_other_and_the_newest_is_the_last() {
+        assert_eq!(append("", "one"), "one");
+        assert_eq!(append("one\ntwo", "three\none"), "two\nthree\none");
+    }
+
+    #[test]
     fn unsaved_text_that_grows_when_it_is_written_is_too_large() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.txt");
@@ -1776,6 +1863,9 @@ mod tests {
         let marks = [2, 3, 21].map(|line| Command::Mark(Some(line), Some((1, 4))));
         doc.run(marks.into(), false).unwrap();
         assert_eq!(*doc.marks(), [2].into());
+        // No index is coming, so the list must not promise one.
+        let list = doc.list_marks(&AtomicBool::new(false)).unwrap().unwrap();
+        assert!(list[0].1.contains("二進位檔"));
         drop(doc);
         fs::remove_file(path).unwrap();
     }

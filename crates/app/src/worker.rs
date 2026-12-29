@@ -8,7 +8,7 @@ use crate::{
     shelf::Shelf,
     show_mode, show_page,
     ui::{self, Pad},
-    viewer::{Before, Document, Frame, Spot},
+    viewer::{BUSY, Before, CHANGED, CHANGED_UNSAVED, Document, Frame, GONE, Spot, append, unrun},
 };
 use slint::{ModelRc, SharedString, VecModel};
 use std::{
@@ -52,6 +52,8 @@ pub struct Request {
     pub near: Option<Near>,
     /// The window shows the list of bookmarks.
     pub listing: bool,
+    /// Counts how often the window started over with an empty list.
+    pub lists: u64,
     pub encoding: Option<String>,
     pub generation: u64,
     pub follow: bool,
@@ -64,8 +66,8 @@ pub struct Request {
     pub fresh: bool,
     // No page of the current open has reached the screen yet.
     pub unseen: bool,
-    // The banner reports a failed read, not a mistake in the input.
-    pub failed: bool,
+    // The failed read that the banner reports, not a mistake in the input.
+    pub failed: Option<&'static str>,
     pub delta: i32,
     pub entered: Instant,
     pub sent: Instant,
@@ -91,8 +93,37 @@ pub struct Request {
     /// worker knows. The window can lag behind, for example while a file dialog
     /// is open.
     pub dirty: bool,
-    /// Something to tell the reader with the next page.
+    /// What the reader has not been told yet. Everything that a document has to
+    /// say goes through here, and only the tab in front takes it away.
     pub notice: Option<String>,
+}
+
+/// What does not hold any more once a save has ended.
+pub const ENDED: [&str; 2] = [BUSY, FOLLOW_LATER];
+/// What does not hold any more once the text is that of the file.
+pub const SETTLED: [&str; 6] = [
+    BUSY,
+    FOLLOW_LATER,
+    FOLLOW_UNSAVED,
+    CHANGED,
+    CHANGED_UNSAVED,
+    GONE,
+];
+pub const FOLLOW_LATER: &str = "正在儲存。完成後再跟隨檔尾。";
+pub const FOLLOW_UNSAVED: &str = "有未儲存的修改，無法跟隨檔尾。請先儲存。";
+
+fn without(text: &str, old: &[&str]) -> String {
+    let left = text.lines().filter(|line| !old.contains(line));
+    left.collect::<Vec<_>>().join("\n")
+}
+
+/// Add a message to those on screen. The next input wipes them.
+pub fn say(ui: &Pad, message: &str) {
+    ui.set_read_error(append(&ui.get_read_error(), message).into());
+}
+
+pub fn unsay(ui: &Pad, old: &[&str]) {
+    ui.set_read_error(without(&ui.get_read_error(), old).into());
 }
 
 /// More waiting commands than anyone can type mean that the worker is stuck.
@@ -110,6 +141,7 @@ impl Request {
             marks: BTreeSet::new(),
             near: None,
             listing: false,
+            lists: 0,
             encoding: None,
             generation: 0,
             follow: false,
@@ -118,7 +150,7 @@ impl Request {
             shown: (Spot::Line(1), 0, None),
             fresh: false,
             unseen: false,
-            failed: false,
+            failed: None,
             delta: 0,
             entered: start,
             sent: start,
@@ -147,7 +179,6 @@ impl Request {
         self.fresh = true;
         self.follow = false;
         self.encoding = None;
-        self.notice = None;
         self.spot = Spot::Line(1);
         self.view.left = 0;
         self.extent = 0;
@@ -214,6 +245,7 @@ impl Request {
         self.hidden = false;
         self.fresh = true;
         self.unseen = true;
+        self.lists += 1;
         self.revision = self.revision.wrapping_add(1);
         self.input = self.revision;
         self.entered = Instant::now();
@@ -226,14 +258,14 @@ impl Request {
     /// Forget movement that never reached the screen. Forget an encoding the
     /// file can never have too, or every later read would fail. Keep it after
     /// other errors, because it works once the file is available again.
-    pub fn reject(&mut self, kind: io::ErrorKind) {
+    pub fn reject(&mut self, kind: io::ErrorKind, why: &'static str) {
         (self.spot, self.view.left) = (self.shown.0, self.shown.1);
         let refused = kind == io::ErrorKind::InvalidInput && self.encoding != self.shown.2;
         if refused {
             self.encoding = self.shown.2.clone();
         }
         // The next page while following does not answer a refused input.
-        self.failed = !refused;
+        self.failed = (!refused).then_some(why);
     }
     /// Read the same path again and stay where the reader was.
     pub fn reopen(&mut self) {
@@ -246,18 +278,24 @@ impl Request {
         self.edited = None;
         self.dirty = false;
         self.reveal = false;
-        self.notice = None;
+        self.forget(&SETTLED);
     }
-    /// Leave a message for the next page. One that waits already counts too.
-    pub fn tell(&mut self, message: String) {
-        match &mut self.notice {
-            Some(known) if known.lines().any(|line| line == message) => {}
-            Some(known) => {
-                known.push('\n');
-                known.push_str(&message);
-            }
-            None => self.notice = Some(message),
+    /// Leave a message for the next page.
+    pub fn tell(&mut self, message: &str) {
+        self.notice = Some(append(self.notice.as_deref().unwrap_or_default(), message));
+    }
+    /// Drop messages that are not true any more.
+    pub fn forget(&mut self, old: &[&str]) {
+        let left = self.notice.take().map(|notice| without(&notice, old));
+        self.notice = left.filter(|left| !left.is_empty());
+    }
+    /// Show a message at once. A page on its way would wipe it, so that has to
+    /// bring it again.
+    pub fn say(&mut self, ui: &Pad, message: &str) {
+        if self.fresh || self.answered != self.input {
+            self.tell(message);
         }
+        say(ui, message);
     }
     /// An edit counts as soon as it is typed.
     pub fn unsaved(&self) -> bool {
@@ -378,7 +416,13 @@ fn show_marks(
     window: &slint::Weak<Pad>,
     requests: &Arc<Mutex<Request>>,
     rows: Vec<(u64, String)>,
+    count: usize,
 ) -> bool {
+    let note = if count > rows.len() {
+        format!("共 {count} 個書籤，只列出前 {} 個。", rows.len())
+    } else {
+        String::new()
+    };
     let latest = requests.clone();
     let show = move |ui: Pad| {
         if latest.lock().expect("request mutex").listing {
@@ -388,6 +432,7 @@ fn show_marks(
             };
             let rows: Vec<_> = rows.into_iter().map(row).collect();
             ui.set_mark_rows(ModelRc::new(VecModel::from(rows)));
+            ui.set_marks_note(note.into());
         }
     };
     window.upgrade_in_event_loop(show).is_ok()
@@ -415,16 +460,17 @@ pub fn worker(
     let mut unsaved = false;
     // The list of bookmarks on screen, and what stops reading a new one.
     let mut listed = None;
-    let mut listing: Option<Arc<AtomicBool>> = None;
+    let mut listing: Option<(Arc<AtomicBool>, u64)> = None;
     let mailbox = Arc::new(Mutex::new(None));
     loop {
-        if let (Some(doc), Some(cancel)) = (&mut document, &listing) {
-            let now = (doc.marks().clone(), doc.version_of_text());
+        if let (Some(doc), Some((cancel, lists))) = (&mut document, &listing) {
+            let now = (doc.marks().clone(), doc.version_of_text(), *lists);
             if listed.as_ref() != Some(&now) {
                 match doc.list_marks(cancel) {
                     Ok(Some(rows)) => {
+                        let count = now.0.len();
                         listed = Some(now);
-                        if !show_marks(&window, &requests, rows) {
+                        if !show_marks(&window, &requests, rows, count) {
                             break;
                         }
                     }
@@ -460,7 +506,9 @@ pub fn worker(
         if req.path.is_none() && req.blank.is_none() {
             continue;
         }
-        let commands = std::mem::take(&mut req.commands);
+        // Until they run.
+        let mut waiting = Some(std::mem::take(&mut req.commands));
+        let commands = waiting.as_deref().unwrap_or_default();
         let to_save = commands.iter().any(|c| matches!(c, Command::Save(_)));
         let to_restore = commands.iter().any(|c| matches!(c, Command::Restore(_)));
         let manual = revision != req.revision;
@@ -470,7 +518,7 @@ pub fn worker(
         let typed = |c: &Command| c.edits() || matches!(c, Command::Save(_));
         let typed = document.is_some() && commands.iter().any(typed);
         follow = req.follow && !req.hidden;
-        listing = (req.listing && !req.hidden).then(|| req.cancel.clone());
+        listing = (req.listing && !req.hidden).then(|| (req.cancel.clone(), req.lists));
         if listing.is_none() {
             listed = None;
         }
@@ -482,10 +530,11 @@ pub fn worker(
             document = None; // Follow the file that was saved, not the one before.
         }
         let started = received.max(req.sent);
-        let read = || -> io::Result<Option<Frame>> {
+        let idle = commands.is_empty();
+        let mut read = || -> io::Result<Option<Frame>> {
             let renew = follow || !typed && (req.unseen || req.hidden);
             if !ready(&mut document, timed, manual, renew)?
-                || req.hidden && document.is_none() && commands.is_empty()
+                || req.hidden && document.is_none() && idle
                 || probe && document.is_some() && !manual
             {
                 return Ok(None);
@@ -509,7 +558,7 @@ pub fn worker(
                 document = Some(doc);
             }
             let doc = document.as_mut().unwrap();
-            doc.run(commands, follow)?;
+            doc.run(waiting.take().unwrap_or_default(), follow)?;
             if req.hidden {
                 doc.put_away();
                 return Ok(None);
@@ -533,16 +582,12 @@ pub fn worker(
         }
         saving = busy;
         req.dirty = document.as_ref().is_some_and(Document::dirty);
-        // This page may never be shown, but the message has to be.
-        let mut notice = match (&mut result, &mut document) {
-            (Ok(Some(frame)), _) => frame.notice.take(),
-            // Nor may there be a page at all.
-            (_, Some(doc)) if ended.is_some() => doc.take_notice(),
-            (Err(e), _) if req.hidden && typed => {
-                Some(format!("最後的輸入沒有套用。{}", platform::read_error(e)))
-            }
-            _ => None,
-        };
+        // This page may never be shown, but the messages have to be.
+        let mut notice: Vec<String> = Vec::new();
+        notice.extend(match &mut result {
+            Ok(Some(frame)) => frame.notice.take(),
+            _ => document.as_mut().and_then(Document::take_notice),
+        });
         let mut settled = false;
         let mut latest = requests.lock().expect("request mutex");
         // Otherwise the reader has left this document in the meantime.
@@ -552,6 +597,13 @@ pub fn worker(
                 // No page will come that answers it.
                 latest.edited = None;
                 settled = true;
+            }
+            if let (Some(lost), Err(e)) = (waiting.as_deref().and_then(unrun), &result) {
+                notice.push(lost.into());
+                if latest.hidden {
+                    // No page will tell what is wrong with the file.
+                    notice.push(platform::read_error(e).into());
+                }
             }
             if let Some(doc) = &document {
                 let (caret, marks) = doc.places();
@@ -565,14 +617,18 @@ pub fn worker(
                     latest.near = Some(near);
                 }
             }
-            if ended.is_none() {
-                notice.take().into_iter().for_each(|told| latest.tell(told));
-            }
             if let (Some((Ended::Saved, _)), Some(doc)) = (&ended, &document) {
                 // Whatever comes next reads the file that was written.
                 latest.saved(doc.path(), doc.encoding());
             }
         }
+        if ended.is_none() {
+            notice.drain(..).for_each(|told| latest.tell(&told));
+            if latest.generation != generation {
+                latest.forget(&SETTLED);
+            }
+        }
+        let untold = latest.notice.is_some();
         drop(latest);
         if std::mem::replace(&mut unsaved, req.dirty) != req.dirty || settled {
             let tell = |ui: Pad| ui.invoke_tabs_changed();
@@ -585,7 +641,7 @@ pub fn worker(
             let tell = move |ui: Pad| {
                 let dirty = {
                     let mut req = latest.lock().expect("request mutex");
-                    notice.into_iter().for_each(|told| req.tell(told));
+                    notice.iter().for_each(|told| req.tell(told));
                     req.dirty || req.edited.is_some_and(|r| r > revision)
                 };
                 ui.invoke_save_done(id, ended as i32, why.into(), dirty);
@@ -614,7 +670,7 @@ pub fn worker(
             Err(e) => Err(e),
         };
         let error = result.as_ref().err().map(platform::read_error);
-        if repeated(&mut told, error, asked) {
+        if repeated(&mut told, error, asked) && !untold {
             continue;
         }
         let finished = Instant::now();
@@ -642,6 +698,16 @@ pub fn worker(
             let undone = pending.edited.take().is_some() && !req.dirty;
             let asked = pending.answered != pending.input;
             pending.answered = pending.input;
+            // Nothing but the next input wipes a message about the last one.
+            let failed = pending.failed.take();
+            if asked {
+                ui.set_read_error(SharedString::default());
+            } else if let Some(why) = failed {
+                unsay(&ui, &[why]);
+            }
+            if let Some(notice) = pending.notice.take() {
+                say(&ui, &notice);
+            }
             // Only the message about its end ends a save.
             ui.set_dirty(req.dirty);
             match result {
@@ -657,13 +723,6 @@ pub fn worker(
                     pending.reveal = false;
                     pending.settle();
                     show_mode(&ui, &pending);
-                    // Nothing but the next input wipes a message about the last one.
-                    if std::mem::take(&mut pending.failed) || asked {
-                        ui.set_read_error(SharedString::default());
-                    }
-                    if let Some(notice) = pending.notice.take() {
-                        ui.set_read_error(notice.into());
-                    }
                     drop(pending);
                     display(&ui, &req, frame);
                     show_page(
@@ -684,7 +743,7 @@ pub fn worker(
                     }
                 }
                 Err(e) => {
-                    pending.reject(e.kind());
+                    pending.reject(e.kind(), platform::read_error(&e));
                     show_mode(&ui, &pending);
                     drop(pending);
                     if !req.dirty {
@@ -704,7 +763,7 @@ pub fn worker(
                         clear(&ui);
                         show_page(&ui, painter.as_deref(), 0, None);
                     }
-                    ui.set_read_error(platform::read_error(&e).into());
+                    say(&ui, platform::read_error(&e));
                     ui.set_progress(if req.fresh { "" } else { "畫面未更新" }.into());
                     ui.set_indexing(false);
                 }
@@ -780,7 +839,7 @@ mod tests {
         // It is not lost if the file cannot be read this time.
         req.show();
         req.scroll(3);
-        req.reject(io::ErrorKind::NotFound);
+        req.reject(io::ErrorKind::NotFound, "gone");
         assert_eq!(req.entry(), Some(entry.clone()));
         let end = Entry { top: 0, ..entry };
         req.resume(end.clone());
@@ -814,12 +873,14 @@ mod tests {
             (true, Spot::Line(501), 42, 90),
             "reload stays put"
         );
-        req.notice = Some("the file before".into());
+        req.tell("still true");
+        req.tell(GONE);
         (req.dirty, req.edited) = (true, Some(1));
         assert!(req.unsaved());
         req.open("next.log".into());
         assert_eq!(state(&req), (false, Spot::Line(1), 0, 0));
-        assert!(req.notice.is_none() && !req.unsaved());
+        assert_eq!(req.notice.as_deref(), Some("still true"));
+        assert!(!req.unsaved());
     }
 
     #[test]
@@ -871,11 +932,11 @@ mod tests {
         for _ in 0..10 {
             req.scroll(-19);
         }
-        req.reject(io::ErrorKind::NotFound);
+        req.reject(io::ErrorKind::NotFound, "gone");
         assert_eq!(req.spot, Spot::Line(500));
         req.open("missing.log".into());
         req.scroll(19);
-        req.reject(io::ErrorKind::NotFound);
+        req.reject(io::ErrorKind::NotFound, "gone");
         assert_eq!(req.spot, Spot::Line(1));
     }
 
@@ -889,17 +950,17 @@ mod tests {
         req.open(path.clone());
         assert!(open(&req).is_ok());
         req.encoding = Some("big5".into());
-        req.reject(open(&req).err().unwrap().kind());
+        req.reject(open(&req).err().unwrap().kind(), "refused");
         assert!(open(&req).is_ok());
-        assert!(!req.failed, "a later page keeps the message");
+        assert!(req.failed.is_none(), "a later page keeps the message");
         // Nobody chose this one just now: the file changed under it.
         req.encoding = Some("big5".into());
         req.settle();
-        req.reject(io::ErrorKind::InvalidInput);
-        assert!(req.failed, "the next page clears the message");
+        req.reject(io::ErrorKind::InvalidInput, "refused");
+        assert!(req.failed.is_some(), "the next page clears the message");
         // A busy file says nothing about the encoding.
         req.encoding = Some("big5".into());
-        req.reject(io::ErrorKind::PermissionDenied);
+        req.reject(io::ErrorKind::PermissionDenied, "busy");
         assert_eq!(req.encoding.as_deref(), Some("big5"));
         std::fs::remove_file(path).unwrap();
     }
@@ -965,7 +1026,7 @@ mod tests {
             req.follow = false;
             req.spot = away;
             // The writer was faster, so the read failed.
-            req.reject(io::ErrorKind::InvalidData);
+            req.reject(io::ErrorKind::InvalidData, "changed");
             req.reopen();
             assert_eq!(show(&mut req), ["4", "5"], "{away:?}");
         }

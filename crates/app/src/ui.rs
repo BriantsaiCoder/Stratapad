@@ -168,6 +168,7 @@ slint::slint! {
             if (root.panel == 0) { root.focus-document(); } else { side.focus(); }
         }
         in property <[MarkRow]> mark-rows;
+        in property <string> marks-note;
         callback mark(int);
         callback next-mark(bool);
         callback clear-marks();
@@ -505,6 +506,7 @@ slint::slint! {
                     if root.panel == 1 && root.mark-rows.length == 0: Text {
                         text: root.mac ? "沒有書籤。按 ⌘F2 或點行號可加入。" : "沒有書籤。按 Ctrl+F2 或點行號可加入。"; wrap: word-wrap;
                     }
+                    if root.panel == 1 && root.marks-note != "": Text { text: root.marks-note; wrap: word-wrap; }
                     if root.panel == 1: ListView {
                         vertical-stretch: 1;
                         for row[i] in root.mark-rows: Item {

@@ -200,9 +200,14 @@ impl Leave {
         }
     }
 
-    /// The reader closed the file dialog without a name.
+    /// Nothing waits any more, so neither does the question about leaving. What
+    /// went wrong with a save still has to be answered.
     pub fn abandon(&mut self) {
         self.after = None;
+        let leaving = [Choice::Discard, Choice::Stop, Choice::End];
+        if self.choices.iter().any(|choice| leaving.contains(choice)) {
+            self.choices.clear();
+        }
     }
 
     pub fn saved(&mut self, ended: Ended, why: &str, document: &str, dirty: bool) -> Step {
