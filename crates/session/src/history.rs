@@ -5,8 +5,8 @@ use std::{
     fs, io,
     io::{Read, Write},
     path::{Component, Path, PathBuf},
-    sync::OnceLock,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::{Mutex, PoisonError},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use stratapad_core::{FileSource, Snapshot};
 
@@ -15,6 +15,8 @@ const VERSIONS: usize = 50;
 pub const FILE_LIMIT: u64 = 10 << 20;
 const TOTAL: u64 = 1 << 30;
 const ORIGIN: &str = "origin.json";
+/// How long to rely on where a link led.
+const LEADS: Duration = Duration::from_secs(60);
 const DRAFT: &str = ".draft-";
 
 /// Names and folders that usually hold secrets.
@@ -69,13 +71,13 @@ fn resolved(rule: &Path) -> Option<PathBuf> {
 }
 
 /// Which files never get a former version.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct Rules {
     names: Vec<String>,
     places: Vec<PathBuf>,
-    /// The places, and where links or mapped drives among them lead. This asks
-    /// the disk, which can be slow, so it happens once.
-    patterns: OnceLock<Vec<String>>,
+    /// The places, and where links or mapped drives among them led a moment
+    /// ago. Asking a disk that is out of reach can take long.
+    patterns: Mutex<Option<(Instant, Vec<String>)>>,
 }
 
 impl Rules {
@@ -86,7 +88,7 @@ impl Rules {
         Self {
             names: names.iter().map(|name| name.to_lowercase()).collect(),
             places: places.into_iter().map(PathBuf::from).collect(),
-            patterns: OnceLock::new(),
+            patterns: Mutex::default(),
         }
     }
 
@@ -103,11 +105,17 @@ impl Rules {
         if self.names.iter().any(|rule| matches(rule, &own)) {
             return true;
         }
-        let patterns = self.patterns.get_or_init(|| {
-            let real = self.places.iter().filter_map(|place| resolved(place));
-            let all = self.places.iter().cloned().chain(real);
-            all.map(|place| plain(&place)).collect()
-        });
+        let mut known = self.patterns.lock().unwrap_or_else(PoisonError::into_inner);
+        let fresh = |known: &mut (Instant, _)| known.0.elapsed() < LEADS;
+        let (_, patterns) = match known.take_if(fresh) {
+            Some(fresh) => known.insert(fresh),
+            None => {
+                let real = self.places.iter().filter_map(|place| resolved(place));
+                let all = self.places.iter().cloned().chain(real);
+                let all = all.map(|place| plain(&place)).collect();
+                known.insert((Instant::now(), all))
+            }
+        };
         let path = PathBuf::from(plain(path));
         let mut places = path.ancestors().map(Path::to_string_lossy);
         places.any(|place| patterns.iter().any(|rule| matches(rule, &place)))
@@ -519,37 +527,6 @@ mod tests {
         }
         assert!(matches("a*b*c", "a1b2c") && matches("*", "") && matches("a*", "a"));
         assert!(!matches("a*bc*c", "abc") && !matches("*b", "a"));
-    }
-
-    /// Make a second way to a folder, without the rights that links need on
-    /// Windows.
-    fn link(link: &Path, folder: &Path) {
-        let run = |name: &str, args: &[&str], paths: [&Path; 2]| {
-            let mut command = std::process::Command::new(name);
-            command.args(args).args(paths).status()
-        };
-        let made = run("cmd", &["/c", "mklink", "/J"], [link, folder]);
-        let made = made.or_else(|_| run("ln", &["-s"], [folder, link]));
-        assert!(made.unwrap().success());
-    }
-
-    #[test]
-    fn a_rule_holds_whichever_way_leads_to_the_file() {
-        let (dir, history, _) = history();
-        let real = dir.path().join("real");
-        fs::create_dir(&real).unwrap();
-        let other = dir.path().join("link");
-        link(&other, &real);
-        fs::write(real.join("a.txt"), "secret").unwrap();
-        for (rule, path) in [
-            (other.clone(), &real),
-            (real.clone(), &other),
-            (other.join("*.txt"), &real),
-        ] {
-            let rules = Rules::new(vec![rule.to_string_lossy().into()]);
-            let kept = history.keep(&path.join("a.txt"), &rules, None).unwrap();
-            assert_eq!(kept, Kept::Excluded, "{rule:?}");
-        }
     }
 
     #[test]

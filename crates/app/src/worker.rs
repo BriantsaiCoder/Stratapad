@@ -23,7 +23,7 @@ use std::{
     time::Instant,
 };
 use stratapad_core::Viewport;
-use stratapad_session::Entry;
+use stratapad_session::{Entry, Near};
 
 /// Which former version of which file a document shows.
 #[derive(Clone, Debug, PartialEq)]
@@ -48,6 +48,7 @@ pub struct Request {
     /// Where the caret and the bookmarks are, as far as the worker knows.
     pub caret: (u64, usize),
     pub marks: BTreeSet<u64>,
+    pub near: Option<Near>,
     /// The window shows the list of bookmarks.
     pub listing: bool,
     pub encoding: Option<String>,
@@ -106,6 +107,7 @@ impl Request {
             origin: None,
             caret: (1, 0),
             marks: BTreeSet::new(),
+            near: None,
             listing: false,
             encoding: None,
             generation: 0,
@@ -163,6 +165,7 @@ impl Request {
         self.extent = entry.left;
         self.caret = entry.caret;
         self.marks = entry.marks.into_iter().collect();
+        self.near = entry.near;
         self.settle();
     }
     /// What the next session needs. Only files can be opened again.
@@ -179,6 +182,7 @@ impl Request {
             left: self.shown.1,
             caret: self.caret,
             marks: self.marks.iter().copied().collect(),
+            near: self.near.clone(),
         })
     }
     /// The name of the document, without its folder.
@@ -483,6 +487,7 @@ pub fn worker(
                 doc.resume(Before {
                     caret: req.caret,
                     marks: req.marks.clone(),
+                    near: req.near.clone(),
                     version: req.origin.is_some(),
                     shelf: shelf.clone(),
                 });
@@ -527,6 +532,11 @@ pub fn worker(
             }
             if let Some(doc) = &document {
                 latest.caret = doc.home();
+                if let Ok(Some(frame)) = &result
+                    && let Some(near) = doc.near(frame.spot)
+                {
+                    latest.near = Some(near);
+                }
                 if latest.marks != *doc.marks() {
                     latest.marks = doc.marks().clone();
                 }
@@ -747,6 +757,12 @@ mod tests {
             left: 7,
             caret: (510, 3),
             marks: vec![3, 500],
+            near: Some(Near {
+                line: 1,
+                at: 0,
+                bytes: 9,
+                modified: None,
+            }),
         };
         let mut req = Request::initial(Instant::now());
         req.resume(entry.clone());

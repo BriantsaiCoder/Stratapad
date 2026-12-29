@@ -537,7 +537,9 @@ impl FileSource {
         if view.top == 0 || view.rows > 512 || view.width > 2048 {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let at = self.advance(self.bom as u64, view.top - 1, cancel, None)?;
+        let near = self.near.get().filter(|(line, _)| *line <= view.top);
+        let (line, start) = near.copied().unwrap_or((1, self.bom as u64));
+        let at = self.advance(start, view.top - line, cancel, None)?;
         let scope = Scope {
             index: None,
             fill,

@@ -8,6 +8,7 @@ use std::{
     fs, io,
     io::{Read, Write},
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 pub use stratapad_core::fold;
 
@@ -59,6 +60,17 @@ pub struct Entry {
     /// Line and column.
     pub caret: (u64, usize),
     pub marks: Vec<u64>,
+    pub near: Option<Near>,
+}
+
+/// Where a line near the first one on screen starts, so that the page can be
+/// shown before the lines are counted. It only holds for the same file.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Near {
+    pub line: u64,
+    pub at: u64,
+    pub bytes: u64,
+    pub modified: Option<SystemTime>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -114,6 +126,24 @@ impl Store {
 
     pub fn save_settings(&self, settings: &Settings) -> io::Result<()> {
         save(&self.config.join("settings.json"), settings)
+    }
+
+    /// Change what is saved now, which another window may have written. If that
+    /// cannot be read, `before` has to do.
+    pub fn change_settings(
+        &self,
+        before: Settings,
+        change: impl FnOnce(&mut Settings),
+    ) -> io::Result<()> {
+        fs::create_dir_all(&self.config)?;
+        let mut options = fs::OpenOptions::new();
+        let options = options.create(true).truncate(false).write(true);
+        let lock = options.open(self.config.join("settings.lock"))?;
+        lock.lock()?;
+        let (saved, error) = self.settings();
+        let mut settings = if error.is_none() { saved } else { before };
+        change(&mut settings);
+        self.save_settings(&settings)
     }
 
     pub fn save_session(&self, session: &Session) -> io::Result<()> {
@@ -202,6 +232,12 @@ mod tests {
                 left: 3,
                 caret: (14, 2),
                 marks: vec![2, 9],
+                near: Some(Near {
+                    line: 1,
+                    at: 3,
+                    bytes: 99,
+                    modified: Some(SystemTime::now()),
+                }),
             }],
             active: 0,
             recent: vec!["資料/a.log".into()],

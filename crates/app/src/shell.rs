@@ -80,7 +80,7 @@ struct Plan {
     given_up: Vec<(i32, u64)>,
 }
 
-type Change = Box<dyn FnOnce(&mut Settings) + Send>;
+type Change = Box<dyn Fn(&mut Settings) + Send>;
 
 enum Note {
     Session(Session),
@@ -257,6 +257,8 @@ fn keeper(store: Store, lock: Option<fs::File>, window: slint::Weak<Pad>) -> mps
     std::thread::spawn(move || {
         let _lock = lock;
         let (mut last, mut told) = (None, false);
+        // Changes that are not on disk yet, because an earlier save failed.
+        let mut changes: Vec<Change> = Vec::new();
         for note in rx {
             let result = match note {
                 Note::Session(session) if last.as_ref() == Some(&session) => Ok(()),
@@ -265,13 +267,14 @@ fn keeper(store: Store, lock: Option<fs::File>, window: slint::Weak<Pad>) -> mps
                     last = result.is_ok().then_some(session);
                     result
                 }
-                // Another window may have changed something else.
-                // ponytail: nothing locks the file between these two steps.
                 Note::Settings(change, before) => {
-                    let (saved, error) = store.settings();
-                    let mut settings = if error.is_none() { saved } else { before };
-                    change(&mut settings);
-                    store.save_settings(&settings)
+                    changes.push(change);
+                    let all = |now: &mut Settings| changes.iter().for_each(|change| change(now));
+                    let result = store.change_settings(before, all);
+                    if result.is_ok() {
+                        changes.clear();
+                    }
+                    result
                 }
                 Note::Flush(done) => {
                     let _ = done.send(());

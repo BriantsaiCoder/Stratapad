@@ -280,13 +280,41 @@ fn two_windows_do_not_undo_each_others_settings(desk: &Desk) {
     let (settings, _) = store.settings();
     assert_eq!(settings.exclude, ["*.one", "*.two"]);
     assert!(!settings.history && !settings.restore);
+    // A change that could not be written is made up for by the next one.
+    let config = desk.dir.join("config");
+    let away = desk.dir.join("away");
+    fs::rename(&config, &away).unwrap();
+    fs::write(&config, "in the way").unwrap();
+    assert!(desk.shell.exclude("*.three"));
+    desk.shell.flush();
+    fs::remove_file(&config).unwrap();
+    fs::rename(&away, &config).unwrap();
+    assert!(desk.shell.exclude("*.four"));
+    desk.shell.flush();
+    let exclude = store.settings().0.exclude;
+    assert_eq!(exclude, ["*.one", "*.two", "*.three", "*.four"]);
     // The other window keeps no version of what this one keeps out.
+    desk.shell.change(|now| now.history = true);
+    desk.shell.flush();
     let id = second.open("a.one");
     second.edit(id);
     second.shell.save();
     second.until(|desk| !desk.ui.get_saving() && !desk.dirty(id));
     let versions = store.history().versions(&desk.dir.join("a.one")).unwrap();
     assert!(versions.is_empty());
+    // Nor anything while nobody knows what is kept out.
+    fs::write(config.join("settings.json"), "{\"excl").unwrap();
+    let id = second.open("b.txt");
+    second.edit(id);
+    second.shell.save();
+    second.until(|desk| desk.told().contains("舊版無法保留"));
+    assert!(
+        store
+            .history()
+            .versions(&desk.dir.join("b.txt"))
+            .unwrap()
+            .is_empty()
+    );
 }
 
 fn a_version_of_a_missing_file_opens_instead(desk: &Desk) {

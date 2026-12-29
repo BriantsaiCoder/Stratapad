@@ -40,6 +40,8 @@ pub struct FileSource {
     modified: Option<std::time::SystemTime>,
     // The lock of an edited file, see `hold`.
     held: OnceLock<File>,
+    /// A line and its position that are known without an index.
+    near: OnceLock<(u64, u64)>,
     pub preview: String,
     encoding: &'static Encoding,
     bom: usize,
@@ -661,6 +663,7 @@ impl FileSource {
             spare: Mutex::new(File::open(nothing)?),
             modified: None,
             held: OnceLock::new(),
+            near: OnceLock::new(),
             preview: String::new(),
             encoding: UTF_8,
             bom: 0,
@@ -674,6 +677,16 @@ impl FileSource {
             protected: false,
             blank: true,
         }))
+    }
+
+    /// Find pages after `line` without reading everything before it. Someone who
+    /// had an index of the same file says that the line starts at `at`.
+    pub fn starts_near(&self, line: u64, at: u64) {
+        let unit = if self.wide() { 2 } else { 1 };
+        let from = at.checked_sub(self.bom as u64);
+        if line > 0 && at <= self.bytes && from.is_some_and(|from| from % unit == 0) {
+            let _ = self.near.set((line, at));
+        }
     }
 
     /// A BOM is authoritative. Refuse conflicting choices rather than hiding bytes.
@@ -764,6 +777,7 @@ impl FileSource {
             spare: Mutex::new(spare),
             modified: metadata.modified().ok(),
             held: OnceLock::new(),
+            near: OnceLock::new(),
             preview,
             encoding,
             bom,

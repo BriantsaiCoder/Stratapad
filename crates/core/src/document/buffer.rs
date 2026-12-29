@@ -577,6 +577,36 @@ impl Buffer {
         Err(io::Error::other("line count does not match the pieces"))
     }
 
+    /// A line at most a few pages before `line`, and its position in the file
+    /// once this text is saved. This reads nothing, so it may not know.
+    pub fn landmark(&self, line: u64) -> Option<(u64, u64)> {
+        let (index, format) = (&self.index, &self.format);
+        let bom = index.source.bom as u64;
+        if format.encoding != index.encoding || format.bom != (bom > 0) {
+            return None;
+        }
+        let want = line.checked_sub(1)?;
+        let (mut count, mut base, mut cr) = (0, bom, false);
+        for p in &self.pieces {
+            if p.added && format.encoding != UTF_8 {
+                return None;
+            }
+            let joined = u64::from(cr && p.lf);
+            if count + p.breaks - joined >= want {
+                let nth = want - count + joined;
+                let (start, rest) = index.anchor(p.before + nth + 1);
+                // Other text can come before the piece on its first line.
+                let whole = start > p.start || start == p.start && base == bom;
+                let inside = !p.added && whole && start < p.start + p.len;
+                return (inside && rest <= want).then(|| (line - rest, base + start - p.start));
+            }
+            count += p.breaks - joined;
+            base += p.len;
+            cr = p.cr;
+        }
+        None
+    }
+
     /// Position inside a piece after its `nth` line ending.
     fn ending(&self, piece: &Piece, nth: u64) -> io::Result<u64> {
         if piece.added {

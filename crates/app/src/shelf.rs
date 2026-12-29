@@ -50,15 +50,21 @@ impl Shelf {
         &self,
         keep: impl FnOnce(&History, &Rules) -> io::Result<Kept>,
     ) -> io::Result<Option<Kept>> {
-        let (store, mut settings) = match &*lock(&self.0.state) {
+        let (store, settings) = match &*lock(&self.0.state) {
             State::Unused => return Ok(None),
             State::Missing => return Err(io::Error::other("no folder for former versions")),
             State::Ready(store, settings) => (store.clone(), settings.clone()),
         };
-        // Another window may have changed them since.
-        if let (saved, None) = store.settings() {
-            settings = settings.stricter(saved);
+        if !settings.history {
+            return Ok(None);
         }
+        // Another window may have changed them since. Without knowing its wishes
+        // nothing may be kept.
+        let (saved, error) = store.settings();
+        if let Some(e) = error {
+            return Err(e);
+        }
+        let settings = settings.stricter(saved);
         if !settings.history {
             return Ok(None);
         }

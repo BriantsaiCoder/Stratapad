@@ -103,7 +103,7 @@ use stratapad_core::{
     Buffer, Eol, Expected, FileSource, Format, IndexJob, Page, SaveError, Saved, Snapshot, Stamp,
     Viewport,
 };
-use stratapad_session::Kept;
+use stratapad_session::{Kept, Near};
 
 const LARGE: &str = "已儲存。檔案超過 10 MB，所以沒有保留舊版。";
 
@@ -129,6 +129,7 @@ struct Saving {
 pub struct Before {
     pub caret: (u64, usize),
     pub marks: BTreeSet<u64>,
+    pub near: Option<Near>,
     /// This is a former version of another file.
     pub version: bool,
     pub shelf: Shelf,
@@ -319,8 +320,28 @@ impl Document {
     pub fn resume(&mut self, before: Before) {
         self.home = before.caret;
         self.marks = before.marks;
+        let same =
+            |near: &Near| (near.bytes, near.modified) == (self.stamp.bytes, self.stamp.modified);
+        if let Some(near) = before.near.filter(same) {
+            self.source.starts_near(near.line, near.at);
+        }
         self.version = before.version;
         self.shelf = before.shelf;
+    }
+
+    /// How to find this page again without an index.
+    pub fn near(&self, spot: Spot) -> Option<Near> {
+        let buffer = self.index.as_ref()?;
+        if self.dirty() || self.conflict || self.untitled() {
+            return None;
+        }
+        let (line, at) = buffer.landmark(spot.line(None, 0)?)?;
+        Some(Near {
+            line,
+            at,
+            bytes: self.stamp.bytes,
+            modified: self.stamp.modified,
+        })
     }
 
     fn untitled(&self) -> bool {
@@ -836,6 +857,7 @@ impl Document {
         copy.resume(Before {
             caret: self.home(),
             marks: self.marks().clone(),
+            near: None,
             version: self.version,
             shelf: self.shelf.clone(),
         });
@@ -1717,6 +1739,47 @@ mod tests {
             assert!(doc.notice.take().unwrap().contains("停止跟隨"));
         }
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_page_far_down_is_found_again_without_counting_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        fs::write(&path, rows(1..=5000).join("\r\n")).unwrap();
+        let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+        let mut doc = Document::open(&path, None, tx.clone()).unwrap();
+        doc.resume(Before::default());
+        assert!(doc.near(Spot::Line(4321)).is_none(), "nothing is known yet");
+        // The saved file has other positions than the one that was opened.
+        doc.run(vec![insert("new\n中文 ")], false).unwrap();
+        assert!(
+            doc.near(Spot::Line(4321)).is_none(),
+            "the file is another one"
+        );
+        assert_eq!(save(&mut doc, None), Ended::Saved);
+        let expected = show(&mut doc, Spot::Line(4321), false).page.rows;
+        let near = doc.near(Spot::Line(4321)).unwrap();
+        assert!((3321..=4321).contains(&near.line));
+        let first = |near: Near| {
+            let mut doc = Document::open(&path, None, tx.clone()).unwrap();
+            doc.resume(Before {
+                near: Some(near),
+                ..Before::default()
+            });
+            show(&mut doc, Spot::Line(4321), false).page.rows
+        };
+        assert_eq!(first(near.clone()), expected);
+        // A wrong position proves that it is used, and only for the same file.
+        let wrong = Near {
+            line: near.line + 1,
+            ..near
+        };
+        assert_ne!(first(wrong.clone()), expected);
+        let other = Near {
+            bytes: near.bytes + 1,
+            ..wrong
+        };
+        assert_eq!(first(other), expected);
     }
 
     #[test]

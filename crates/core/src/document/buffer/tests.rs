@@ -117,6 +117,14 @@ fn compare(buffer: &mut Buffer, model: &Model, base: &Model, spot: Index, left: 
         }
         assert_eq!(buffer.at(line, usize::MAX).unwrap(), want.end);
     }
+    if let Some((line, at)) = buffer.landmark(first as u64 + 1) {
+        let at = at - buffer.source().bom as u64;
+        assert_eq!(
+            at,
+            model.offset(rows[line as usize - 1].0.start),
+            "{text:?}"
+        );
+    }
     let view = Viewport {
         top: first as u64 + 1,
         left,
