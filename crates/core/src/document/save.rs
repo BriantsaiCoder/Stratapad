@@ -82,6 +82,9 @@ pub enum SaveError {
     Joined { line: u64 },
     #[error("another program changed the file")]
     Changed,
+    /// The name belongs to a link whose file is gone.
+    #[error("the link leads to no file")]
+    Unlinked,
     /// The file lost its name. Its content is safe under another one.
     #[error("the file is now {}: {source}", kept.display())]
     Moved { kept: PathBuf, source: io::Error },
@@ -129,15 +132,13 @@ impl Snapshot {
         // Replace the file that a link names, not the link.
         let path = match path.canonicalize() {
             Ok(path) => path,
+            // Where it leads is not what the reader agreed to replace.
+            Err(e) if e.kind() == io::ErrorKind::NotFound && path.is_symlink() => {
+                return Err(SaveError::Unlinked);
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound && known.is_none() => {
-                let mut path = std::path::absolute(path)?;
-                // A link without its file still says where the file belongs.
-                while *expected == Expected::Any
-                    && let Ok(next) = path.read_link()
-                {
-                    path = path.parent().unwrap_or(Path::new("")).join(next);
-                }
                 // Only the full form of a folder may be long on Windows.
+                let path = std::path::absolute(path)?;
                 match (path.parent().map(Path::canonicalize), path.file_name()) {
                     (Some(Ok(parent)), Some(name)) => parent.join(name),
                     _ => path,
@@ -663,28 +664,24 @@ mod tests {
 
     #[test]
     #[cfg_attr(windows, ignore = "creating a link needs a special right")]
-    fn a_link_without_its_file_leads_to_the_saved_one() {
+    fn a_link_without_its_file_is_not_saved() {
         #[cfg(unix)]
         use std::os::unix::fs::symlink;
         #[cfg(windows)]
         use std::os::windows::fs::symlink_file as symlink;
         alone(b"one", |path| {
-            let folder = path.with_file_name("folder");
-            fs::create_dir(&folder).unwrap();
-            let link = folder.join("link");
-            symlink(Path::new("..").join(path.file_name().unwrap()), &link).unwrap();
-            let (mut buffer, _) = open(&link, "UTF-8");
+            let link = path.with_file_name("link");
+            symlink(path, &link).unwrap();
+            let (mut buffer, stamp) = open(&link, "UTF-8");
             insert(&mut buffer, 0, "new ");
             fs::remove_file(path).unwrap();
             let (cancel, progress) = go();
-            // The link takes the name, so ask first.
-            let taken = buffer.snapshot().save(&link, &Free, &cancel, &progress);
-            assert!(matches!(taken, Err(SaveError::Changed)), "{taken:?}");
-            assert!(!path.exists());
-            let saved = buffer.snapshot().save(&link, &Any, &cancel, &progress);
-            assert!(saved.is_ok(), "{saved:?}");
-            assert!(link.is_symlink());
-            assert_eq!(fs::read(path).unwrap(), b"new one");
+            let snapshot = buffer.snapshot();
+            for expected in [Same(stamp), Free, Any] {
+                let saved = snapshot.save(&link, &expected, &cancel, &progress);
+                assert!(matches!(saved, Err(SaveError::Unlinked)), "{saved:?}");
+            }
+            assert!(link.is_symlink() && !path.exists());
         });
     }
 

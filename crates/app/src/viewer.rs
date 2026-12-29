@@ -856,6 +856,10 @@ fn trouble(error: &SaveError, cancelled: bool) -> (Ended, String) {
         ),
         _ if cancelled => (Ended::Cancelled, String::new()),
         SaveError::Changed => (Ended::Changed, String::new()),
+        SaveError::Unlinked => (
+            Ended::Failed,
+            "這個檔名是符號連結，它指向的檔案已不存在。請另存新檔。".into(),
+        ),
         SaveError::Unencodable {
             line,
             character,
