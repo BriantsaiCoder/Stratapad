@@ -179,7 +179,7 @@ impl Leave {
             },
             Ended::Changed => {
                 let text = format!(
-                    "「{name}」已由其他程式變更或移除，所以沒有儲存。\n覆寫會失去那些變更。這裡的內容仍然保留。"
+                    "「{name}」已由其他程式建立、變更或移除，所以沒有儲存。\n覆寫會失去那些變更。這裡的內容仍然保留。"
                 );
                 self.ask(text, &[SaveAs, Overwrite, Stay], 2)
             }

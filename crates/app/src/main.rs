@@ -346,7 +346,7 @@ fn worker(
         let busy = document.as_ref().is_some_and(Document::saving);
         if (saving || to_save) && !busy && ended.is_none() {
             // Whoever waits for this save has to hear that it did not happen.
-            let changed = "儲存途中檔案已在外部變更。";
+            let changed = "儲存途中原檔已在外部變更。";
             let why = result.as_ref().err().map_or(changed, platform::read_error);
             ended = Some((Ended::Failed, why.into()));
         }
@@ -1128,10 +1128,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             leave.borrow_mut().abandon();
                             ui.set_read_error("文件已經更換，沒有另存。請再試一次。".into());
                         }
+                        // The dialog asked before it returned a name in use.
                         Ok(Some(path)) => send(Save {
+                            overwrite: path.exists(),
                             path: Some(std::path::absolute(&path).unwrap_or(path)),
                             utf8,
-                            overwrite: true,
                         }),
                         Ok(None) => leave.borrow_mut().abandon(),
                         Err(()) => {

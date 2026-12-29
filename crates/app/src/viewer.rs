@@ -280,7 +280,7 @@ impl Document {
                     "檔案已在外部變更，這裡仍是先前的內容。可重新載入，或儲存後選擇覆寫。"
                 };
                 self.notice = Some(kept.into());
-            } else if (check || replaced) && (self.gone || self.conflict && !differs) && !gone {
+            } else if (check || replaced) && self.conflict && !differs {
                 self.notice = Some("檔案已回到原處。".into());
             }
             if check || replaced {
@@ -445,6 +445,11 @@ impl Document {
             self.ended = Some((Ended::Failed, format!("{why}，目前無法儲存。")));
             return;
         };
+        // A name that was free when it was picked may be taken by now.
+        if !save.overwrite && save.path.as_ref().is_some_and(|path| path.exists()) {
+            self.ended = Some((Ended::Changed, String::new()));
+            return;
+        }
         let path = save.path.clone().unwrap_or_else(|| self.path.clone());
         let before = buffer.format;
         if save.utf8 {
@@ -452,7 +457,6 @@ impl Document {
         }
         let size = buffer.len();
         let snapshot = Arc::new(buffer.snapshot());
-        // Whoever picked a name in the file dialog has agreed to replace it.
         let asked = save.path.is_some() || save.overwrite;
         let expected = (!asked).then(|| self.stamp.clone());
         let (cancel, progress) = <(Arc<AtomicBool>, Arc<AtomicU64>)>::default();
@@ -1447,12 +1451,36 @@ mod tests {
             path,
             ..Save::default()
         };
+        save_as(doc, save)
+    }
+
+    fn save_as(doc: &mut Document, save: Save) -> Ended {
         doc.run(vec![Command::Save(save)], false).unwrap();
         while doc.saving() {
             doc.advance().unwrap();
             std::thread::yield_now();
         }
         doc.take_ended().unwrap().0
+    }
+
+    #[test]
+    fn a_name_that_was_free_when_picked_is_not_replaced() {
+        scratch("name-taken", "one", |path, doc| {
+            let copy = path.with_file_name("copy.txt");
+            doc.run(vec![insert("A")], false).unwrap();
+            // Another program took it before the save was tried again.
+            std::fs::write(&copy, "theirs").unwrap();
+            assert_eq!(save(doc, Some(copy.clone())), Ended::Changed);
+            assert_eq!(std::fs::read(&copy).unwrap(), b"theirs");
+            assert!(doc.dirty() && doc.path() == path);
+            let agreed = Save {
+                path: Some(copy.clone()),
+                overwrite: true,
+                ..Save::default()
+            };
+            assert_eq!(save_as(doc, agreed), Ended::Saved);
+            assert_eq!(std::fs::read(&copy).unwrap(), b"Aone");
+        });
     }
 
     #[test]
@@ -1614,7 +1642,12 @@ mod tests {
         scratch("itself", "one", |path, doc| {
             page(doc, 1, false);
             doc.run(vec![Command::Allow(true)], false).unwrap();
-            assert_eq!(save(doc, Some(path.into())), Ended::Saved);
+            let itself = Save {
+                path: Some(path.into()),
+                overwrite: true,
+                ..Save::default()
+            };
+            assert_eq!(save_as(doc, itself), Ended::Saved);
             assert!(!doc.detached());
             doc.run(vec![insert("A")], false).unwrap();
             assert_eq!(page(doc, 1, false).page.rows, ["Aone"]);
