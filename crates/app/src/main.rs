@@ -113,6 +113,7 @@ impl Request {
         self.fresh = true;
         self.follow = false;
         self.encoding = None;
+        self.notice = None;
         self.spot = Spot::Line(1);
         self.view.left = 0;
         self.extent = 0;
@@ -473,6 +474,7 @@ fn worker(
                         ui.set_editable(false);
                         ui.set_ready(false);
                         ui.set_conflict(false);
+                        ui.set_status(SharedString::default());
                     }
                     if probe {
                         measure::benchmark_line(format_args!("viewer failed: {e}"));
@@ -1203,7 +1205,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         match platform::pick(ui.window(), None) {
             Ok(Some(path)) => {
-                ask(After::Open(path));
+                // Updates from the reader waited for the dialog. Whether there
+                // are unsaved changes is known only after they are applied.
+                let ask = ask.clone();
+                slint::Timer::single_shot(Default::default(), move || {
+                    ask(After::Open(path));
+                });
             }
             Ok(None) => {}
             Err(()) => ui.set_read_error("無法開啟選檔視窗，請將檔案拖到閱讀區。".into()),
@@ -1580,8 +1587,10 @@ mod tests {
             (true, Spot::Line(501), 42, 90),
             "reload stays put"
         );
+        req.notice = Some("the file before".into());
         req.open("next.log".into());
         assert_eq!(state(&req), (false, Spot::Line(1), 0, 0));
+        assert_eq!(req.notice, None);
     }
 
     #[test]

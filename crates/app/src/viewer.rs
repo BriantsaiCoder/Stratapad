@@ -1396,7 +1396,6 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// A document in its own folder, and what the tests do with it.
     /// Other tests may hold every place for an index, so try until it is there.
     fn indexed(doc: &mut Document) {
         while doc.index.is_none() {
@@ -1405,6 +1404,7 @@ mod tests {
         }
     }
 
+    /// A document in its own folder, and what the tests do with it.
     fn scratch(name: &str, text: &str, check: impl FnOnce(&Path, &mut Document)) {
         let dir = std::env::temp_dir().join(format!("stratapad-{name}-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();

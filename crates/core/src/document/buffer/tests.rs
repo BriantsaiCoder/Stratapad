@@ -394,6 +394,15 @@ fn marks_follow_the_file_on_disk() {
         edit(&mut buffer, 4..4, "\n");
         assert_eq!(part(&mut buffer, 1, 2), ".*");
     });
+    // The bytes 00 0D before the x are no line ending, so it began no row.
+    sample(b"\x4e\0\r", |path| {
+        let mut buffer = open(path, "UTF-16BE");
+        edit(&mut buffer, 3..3, "x");
+        let snapshot = buffer.snapshot();
+        buffer.saved(&snapshot);
+        edit(&mut buffer, 3..3, "\n");
+        assert_eq!(marks(&mut buffer), "**");
+    });
 }
 
 #[test]
@@ -512,8 +521,9 @@ fn half_a_unit_at_the_end_is_no_line_ending() {
             for last in [b'\n', b'\r', 0, b'a'] {
                 let data = [&a[..], &b[..], &[last]].concat();
                 sample(&data, |path| {
-                    for from in [0, 2, 4] {
-                        for (to, text) in [(from, "x"), (from, "\n"), (from, "\r"), (4, "")] {
+                    for from in [0, 2, 4, 5] {
+                        let to = from.max(4);
+                        for (to, text) in [(from, "x"), (from, "\n"), (from, "\r"), (to, "")] {
                             let mut buffer = open(path, label);
                             let check = |buffer: &mut Buffer| {
                                 let text = all(buffer);
@@ -529,7 +539,8 @@ fn half_a_unit_at_the_end_is_no_line_ending() {
                                     (at, steps) = (next, steps + 1);
                                 }
                                 assert_eq!(steps, text.graphemes(true).count(), "{what}");
-                                buffer.beside(&(at..at)).unwrap();
+                                let ends = (text.ends_with('\r'), false);
+                                assert_eq!(buffer.beside(&(at..at)).unwrap(), ends, "{what}");
                             };
                             check(&mut buffer);
                             buffer.edit(from..to, text, Edit::Other, 0..0).unwrap();
