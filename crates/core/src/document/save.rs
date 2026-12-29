@@ -49,8 +49,10 @@ impl Stamp {
 #[derive(Debug)]
 pub struct Saved {
     pub stamp: Stamp,
-    /// The former version, if it could not be removed.
+    /// The former version, if it could not be removed or is not the expected one.
     pub left: Option<PathBuf>,
+    /// Another program wrote `left` just before it was replaced.
+    pub foreign: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -83,6 +85,20 @@ pub struct Snapshot {
     pub(super) added: Arc<String>,
     pub(super) pieces: Arc<Vec<Piece>>,
     pub(super) format: Format,
+}
+
+/// Remove the version that a save replaced. Return false and keep it if it is
+/// not the `expected` one, because then it is somebody else's only copy.
+fn retire(backup: &Path, expected: Option<&Stamp>) -> bool {
+    let foreign = expected.is_some_and(|stamp| match fs::metadata(backup) {
+        Ok(meta) => *stamp != Stamp::new(&meta),
+        Err(e) => e.kind() != io::ErrorKind::NotFound,
+    });
+    if !foreign {
+        // The new version is in place, so failing here is no failure.
+        let _ = fs::remove_file(backup);
+    }
+    !foreign
 }
 
 impl Snapshot {
@@ -147,7 +163,7 @@ impl Snapshot {
             };
             meta.map_or(unknown, |meta| Stamp::new(&meta))
         };
-        let mut left = None;
+        let (mut left, mut foreign) = (None, false);
         let stamp;
         if let Some(old) = old {
             settle(file.as_file(), old)?;
@@ -160,8 +176,7 @@ impl Snapshot {
             let done = replace(&path, &new, &backup);
             stamp = look();
             if done.is_ok() {
-                // The new version is in place, so failing here is no failure.
-                let _ = fs::remove_file(&backup);
+                foreign = !retire(&backup, expected);
             }
             left = backup.try_exists().unwrap_or(false).then_some(backup);
             match (done, left.clone()) {
@@ -172,7 +187,11 @@ impl Snapshot {
             file.persist_noclobber(&path).map_err(|e| e.error)?;
             stamp = look();
         }
-        Ok(Saved { stamp, left })
+        Ok(Saved {
+            stamp,
+            left,
+            foreign,
+        })
     }
 
     /// Write everything and return the number of bytes.
@@ -494,8 +513,12 @@ mod tests {
                 let snapshot = buffer.snapshot();
                 let (cancel, progress) = go();
                 let saved = snapshot.save(path, Some(&stamp), &cancel, &progress);
-                let Saved { stamp, left } = saved.unwrap();
-                assert!(left.is_none());
+                let Saved {
+                    stamp,
+                    left,
+                    foreign,
+                } = saved.unwrap();
+                assert!(left.is_none() && !foreign);
                 assert_eq!(fs::read(path).unwrap(), want, "{label}");
                 assert_eq!(progress.into_inner(), want.len() as u64);
                 buffer.saved(&snapshot);
@@ -537,6 +560,21 @@ mod tests {
             let gone = snapshot.save(path, Some(&stamp), &cancel, &progress);
             assert!(matches!(gone, Err(SaveError::Changed)) && !path.exists());
             assert!(buffer.dirty());
+        });
+    }
+
+    /// Nothing can stop a writer between the last look and the swap.
+    #[test]
+    fn a_version_written_just_before_the_swap_is_kept() {
+        alone(b"theirs", |path| {
+            let (_, stamp) = open(path, "UTF-8");
+            let older = Stamp { bytes: 3, ..stamp };
+            assert!(!retire(path, Some(&older)) && path.exists());
+            assert!(retire(path, Some(&stamp)) && !path.exists());
+            // The platform kept no former version.
+            assert!(retire(path, Some(&stamp)));
+            fs::write(path, b"agreed to replace").unwrap();
+            assert!(retire(path, None) && !path.exists());
         });
     }
 

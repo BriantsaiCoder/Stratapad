@@ -63,9 +63,10 @@ struct Request {
     reveal: bool,
     /// The last edit that no page has answered yet.
     edited: Option<u64>,
-    // The document after the commands of this request.
+    /// Whether leaving the current document would lose text, as far as the
+    /// worker knows. The window can lag behind, for example while a file dialog
+    /// is open.
     dirty: bool,
-    saving: bool,
     /// Something to tell the reader with the next page.
     notice: Option<String>,
 }
@@ -104,7 +105,6 @@ impl Request {
             reveal: false,
             edited: None,
             dirty: false,
-            saving: false,
             notice: None,
         }
     }
@@ -145,7 +145,12 @@ impl Request {
         // They belong to the document that is given up.
         self.commands.clear();
         self.edited = None;
+        self.dirty = false;
         self.reveal = false;
+    }
+    /// An edit counts as soon as it is typed.
+    fn unsaved(&self) -> bool {
+        self.dirty || self.edited.is_some()
     }
     /// Saving can give the document another name or encoding.
     fn saved(&mut self, path: &Path, encoding: &str) {
@@ -274,6 +279,7 @@ fn worker(
     let mut follow = false;
     let mut told = None;
     let mut home = None;
+    let mut saving = false;
     let mailbox = Arc::new(Mutex::new(None));
     loop {
         let timed = if let Some(doc) = &document {
@@ -337,36 +343,39 @@ fn worker(
         };
         let mut result = read();
         let mut ended = document.as_mut().and_then(Document::take_ended);
-        if let Err(e) = &result
-            && to_save
-            && ended.is_none()
-            && !document.as_ref().is_some_and(Document::saving)
-        {
+        let busy = document.as_ref().is_some_and(Document::saving);
+        if (saving || to_save) && !busy && ended.is_none() {
             // Whoever waits for this save has to hear that it did not happen.
-            ended = Some((Ended::Failed, platform::read_error(e).into()));
+            let why = result.as_ref().err().map(platform::read_error);
+            ended = Some((Ended::Failed, why.unwrap_or_default().into()));
         }
+        saving = busy;
         req.dirty = document.as_ref().is_some_and(Document::dirty);
-        req.saving = document.as_ref().is_some_and(Document::saving);
         // This page may never be shown, but the message has to be.
         let mut notice = match &mut result {
             Ok(Some(frame)) => frame.notice.take(),
             _ => None,
         };
-        if ended.is_none() && notice.is_some() {
-            requests.lock().expect("request mutex").notice = notice.take();
-        }
-        if let Some((ended, why)) = ended {
-            if let (Ended::Saved, Some(doc)) = (ended, &document) {
-                // Whatever comes next reads the file that was written.
-                let mut latest = requests.lock().expect("request mutex");
-                if latest.generation == generation {
-                    latest.saved(doc.path(), doc.encoding());
-                }
+        let mut latest = requests.lock().expect("request mutex");
+        // Otherwise the reader has left this document in the meantime.
+        if latest.generation == generation {
+            latest.dirty = req.dirty;
+            if ended.is_none() && notice.is_some() {
+                latest.notice = notice.take();
             }
-            let (latest, revision, dirty) = (requests.clone(), req.revision, req.dirty);
+            if let (Some((Ended::Saved, _)), Some(doc)) = (&ended, &document) {
+                // Whatever comes next reads the file that was written.
+                latest.saved(doc.path(), doc.encoding());
+            }
+        }
+        drop(latest);
+        if let Some((ended, why)) = ended {
+            let (latest, revision) = (requests.clone(), req.revision);
             let tell = move |ui: Pad| {
-                let edited = latest.lock().expect("request mutex").edited;
-                let dirty = dirty || edited.is_some_and(|r| r > revision);
+                let dirty = {
+                    let req = latest.lock().expect("request mutex");
+                    req.dirty || req.edited.is_some_and(|r| r > revision)
+                };
                 ui.invoke_save_done(ended as i32, why.into(), dirty);
                 // The end of a save clears the message line, even if the page
                 // that came with it is already there.
@@ -423,8 +432,9 @@ fn worker(
                 return;
             }
             pending.edited = None;
+            // Only the message about its end ends a save. Leaving before that
+            // would take the next document for the one that was saved.
             ui.set_dirty(req.dirty);
-            ui.set_saving(req.saving);
             match result {
                 Ok(frame) => {
                     pending.fresh = false;
@@ -973,7 +983,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 req.reveal = false;
                 req.spot = Spot::Line(line);
             }
-            Action::Follow if !req.follow && (ui.get_dirty() || req.edited.is_some()) => {
+            Action::Follow if !req.follow && req.unsaved() => {
                 drop(req);
                 ui.set_read_error("有未儲存的修改，無法跟隨檔尾。請先儲存。".into());
                 return false;
@@ -993,7 +1003,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Action::Pause => {
                 req.paused = !req.paused;
                 // Reading the file again would drop what was typed meanwhile.
-                if !req.paused && req.edited.is_none() && !ui.get_dirty() {
+                if !req.paused && !req.unsaved() && !ui.get_saving() {
                     req.generation += 1;
                 }
             }
@@ -1133,13 +1143,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
-    let unsaved = {
-        let weak = ui.as_weak();
-        move || {
-            let edited = edits.lock().expect("request mutex").edited.is_some();
-            edited || weak.upgrade().is_some_and(|ui| ui.get_dirty())
-        }
-    };
+    let unsaved = move || edits.lock().expect("request mutex").unsaved();
     // Return whether the document is out of the way already.
     let request: Rc<dyn Fn(After) -> bool> = {
         let (leave, proceed, weak) = (leave.clone(), proceed.clone(), ui.as_weak());
@@ -1205,12 +1209,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         match platform::pick(ui.window(), None) {
             Ok(Some(path)) => {
-                // Updates from the reader waited for the dialog. Whether there
-                // are unsaved changes is known only after they are applied.
-                let ask = ask.clone();
-                slint::Timer::single_shot(Default::default(), move || {
-                    ask(After::Open(path));
-                });
+                ask(After::Open(path));
             }
             Ok(None) => {}
             Err(()) => ui.set_read_error("無法開啟選檔視窗，請將檔案拖到閱讀區。".into()),
@@ -1588,9 +1587,11 @@ mod tests {
             "reload stays put"
         );
         req.notice = Some("the file before".into());
+        (req.dirty, req.edited) = (true, Some(1));
+        assert!(req.unsaved());
         req.open("next.log".into());
         assert_eq!(state(&req), (false, Spot::Line(1), 0, 0));
-        assert_eq!(req.notice, None);
+        assert!(req.notice.is_none() && !req.unsaved());
     }
 
     #[test]

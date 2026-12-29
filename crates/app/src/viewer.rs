@@ -498,13 +498,12 @@ impl Document {
             return;
         };
         self.ended = Some(match result {
-            Ok(Saved { stamp, left }) => {
-                if let Some(left) = left {
-                    let left = left.display();
-                    self.notice = Some(format!("已儲存，但舊版無法移除，仍留在「{left}」。"));
+            Ok(saved) => {
+                if let Some(left) = &saved.left {
+                    self.notice = Some(leftover(left, saved.foreign));
                 }
                 buffer.saved(&saving.snapshot);
-                self.stamp = stamp;
+                self.stamp = saved.stamp;
                 self.detached = true;
                 (self.conflict, self.gone) = (false, false);
                 if saving.path != self.path {
@@ -827,6 +826,16 @@ fn refusal(why: &str) -> String {
         "跟隨檔尾中" => "跟隨檔尾時無法編輯。請先停止跟隨。".into(),
         "索引未完成" => "行索引完成後才能編輯。".into(),
         why => format!("目前為唯讀（{why}）。若要修改，請選「編輯 → 允許編輯」。"),
+    }
+}
+
+/// Tell where a version is that the save left next to the file.
+fn leftover(path: &Path, foreign: bool) -> String {
+    let path = path.display();
+    if foreign {
+        format!("已儲存。其他程式剛好也改了檔案，該版本保留在「{path}」。")
+    } else {
+        format!("已儲存，但舊版無法移除，仍留在「{path}」。")
     }
 }
 
@@ -1544,6 +1553,15 @@ mod tests {
             // The lock would stop the program that writes the log.
             assert!(!doc.dirty() && doc.detached());
         });
+    }
+
+    #[test]
+    fn a_version_left_behind_is_named() {
+        let kept = Path::new("dir/kept.old");
+        for (foreign, told) in [(true, "其他程式"), (false, "舊版無法移除")] {
+            let note = leftover(kept, foreign);
+            assert!(note.contains("kept.old") && note.contains(told));
+        }
     }
 
     #[test]
