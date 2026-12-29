@@ -55,10 +55,23 @@ impl Drop for Desk<'_> {
 
 impl<'a> Desk<'a> {
     fn new(events: &'a mpsc::Receiver<Event>, dir: &Path, data: &str) -> Self {
+        Self::start(events, dir, data, None)
+    }
+
+    /// The file from the command line opens before the last session is read.
+    fn start(
+        events: &'a mpsc::Receiver<Event>,
+        dir: &Path,
+        data: &str,
+        file: Option<&Path>,
+    ) -> Self {
         let ui = Pad::new().unwrap();
         let shell = Shell::new(&ui, None, false, Instant::now(), Shelf::missing());
         crate::connect(&ui, &shell, false);
         ui.show().unwrap();
+        if let Some(file) = file {
+            shell.open(file.into());
+        }
         let store = Store {
             config: dir.join("config"),
             data: dir.join(data),
@@ -139,7 +152,7 @@ const DISCARD: usize = 1;
 fn windows() {
     let (tx, events) = mpsc::channel();
     slint::platform::set_platform(Box::new(Screen(tx))).unwrap();
-    let scenes: [(&str, Scene); 12] = [
+    let scenes: [(&str, Scene); 17] = [
         ("messages stay", messages_stay_until_the_reader_goes_on),
         ("undo", undoing_everything_is_no_unsaved_change),
         ("quit", quitting_asks_about_what_was_typed_meanwhile),
@@ -155,6 +168,20 @@ fn windows() {
         ),
         ("blocked: away", a_save_says_what_went_wrong_from_behind),
         ("blocked: quit", quitting_waits_until_a_message_was_seen),
+        (
+            "blocked: earlier",
+            a_message_from_behind_is_told_before_its_tab_goes,
+        ),
+        (
+            "blocked: twice",
+            closing_the_window_twice_forgets_no_message,
+        ),
+        ("blocked: reload", a_message_survives_reading_the_file_again),
+        (
+            "command line",
+            a_file_from_the_command_line_opens_where_it_was,
+        ),
+        ("behind", a_change_behind_the_reader_is_not_written_over),
     ];
     let mut failed = Vec::new();
     for (name, scene) in scenes {
@@ -290,6 +317,142 @@ fn quitting_waits_until_a_message_was_seen(desk: &Desk) {
     assert!(desk.shell.done.get());
 }
 
+/// Save a tab and leave it before anything can be said about it.
+fn save_from_behind(desk: &Desk, id: i32, other: i32) {
+    desk.shell.select(id);
+    desk.edit(id);
+    desk.shell.save();
+    desk.shell.select(other);
+    let saving = |desk: &Desk| desk.ui.get_tabs().iter().any(|tab| tab.saving);
+    desk.until(|desk| !saving(desk) && !desk.dirty(id));
+    desk.rest();
+    assert_eq!(desk.told(), "");
+}
+
+fn a_message_from_behind_is_told_before_its_tab_goes(desk: &Desk) {
+    let ids = ["a.txt", "b.txt", "c.txt"].map(|name| desk.open(name));
+    let [a, b, c] = ids;
+    save_from_behind(desk, a, c);
+    save_from_behind(desk, b, c);
+    assert!(!desk.shell.quit());
+    assert!(desk.asks("a.txt") && desk.asks("b.txt") && desk.asks("舊版無法保留"));
+    // It has been seen now, so staying does not bring it back.
+    desk.shell.answer(1);
+    desk.rest();
+    save_from_behind(desk, a, c);
+    save_from_behind(desk, b, c);
+    desk.shell.close(vec![a, b], false);
+    desk.rest();
+    let told = desk.told();
+    assert!(told.contains("a.txt") && told.contains("b.txt"), "{told}");
+    assert!(desk.shell.quit());
+}
+
+fn closing_the_window_twice_forgets_no_message(desk: &Desk) {
+    for name in ["a.txt", "b.txt"] {
+        let id = desk.open(name);
+        desk.edit(id);
+    }
+    assert!(!desk.shell.quit());
+    let (first, second) = if desk.asks("a.txt") {
+        ("a.txt", "b.txt")
+    } else {
+        ("b.txt", "a.txt")
+    };
+    desk.shell.answer(SAVE);
+    desk.until(|desk| desk.asks(second));
+    assert!(!desk.shell.quit());
+    desk.shell.answer(DISCARD);
+    for _ in 0..2 {
+        assert!(!desk.shell.done.get() && desk.asks(first) && desk.asks("舊版無法保留"));
+        assert!(!desk.shell.quit());
+        // The other one has to be given up again.
+        assert!(desk.asks(second));
+        desk.shell.answer(DISCARD);
+    }
+    desk.shell.answer(0);
+    assert!(desk.shell.done.get());
+}
+
+fn a_message_survives_reading_the_file_again(desk: &Desk) {
+    let id = desk.open("a.txt");
+    desk.edit(id);
+    desk.shell.reload("big5".into());
+    desk.shell.answer(SAVE);
+    desk.until(|desk| !desk.ui.get_saving() && !desk.dirty(id));
+    desk.rest();
+    assert!(desk.told().contains("舊版無法保留"), "{}", desk.told());
+}
+
+fn a_file_from_the_command_line_opens_where_it_was(desk: &Desk) {
+    let path = desk.dir.join("a.txt");
+    fs::write(&path, "a line of text\n".repeat(200)).unwrap();
+    let entry = Entry {
+        path: path.clone(),
+        top: 111,
+        caret: (120, 3),
+        marks: vec![100],
+        ..Entry::default()
+    };
+    let store = Store {
+        config: desk.dir.join("config"),
+        data: desk.dir.join("other"),
+    };
+    let session = Session {
+        tabs: vec![entry],
+        ..Session::default()
+    };
+    store.save_session(&session).unwrap();
+    let again = Desk::start(desk.events, &desk.dir, "other", Some(&path));
+    again.until(|desk| desk.ui.get_ready());
+    again.rest();
+    let now = again.shell.state.borrow().session().tabs[0].clone();
+    assert_eq!((now.top, now.caret, now.marks), (111, (120, 3), vec![100]));
+    assert_eq!(again.ui.get_tabs().row_count(), 1);
+}
+
+fn a_change_behind_the_reader_is_not_written_over(desk: &Desk) {
+    for save in [false, true] {
+        let (other, id) = (desk.open("b.txt"), desk.open("a.txt"));
+        let path = desk.dir.join("a.txt");
+        desk.rest();
+        {
+            // The worker is busy until the reader is elsewhere.
+            let requests = desk.shell.requests(id).unwrap();
+            let mut req = requests.lock().unwrap();
+            fs::write(&path, "from outside\n").unwrap();
+            // Where files are watched, the change is known before the input runs.
+            std::thread::sleep(Duration::from_millis(200));
+            req.commands.push(Command::Insert("x".into()));
+            if save {
+                req.commands.push(Command::Save(Save::default()));
+            }
+            req.typed = req.revision + 1;
+            req.edited = Some(req.typed);
+            req.revision += 1;
+            req.hide();
+        }
+        if save {
+            desk.shell.with(id, |tab| tab.saving = true);
+        }
+        desk.shell.select(other);
+        let waits = |tab: &mut Tab| tab.saving || tab.request().edited.is_some();
+        desk.until(|desk| !desk.shell.with(id, waits).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "from outside\n");
+        desk.shell.select(id);
+        // The input is either refused or kept beside the change.
+        desk.until(|desk| {
+            let told = format!("{}{}", desk.told(), desk.ui.get_question());
+            told.contains("外部變更") || told.contains("由其他程式")
+        });
+        assert_eq!(fs::read_to_string(&path).unwrap(), "from outside\n");
+        while desk.ui.get_choices().row_count() > 0 {
+            desk.shell.answer(desk.ui.get_choices().row_count() - 1);
+        }
+        desk.shell.close(vec![id], false);
+    }
+}
+
 fn an_undone_edit_leaves_no_trace_behind(desk: &Desk) {
     let (other, id) = (desk.open("b.txt"), desk.open("a.txt"));
     desk.edit(id);
@@ -358,6 +521,11 @@ fn quitting_asks_about_a_file_that_is_deleted_meanwhile(desk: &Desk) {
     assert!(!desk.shell.done.get() && desk.asks("a.txt"));
     // Its content is only here, so it can be written again.
     desk.shell.answer(DISCARD);
+    if !desk.shell.done.get() {
+        // The page came in time to tell that the file is gone.
+        assert!(desk.asks("不在原處"));
+        desk.shell.answer(0);
+    }
     assert!(desk.shell.done.get());
 }
 
@@ -387,7 +555,16 @@ fn two_windows_do_not_undo_each_others_settings(desk: &Desk) {
     assert_eq!(desk.shell.exclude("*.one"), "");
     desk.shell.flush();
     assert_eq!(second.shell.exclude("*.two"), "");
-    for part in ["", "logs/*.txt", "a\\b", "c:"] {
+    for part in [
+        "",
+        "logs/*.txt",
+        "a\\b",
+        "c:",
+        "secret?.txt",
+        "a|b",
+        "<a>",
+        "a.",
+    ] {
         assert!(!second.shell.exclude(part).is_empty(), "{part}");
     }
     second.shell.flush();

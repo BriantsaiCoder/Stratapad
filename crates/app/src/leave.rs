@@ -159,6 +159,14 @@ impl Leave {
         self.ask(text, &[Choice::End, Choice::Stay], 0)
     }
 
+    /// The last messages may not be the last ones any more.
+    pub fn withdraw(&mut self) {
+        if self.choices.contains(&Choice::End) {
+            self.after = None;
+            self.choices.clear();
+        }
+    }
+
     pub fn answer(&mut self, choice: usize) -> Step {
         let Some(choice) = self.choices.get(choice).copied() else {
             return Step::Done;

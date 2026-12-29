@@ -712,6 +712,30 @@ mod tests {
     }
 
     #[test]
+    fn closed_benchmark_pipe_reports_failure_without_panic() {
+        use std::{io, process::Command};
+        const CHILD: &str = "STRATAPAD_PIPE_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            measure::reporter(true)("open", "sample".into());
+            assert!(measure::result().unwrap_err().contains("output"));
+            return;
+        }
+        let (reader, writer) = io::pipe().unwrap();
+        drop(reader);
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::closed_benchmark_pipe_reports_failure_without_panic",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .stderr(writer)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", out.status);
+    }
+
+    #[test]
     fn exit_deadline_covers_worker_join() {
         use std::{process::Command, thread, time::Duration};
         const CHILD: &str = "STRATAPAD_TIMEOUT_TEST_CHILD";

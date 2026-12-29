@@ -455,6 +455,9 @@ pub fn worker(
         let manual = revision != req.revision;
         revision = req.revision;
         let asked = std::mem::replace(&mut input, req.input) != req.input;
+        // Typed into the text that was read before, not into what is there now.
+        let typed = |c: &Command| c.edits() || matches!(c, Command::Save(_));
+        let typed = document.is_some() && commands.iter().any(typed);
         follow = req.follow && !req.hidden;
         listing = (req.listing && !req.hidden).then(|| req.cancel.clone());
         if listing.is_none() {
@@ -469,7 +472,7 @@ pub fn worker(
         }
         let started = received.max(req.sent);
         let read = || -> io::Result<Option<Frame>> {
-            let renew = follow || req.unseen || req.hidden;
+            let renew = follow || !typed && (req.unseen || req.hidden);
             if !ready(&mut document, timed, manual, renew)?
                 || req.hidden && document.is_none() && commands.is_empty()
                 || probe && document.is_some() && !manual
@@ -497,6 +500,7 @@ pub fn worker(
             let doc = document.as_mut().unwrap();
             doc.run(commands, follow)?;
             if req.hidden {
+                doc.put_away();
                 return Ok(None);
             }
             let (view, spot, paused) = (req.view, req.spot, req.paused);
@@ -523,6 +527,9 @@ pub fn worker(
             (Ok(Some(frame)), _) => frame.notice.take(),
             // Nor may there be a page at all.
             (_, Some(doc)) if ended.is_some() => doc.take_notice(),
+            (Err(e), _) if req.hidden && typed => {
+                Some(format!("最後的輸入沒有套用。{}", platform::read_error(e)))
+            }
             _ => None,
         };
         let mut settled = false;

@@ -78,14 +78,15 @@ struct Plan {
     quit: bool,
     /// What the reader gave up: the tabs, each with its last edit.
     given_up: Vec<(i32, u64)>,
-    /// What to tell before the window closes.
-    messages: Vec<String>,
+    /// The first tab asks whether to close the window after the last messages.
+    telling: bool,
 }
 
 type Change = Box<dyn Fn(&mut Settings) + Send>;
 
 enum Note {
-    Session(Session),
+    /// The newest session waits to be written.
+    Session,
     /// A change, and the settings that this window had before.
     Settings(Change, Settings),
     Flush(mpsc::Sender<()>),
@@ -116,8 +117,19 @@ struct State {
     settings: Settings,
     store: Option<Store>,
     notes: Option<mpsc::Sender<Note>>,
+    /// Only the newest one counts, however long the disk takes.
+    newest: Arc<Mutex<Option<Session>>>,
+    /// What tabs could not tell before they went away.
+    untold: Vec<String>,
     /// Whether this window writes the session.
     keeps: bool,
+}
+
+/// Take what the reader of this tab has not been told yet.
+fn untold(tab: &Tab) -> Option<String> {
+    let mut req = tab.request();
+    let notice = req.notice.take()?;
+    Some(format!("「{}」{notice}", req.name()))
 }
 
 impl State {
@@ -261,7 +273,12 @@ fn unwritable(e: &io::Error) -> String {
 }
 
 /// Write settings and sessions away from the window, in order.
-fn keeper(store: Store, lock: Option<fs::File>, window: slint::Weak<Pad>) -> mpsc::Sender<Note> {
+fn keeper(
+    store: Store,
+    lock: Option<fs::File>,
+    newest: Arc<Mutex<Option<Session>>>,
+    window: slint::Weak<Pad>,
+) -> mpsc::Sender<Note> {
     let (notes, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let _lock = lock;
@@ -270,10 +287,13 @@ fn keeper(store: Store, lock: Option<fs::File>, window: slint::Weak<Pad>) -> mps
         let mut changes: Vec<Change> = Vec::new();
         for note in rx {
             let result = match note {
-                Note::Session(session) if last.as_ref() == Some(&session) => Ok(()),
-                Note::Session(session) => {
-                    let result = store.save_session(&session);
-                    last = result.is_ok().then_some(session);
+                Note::Session => {
+                    let session = newest.lock().expect("session slot").take();
+                    if session.is_none() || session == last {
+                        continue;
+                    }
+                    let result = store.save_session(session.as_ref().expect("checked"));
+                    last = session.filter(|_| result.is_ok());
                     result
                 }
                 Note::Settings(change, before) => {
@@ -546,7 +566,12 @@ impl Shell {
     fn remember(&self) {
         let state = self.state.borrow();
         if state.keeps {
-            self.note(&state, Note::Session(state.session()));
+            let session = Some(state.session());
+            let before =
+                std::mem::replace(&mut *state.newest.lock().expect("session slot"), session);
+            if before.is_none() {
+                self.note(&state, Note::Session);
+            }
         }
     }
 
@@ -625,8 +650,9 @@ impl Shell {
                     ids: Vec::new(),
                     quit,
                     given_up: Vec::new(),
-                    messages: Vec::new(),
+                    telling: false,
                 });
+                state.tabs.iter_mut().for_each(|tab| tab.leave.withdraw());
                 false
             } else {
                 true
@@ -677,9 +703,12 @@ impl Shell {
                     plan.ids = state.tabs.iter().filter(open).map(|tab| tab.id).collect();
                 }
                 let mut messages = Vec::new();
-                if plan.ids.is_empty() && !plan.messages.is_empty() {
-                    messages = std::mem::take(&mut plan.messages);
-                    plan.ids.push(state.active);
+                if plan.quit && plan.ids.is_empty() && !state.tabs.is_empty() {
+                    let last: Vec<_> = state.tabs.iter().filter_map(untold).collect();
+                    state.untold.extend(last);
+                    messages.clone_from(&state.untold);
+                    plan.telling = !messages.is_empty();
+                    plan.ids.extend(plan.telling.then_some(state.active));
                 }
                 let next = (plan.ids.first().copied(), plan.quit, messages);
                 state.plan = Some(plan);
@@ -689,6 +718,8 @@ impl Shell {
                 self.state.borrow_mut().plan = None;
                 if quit {
                     self.finish();
+                } else {
+                    self.tell_rest();
                 }
                 return;
             };
@@ -703,6 +734,14 @@ impl Shell {
                 return;
             }
             self.settle(id);
+        }
+    }
+
+    /// Tell what closed tabs left behind.
+    fn tell_rest(&self) {
+        let untold = std::mem::take(&mut self.state.borrow_mut().untold);
+        if !untold.is_empty() {
+            self.tell(&untold.join("\n"));
         }
     }
 
@@ -734,6 +773,7 @@ impl Shell {
             let tab = state.tabs.remove(at);
             let entry = tab.request().entry();
             state.closed.extend(entry);
+            state.untold.extend(untold(&tab));
             stop_reads(&tab.requests, &tab.wake);
             state.closing.retain(|thread| !thread.is_finished());
             state.closing.push(tab.thread);
@@ -839,8 +879,18 @@ impl Shell {
         let id = self.active();
         let step = self.with(id, |tab| (tab.leave.answer(choice), tab.request().typed));
         let Some((step, typed)) = step else { return };
-        if let (Step::Go(After::Close), Some(plan)) = (&step, &mut self.state.borrow_mut().plan) {
-            plan.given_up.push((id, typed));
+        {
+            let mut state = self.state.borrow_mut();
+            let State { plan, untold, .. } = &mut *state;
+            if let Some(plan) = plan {
+                if step == Step::Go(After::Close) {
+                    plan.given_up.push((id, typed));
+                }
+                if plan.ids.first() == Some(&id) && std::mem::take(&mut plan.telling) {
+                    // The reader has seen them, and may stay all the same.
+                    untold.clear();
+                }
+            }
         }
         self.proceed(id, step);
     }
@@ -859,17 +909,11 @@ impl Shell {
                 let req = tab.request();
                 (req.name(), req.notice.clone())
             };
-            (tab.leave.saved(ended, why, &name, dirty), name, notice)
+            (tab.leave.saved(ended, why, &name, dirty), notice)
         });
-        let Some((step, name, notice)) = step else {
+        let Some((step, notice)) = step else {
             return;
         };
-        let message = notice.as_ref().map(|notice| format!("「{name}」{notice}"));
-        if let Some(plan) = &mut self.state.borrow_mut().plan
-            && plan.quit
-        {
-            plan.messages.extend(message.clone());
-        }
         if ended == Ended::Saved {
             let path = self.with(id, |tab| tab.request().entry()).flatten();
             if let Some(entry) = path {
@@ -882,11 +926,13 @@ impl Shell {
             self.list_versions();
         }
         self.refresh();
+        let reads = matches!(step, Step::Go(After::Reload(_)));
         self.proceed(id, step);
-        if self.with(id, |_| ()).is_none() {
-            // Only another tab can still show it.
-            message.into_iter().for_each(|message| self.tell(&message));
-        } else if id == self.active()
+        if reads {
+            // It is about the file, not about the document that is given up.
+            self.with(id, |tab| tab.request().notice.clone_from(&notice));
+        }
+        if id == self.active()
             && let Some(notice) = notice
         {
             // The page that brings it may be there already.
@@ -954,6 +1000,9 @@ impl Shell {
             self.refresh();
         }
         self.present();
+        if self.state.borrow().plan.is_none() {
+            self.tell_rest();
+        }
     }
 
     fn send(&self, id: i32, save: Save) {
@@ -1401,7 +1450,13 @@ impl Shell {
         ui.set_settings_folder(loaded.store.config.display().to_string().into());
         ui.set_data_folder(loaded.store.data.display().to_string().into());
         let keeps = loaded.lock.is_some();
-        let notes = keeper(loaded.store.clone(), loaded.lock, self.window.clone());
+        let newest = self.state.borrow().newest.clone();
+        let notes = keeper(
+            loaded.store.clone(),
+            loaded.lock,
+            newest,
+            self.window.clone(),
+        );
         let session = loaded.session;
         {
             let mut state = self.state.borrow_mut();
@@ -1431,8 +1486,7 @@ impl Shell {
         let mut before = Vec::new();
         for (i, entry) in entries.into_iter().enumerate() {
             if let Some(id) = self.find(&entry.path) {
-                // Opened just now, so only the bookmarks are missing.
-                self.submit_to(id, Action::Do(Command::Marks(entry.marks)));
+                self.go_back(id, entry);
                 continue;
             }
             let mut request = Request::initial(self.start);
@@ -1452,6 +1506,35 @@ impl Shell {
             && let Some((id, _)) = front
         {
             self.select(*id);
+        }
+    }
+
+    /// Bring a tab that was opened just now to where the last session ended.
+    fn go_back(&self, id: i32, entry: Entry) {
+        let marks = entry.marks.clone();
+        let untouched = self.with(id, |tab| {
+            let mut req = tab.request();
+            let start = (Spot::Line(1), 0, None);
+            let untouched = req.spot == start.0
+                && req.shown == start
+                && req.caret == (1, 0)
+                && req.marks.is_empty()
+                && req.encoding.is_none()
+                && req.commands.is_empty()
+                && !(req.follow || req.paused || req.unsaved() || tab.saving);
+            if untouched {
+                let (hidden, listing) = (req.hidden, req.listing);
+                req.hide();
+                req.resume(entry);
+                req.show();
+                (req.hidden, req.listing) = (hidden, listing);
+                let _ = tab.wake.try_send(());
+            }
+            untouched
+        });
+        if untouched == Some(false) {
+            // The reader is somewhere already, so only the bookmarks are missing.
+            self.submit_to(id, Action::Do(Command::Marks(marks)));
         }
     }
 
@@ -1489,13 +1572,20 @@ impl Shell {
             // Part of a path would never match anything.
             return "沒有加入。資料夾請用完整路徑，檔名規則不能含有 /、\\ 或 :。";
         }
-        let rule = rule.to_owned();
+        if rule.contains(['<', '>', '|', '?', '"']) || rule.ends_with('.') {
+            // Windows has no such names, so the rule would keep nothing out.
+            return "沒有加入。檔名不能含有 <、>、|、? 或引號，也不能以句點結尾。萬用字元只有 *。";
+        }
+        self.keep_out(rule.to_owned());
+        ""
+    }
+
+    fn keep_out(&self, rule: String) {
         self.change(move |settings| {
             if !settings.exclude.contains(&rule) {
                 settings.exclude.push(rule.clone());
             }
         });
-        ""
     }
 
     pub fn include(&self, at: usize) {
@@ -1512,7 +1602,7 @@ impl Shell {
             false => Some(path),
         });
         if let Some(path) = path {
-            self.exclude(&path.to_string_lossy());
+            self.keep_out(path.to_string_lossy().into_owned());
         }
     }
 

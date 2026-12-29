@@ -400,6 +400,11 @@ impl Document {
         Ok(Some(listed))
     }
 
+    /// Nobody waits for the rest of the page any more.
+    pub fn put_away(&mut self) {
+        self.partial = false;
+    }
+
     pub fn interval(&self, follow: bool) -> Duration {
         if self.job.is_some() || self.waiting || self.partial || self.saving.is_some() {
             Duration::from_millis(50)
@@ -1045,6 +1050,10 @@ impl Document {
             let left = view.left.min(page.columns.saturating_sub(view.width));
             if left == view.left {
                 self.partial = settled && page.cut;
+                if ended && !page.cut && !tail && lines.is_none() {
+                    // The page shows where the file ends.
+                    lines = Some(view.top - 1 + page.rows.len() as u64);
+                }
                 return Ok((page, lines));
             }
             view.left = left;
@@ -1752,6 +1761,23 @@ mod tests {
         doc.run(vec![Command::Insert("x".into())], false).unwrap();
         assert!(doc.dirty() && doc.path() == copy);
         assert_eq!(fs::read_to_string(old).unwrap(), "old\n");
+    }
+
+    #[test]
+    fn a_binary_file_has_no_bookmark_below_its_end() {
+        let path = std::env::temp_dir().join(format!("stratapad-short-{}.bin", std::process::id()));
+        fs::write(&path, "one\ntwo\0").unwrap();
+        let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+        let mut doc = Document::open(&path, None, tx).unwrap();
+        // The first page shows at once and the second one is complete.
+        for _ in 0..2 {
+            show(&mut doc, Spot::Line(1), false);
+        }
+        let marks = [2, 3, 21].map(|line| Command::Mark(Some(line), Some((1, 4))));
+        doc.run(marks.into(), false).unwrap();
+        assert_eq!(*doc.marks(), [2].into());
+        drop(doc);
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
