@@ -261,7 +261,7 @@ fn copy_rights(old: &Path, new: &Path) -> io::Result<()> {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
-    use crate::{Buffer, Edit, FileSource, Stamp};
+    use crate::{Buffer, Edit, Expected, FileSource, Stamp};
     use std::{fs, os::windows::fs::MetadataExt, os::windows::fs::OpenOptionsExt};
 
     #[test]
@@ -293,7 +293,7 @@ mod tests {
         // Another program keeps the file from being replaced.
         let reader = File::options().read(true).share_mode(1 | 2).open(&path);
         let snapshot = buffer.snapshot();
-        let refused = snapshot.save(&path, Some(&stamp), &cancel, &progress);
+        let refused = snapshot.save(&path, &Expected::Same(stamp.clone()), &cancel, &progress);
         assert!(refused.is_err());
         drop(reader);
         assert_eq!(fs::read(&path).unwrap(), b"one\n");
@@ -302,7 +302,7 @@ mod tests {
         for text in ["xone\n", "yxone\n", "zyxone\n"] {
             let snapshot = buffer.snapshot();
             stamp = snapshot
-                .save(&path, Some(&stamp), &cancel, &progress)
+                .save(&path, &Expected::Same(stamp.clone()), &cancel, &progress)
                 .unwrap()
                 .stamp;
             buffer.saved(&snapshot);
@@ -342,11 +342,13 @@ mod tests {
         let text = buffer.text(0..buffer.len(), &cancel).unwrap();
         assert_eq!(text, "one\nxtwo\n");
         let snapshot = buffer.snapshot();
-        let asked = snapshot.save(&path, Some(&stamp), &cancel, &progress);
+        let asked = snapshot.save(&path, &Expected::Same(stamp.clone()), &cancel, &progress);
         assert!(matches!(asked, Err(crate::SaveError::Changed)), "{asked:?}");
         let copy = dir.path().join("copy.txt");
         for target in [&copy, &path] {
-            snapshot.save(target, None, &cancel, &progress).unwrap();
+            snapshot
+                .save(target, &Expected::Any, &cancel, &progress)
+                .unwrap();
             assert_eq!(fs::read(target).unwrap(), b"one\nxtwo\n");
         }
         assert!(buffer.undo().is_some());
@@ -391,7 +393,7 @@ mod tests {
         let (cancel, progress) = Default::default();
         let snapshot = buffer.snapshot();
         snapshot
-            .save(&path, Some(&stamp), &cancel, &progress)
+            .save(&path, &Expected::Same(stamp.clone()), &cancel, &progress)
             .unwrap();
         assert_eq!(icacls(&path, &[]), private);
     }
@@ -419,7 +421,7 @@ mod tests {
         let stamp = Stamp::new(&path.metadata().unwrap());
         let (cancel, progress) = Default::default();
         let snapshot = buffer.snapshot();
-        let saved = snapshot.save(&path, Some(&stamp), &cancel, &progress);
+        let saved = snapshot.save(&path, &Expected::Same(stamp.clone()), &cancel, &progress);
         assert!(saved.is_ok(), "{saved:?}");
         assert_eq!(fs::read(&path).unwrap(), b"xone\n");
         assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);

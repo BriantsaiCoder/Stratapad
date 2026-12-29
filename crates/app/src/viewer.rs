@@ -98,7 +98,8 @@ use std::{
     time::{Duration, Instant},
 };
 use stratapad_core::{
-    Buffer, Eol, FileSource, Format, IndexJob, Page, SaveError, Saved, Snapshot, Stamp, Viewport,
+    Buffer, Eol, Expected, FileSource, Format, IndexJob, Page, SaveError, Saved, Snapshot, Stamp,
+    Viewport,
 };
 
 /// A save on its own thread, so that editing goes on.
@@ -445,11 +446,6 @@ impl Document {
             self.ended = Some((Ended::Failed, format!("{why}，目前無法儲存。")));
             return;
         };
-        // A name that was free when it was picked may be taken by now.
-        if !save.overwrite && save.path.as_ref().is_some_and(|path| path.exists()) {
-            self.ended = Some((Ended::Changed, String::new()));
-            return;
-        }
         let path = save.path.clone().unwrap_or_else(|| self.path.clone());
         let before = buffer.format;
         if save.utf8 {
@@ -457,15 +453,19 @@ impl Document {
         }
         let size = buffer.len();
         let snapshot = Arc::new(buffer.snapshot());
-        let asked = save.path.is_some() || save.overwrite;
-        let expected = (!asked).then(|| self.stamp.clone());
+        let expected = match (save.overwrite, &save.path) {
+            (true, _) => Expected::Any,
+            // A name that was free when it was picked may be taken by now.
+            (false, Some(_)) => Expected::Free,
+            (false, None) => Expected::Same(self.stamp.clone()),
+        };
         let (cancel, progress) = <(Arc<AtomicBool>, Arc<AtomicU64>)>::default();
         let thread = std::thread::spawn({
             let (snapshot, path) = (snapshot.clone(), path.clone());
             let (cancel, progress) = (cancel.clone(), progress.clone());
             let wake = self.wake.clone();
             move || {
-                let result = snapshot.save(&path, expected.as_ref(), &cancel, &progress);
+                let result = snapshot.save(&path, &expected, &cancel, &progress);
                 let _ = wake.try_send(());
                 result
             }

@@ -17,7 +17,7 @@ mod page;
 mod save;
 pub use buffer::{Buffer, Edit, Row};
 pub use page::{Page, Viewport};
-pub use save::{Format, SaveError, Saved, Snapshot, Stamp};
+pub use save::{Expected, Format, SaveError, Saved, Snapshot, Stamp};
 
 const SAMPLE: usize = 64 * 1024;
 

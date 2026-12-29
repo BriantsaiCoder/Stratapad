@@ -1,6 +1,6 @@
 use super::file_error;
 use std::{io, path::Path, time::Instant};
-use stratapad_core::{Buffer, Edit, FileSource};
+use stratapad_core::{Buffer, Edit, Expected, FileSource};
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -106,7 +106,12 @@ pub fn save(path: &Path, mut out: impl io::Write) -> io::Result<()> {
             let start = Instant::now();
             let stamp = buffer
                 .snapshot()
-                .save(&copy, None, &Default::default(), &Default::default())
+                .save(
+                    &copy,
+                    &Expected::Any,
+                    &Default::default(),
+                    &Default::default(),
+                )
                 .map_err(|e| file_error("save", &copy, io::Error::other(e)))?
                 .stamp;
             let elapsed = start.elapsed().as_secs_f64() * 1000.;

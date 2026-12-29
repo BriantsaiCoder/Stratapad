@@ -167,6 +167,6 @@ mod tests {
 
 mod document;
 pub use document::{
-    Buffer, Drive, Edit, Eol, FileSource, Format, IndexJob, LineIndex, Page, Row, SaveError, Saved,
-    Snapshot, Stamp, Viewport,
+    Buffer, Drive, Edit, Eol, Expected, FileSource, Format, IndexJob, LineIndex, Page, Row,
+    SaveError, Saved, Snapshot, Stamp, Viewport,
 };

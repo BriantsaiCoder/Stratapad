@@ -45,6 +45,17 @@ impl Stamp {
     }
 }
 
+/// What a save may find under its name. Anything else stops it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Expected {
+    /// The version that was read or saved last.
+    Same(Stamp),
+    /// No file.
+    Free,
+    /// Any file or none, because the caller agreed to replace it.
+    Any,
+}
+
 /// A save that succeeded.
 #[derive(Debug)]
 pub struct Saved {
@@ -102,22 +113,29 @@ fn retire(backup: &Path, expected: Option<&Stamp>) -> bool {
 }
 
 impl Snapshot {
-    /// Without `expected` the caller agreed to replace whatever is there.
     /// On an error the file at `path` still has its former content, except
     /// for `SaveError::Moved`.
     pub fn save(
         &self,
         path: &Path,
-        expected: Option<&Stamp>,
+        expected: &Expected,
         cancel: &AtomicBool,
         progress: &AtomicU64,
     ) -> Result<Saved, SaveError> {
+        let known = match expected {
+            Expected::Same(stamp) => Some(stamp),
+            Expected::Free | Expected::Any => None,
+        };
         // Replace the file that a link names, not the link.
         let path = match path.canonicalize() {
             Ok(path) => path,
-            Err(e) if e.kind() == io::ErrorKind::NotFound && expected.is_none() => {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && known.is_none() => {
+                let mut path = std::path::absolute(path)?;
+                // A link without its file still says where the file belongs.
+                while let Ok(next) = path.read_link() {
+                    path = path.parent().unwrap_or(Path::new("")).join(next);
+                }
                 // Only the full form of a folder may be long on Windows.
-                let path = std::path::absolute(path)?;
                 match (path.parent().map(Path::canonicalize), path.file_name()) {
                     (Some(Ok(parent)), Some(name)) => parent.join(name),
                     _ => path,
@@ -130,7 +148,7 @@ impl Snapshot {
             }
             Err(e) => return Err(e.into()),
         };
-        let check = || match (expected, path.metadata()) {
+        let check = || match (known, path.metadata()) {
             (Some(stamp), Ok(meta)) if *stamp != Stamp::new(&meta) => Err(SaveError::Changed),
             (Some(_), Err(e)) if e.kind() == io::ErrorKind::NotFound => Err(SaveError::Changed),
             (Some(_), Err(e)) => Err(e.into()),
@@ -139,6 +157,9 @@ impl Snapshot {
         check()?;
         let parent = path.parent().unwrap_or(Path::new(""));
         let old = path.try_exists()?.then_some(path.as_path());
+        if old.is_some() && *expected == Expected::Free {
+            return Err(SaveError::Changed);
+        }
         let mut file = draft(parent, old)?;
         // Find out about a full disk before writing.
         file.as_file()
@@ -176,7 +197,7 @@ impl Snapshot {
             let done = replace(&path, &new, &backup);
             stamp = look();
             if done.is_ok() {
-                foreign = !retire(&backup, expected);
+                foreign = !retire(&backup, known);
             }
             left = backup.try_exists().unwrap_or(false).then_some(backup);
             match (done, left.clone()) {
@@ -186,7 +207,7 @@ impl Snapshot {
         } else {
             file.persist_noclobber(&path)
                 .map_err(|e| match e.error.kind() {
-                    // The name was free when the caller chose it.
+                    // The name was free a moment ago.
                     io::ErrorKind::AlreadyExists => SaveError::Changed,
                     _ => e.error.into(),
                 })?;
@@ -419,7 +440,10 @@ fn encode<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Expected::{Any, Free, Same},
+        *,
+    };
     use crate::document::{Buffer, Edit, tests::sample};
     use proptest::{
         collection::vec,
@@ -481,7 +505,7 @@ mod tests {
             fs::create_dir_all(&dir).unwrap();
             let (cancel, progress) = go();
             let copy = dir.join("copy.txt");
-            let saved = buffer.snapshot().save(&copy, None, &cancel, &progress);
+            let saved = buffer.snapshot().save(&copy, &Free, &cancel, &progress);
             assert!(saved.is_ok(), "{:?}", saved.err());
             assert_eq!(fs::read(&copy).unwrap(), b"text");
             assert_eq!(leftovers(&copy), 0);
@@ -517,7 +541,7 @@ mod tests {
                 assert!(buffer.dirty());
                 let snapshot = buffer.snapshot();
                 let (cancel, progress) = go();
-                let saved = snapshot.save(path, Some(&stamp), &cancel, &progress);
+                let saved = snapshot.save(path, &Same(stamp.clone()), &cancel, &progress);
                 let Saved {
                     stamp,
                     left,
@@ -532,7 +556,9 @@ mod tests {
                 assert!(buffer.undo().is_some() && buffer.dirty());
                 let progress = AtomicU64::new(0);
                 let again = buffer.snapshot();
-                again.save(path, Some(&stamp), &cancel, &progress).unwrap();
+                again
+                    .save(path, &Same(stamp.clone()), &cancel, &progress)
+                    .unwrap();
                 assert_eq!(fs::read(path).unwrap(), data, "{label}");
             });
         }
@@ -552,17 +578,21 @@ mod tests {
                 );
             }
             let stop = AtomicBool::new(true);
-            assert!(snapshot.save(path, Some(&stamp), &stop, &progress).is_err());
+            assert!(
+                snapshot
+                    .save(path, &Same(stamp.clone()), &stop, &progress)
+                    .is_err()
+            );
             assert_eq!(fs::read(path).unwrap(), b"one\ntwo\n");
             // Another program replaced the file, or took it away.
             let theirs = path.with_file_name("theirs");
             fs::write(&theirs, b"theirs").unwrap();
             fs::rename(theirs, path).unwrap();
-            let changed = snapshot.save(path, Some(&stamp), &cancel, &progress);
+            let changed = snapshot.save(path, &Same(stamp.clone()), &cancel, &progress);
             assert!(matches!(changed, Err(SaveError::Changed)));
             assert_eq!(fs::read(path).unwrap(), b"theirs");
             fs::remove_file(path).unwrap();
-            let gone = snapshot.save(path, Some(&stamp), &cancel, &progress);
+            let gone = snapshot.save(path, &Same(stamp.clone()), &cancel, &progress);
             assert!(matches!(gone, Err(SaveError::Changed)) && !path.exists());
             assert!(buffer.dirty());
         });
@@ -593,7 +623,8 @@ mod tests {
             let theirs = path.with_file_name("theirs");
             fs::write(&theirs, b"theirs").unwrap();
             let saved = std::thread::scope(|scope| {
-                let save = scope.spawn(|| snapshot.save(path, Some(&stamp), &cancel, &progress));
+                let save =
+                    scope.spawn(|| snapshot.save(path, &Same(stamp.clone()), &cancel, &progress));
                 while progress.load(Ordering::Relaxed) == 0 && !save.is_finished() {
                     std::thread::yield_now();
                 }
@@ -615,7 +646,7 @@ mod tests {
             let (cancel, progress) = go();
             let new = path.with_file_name("new");
             let saved = std::thread::scope(|scope| {
-                let save = scope.spawn(|| snapshot.save(&new, None, &cancel, &progress));
+                let save = scope.spawn(|| snapshot.save(&new, &Free, &cancel, &progress));
                 while progress.load(Ordering::Relaxed) == 0 && !save.is_finished() {
                     std::thread::yield_now();
                 }
@@ -625,6 +656,29 @@ mod tests {
             // Nobody was asked about this file, so trying again must not replace it.
             assert!(matches!(saved, Err(SaveError::Changed)), "{saved:?}");
             assert_eq!(fs::read(&new).unwrap(), b"theirs");
+        });
+    }
+
+    #[test]
+    #[cfg_attr(windows, ignore = "creating a link needs a special right")]
+    fn a_link_without_its_file_leads_to_the_saved_one() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_file as symlink;
+        alone(b"one", |path| {
+            let folder = path.with_file_name("folder");
+            fs::create_dir(&folder).unwrap();
+            let link = folder.join("link");
+            symlink(Path::new("..").join(path.file_name().unwrap()), &link).unwrap();
+            let (mut buffer, _) = open(&link, "UTF-8");
+            insert(&mut buffer, 0, "new ");
+            fs::remove_file(path).unwrap();
+            let (cancel, progress) = go();
+            let saved = buffer.snapshot().save(&link, &Any, &cancel, &progress);
+            assert!(saved.is_ok(), "{saved:?}");
+            assert!(link.is_symlink());
+            assert_eq!(fs::read(path).unwrap(), b"new one");
         });
     }
 
@@ -683,7 +737,7 @@ mod tests {
                 let (cancel, progress) = go();
                 let saved = buffer
                     .snapshot()
-                    .save(path, Some(&stamp), &cancel, &progress);
+                    .save(path, &Same(stamp.clone()), &cancel, &progress);
                 if fine {
                     saved.unwrap();
                     let (again, _) = open(path, label);
@@ -713,7 +767,7 @@ mod tests {
                 let (cancel, progress) = go();
                 let error = buffer
                     .snapshot()
-                    .save(path, Some(&stamp), &cancel, &progress);
+                    .save(path, &Same(stamp.clone()), &cancel, &progress);
                 let Err(SaveError::Unencodable {
                     line, character: c, ..
                 }) = error
@@ -728,7 +782,7 @@ mod tests {
                 };
                 buffer
                     .snapshot()
-                    .save(path, Some(&stamp), &cancel, &progress)
+                    .save(path, &Same(stamp.clone()), &cancel, &progress)
                     .unwrap();
                 let want = format!("{data}a\r\nb{character}");
                 assert_eq!(fs::read_to_string(path).unwrap(), want, "{label}");
@@ -747,7 +801,7 @@ mod tests {
             let (cancel, progress) = go();
             let error = buffer
                 .snapshot()
-                .save(path, Some(&stamp), &cancel, &progress);
+                .save(path, &Same(stamp.clone()), &cancel, &progress);
             assert!(matches!(error, Err(SaveError::Damaged { .. })), "{error:?}");
             assert_eq!(fs::read(path).unwrap(), b"ok\n\xa4\xa4\xff\n");
         });
@@ -763,11 +817,16 @@ mod tests {
             for _ in 0..2 {
                 buffer
                     .snapshot()
-                    .save(&other, None, &cancel, &progress)
+                    .save(&other, &Any, &cancel, &progress)
                     .unwrap();
                 assert_eq!(fs::read(&other).unwrap(), b"new one\n");
             }
             assert_eq!(fs::read(path).unwrap(), b"one\n");
+            // Another program may take the name before the save looks at it.
+            fs::write(&other, "theirs").unwrap();
+            let taken = buffer.snapshot().save(&other, &Free, &cancel, &progress);
+            assert!(matches!(taken, Err(SaveError::Changed)), "{taken:?}");
+            assert_eq!(fs::read(&other).unwrap(), b"theirs");
         });
     }
 
@@ -791,7 +850,7 @@ mod tests {
             let (cancel, progress) = go();
             buffer
                 .snapshot()
-                .save(path, Some(&stamp), &cancel, &progress)
+                .save(path, &Same(stamp.clone()), &cancel, &progress)
                 .unwrap();
             assert_eq!(mode(path), 0o600);
         });
@@ -806,7 +865,7 @@ mod tests {
             insert(&mut buffer, 0, "2");
             let (cancel, progress) = go();
             snapshot
-                .save(path, Some(&stamp), &cancel, &progress)
+                .save(path, &Same(stamp.clone()), &cancel, &progress)
                 .unwrap();
             assert_eq!(fs::read(path).unwrap(), b"1one\ntwo\n");
             buffer.saved(&snapshot);
@@ -862,7 +921,7 @@ mod tests {
                 let copy = path.with_file_name("plain");
                 fs::write(&copy, &plain).unwrap();
                 let same = all(&open(&copy, label).0) == shown;
-                match snapshot.save(path, Some(&stamp), &cancel, &progress) {
+                match snapshot.save(path, &Same(stamp.clone()), &cancel, &progress) {
                     Ok(_) => assert!(same && fs::read(path).unwrap() == plain, "{plain:x?} {shown:?}"),
                     Err(SaveError::Joined { .. }) => assert!(!same, "{plain:x?} {shown:?}"),
                     Err(e) => panic!("{e:?}"),
