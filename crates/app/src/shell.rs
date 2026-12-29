@@ -690,6 +690,8 @@ impl Shell {
             let (next, quit, messages) = {
                 let mut state = self.state.borrow_mut();
                 let Some(mut plan) = state.plan.take() else {
+                    drop(state);
+                    self.tell_rest();
                     return;
                 };
                 plan.ids.retain(|id| state.tab(*id).is_some());

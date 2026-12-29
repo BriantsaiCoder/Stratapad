@@ -292,7 +292,7 @@ impl Request {
     /// Show a message at once. A page on its way would wipe it, so that has to
     /// bring it again.
     pub fn say(&mut self, ui: &Pad, message: &str) {
-        if self.fresh || self.answered != self.input {
+        if self.answered != self.input {
             self.tell(message);
         }
         say(ui, message);

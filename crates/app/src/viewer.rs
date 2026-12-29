@@ -939,11 +939,16 @@ impl Document {
         if let Some(left) = &saved.left {
             self.tell(&leftover(left, saved.foreign));
         }
-        let again = if self.chosen {
+        let mut again = if self.chosen {
             Self::open(&self.path, Some(self.encoding()), self.wake.clone())
         } else {
             Self::open_like(&self.path, self.encoding(), self.wake.clone())
         };
+        if matches!(&again, Err(e) if e.kind() == io::ErrorKind::InvalidInput) {
+            // The version says itself that it is written in another one.
+            self.chosen = false;
+            again = Self::open(&self.path, None, self.wake.clone());
+        }
         if let Err(e) = again.map(|copy| self.start_over(copy)) {
             // The text here is the former one, so saving it has to ask.
             self.conflict = true;
@@ -1729,6 +1734,14 @@ mod tests {
             doc.run(vec![Command::Restore(old)], false).unwrap();
             assert_eq!(wait(&mut doc).0, Ended::Saved);
             assert_eq!(doc.encoding(), chosen.unwrap_or("Big5"));
+            // A version that says what it is written in is read that way.
+            let marked = dir.path().join("marked");
+            fs::write(&marked, "\u{feff}這是測試\n").unwrap();
+            doc.run(vec![Command::Restore(marked)], false).unwrap();
+            assert_eq!(wait(&mut doc).0, Ended::Saved);
+            assert_eq!(doc.encoding(), "UTF-8");
+            assert!(!doc.conflict && !doc.chosen);
+            fs::write(&path, text).unwrap();
         }
     }
 

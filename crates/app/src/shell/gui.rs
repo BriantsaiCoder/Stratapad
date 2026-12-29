@@ -152,7 +152,7 @@ const DISCARD: usize = 1;
 fn windows() {
     let (tx, events) = mpsc::channel();
     slint::platform::set_platform(Box::new(Screen(tx))).unwrap();
-    let scenes: [(&str, Scene); 23] = [
+    let scenes: [(&str, Scene); 24] = [
         ("messages stay", messages_stay_until_the_reader_goes_on),
         ("undo", undoing_everything_is_no_unsaved_change),
         ("quit", quitting_asks_about_what_was_typed_meanwhile),
@@ -188,6 +188,7 @@ fn windows() {
         ("list", the_list_of_bookmarks_comes_back_with_its_tab),
         ("composing", a_question_waits_while_text_is_composed),
         ("stay", staying_leaves_no_question_behind),
+        ("blocked: stay", staying_does_not_hold_back_a_message),
     ];
     let mut failed = Vec::new();
     for (name, scene) in scenes {
@@ -234,6 +235,16 @@ fn messages_stay_until_the_reader_goes_on(desk: &Desk) {
     desk.ui.set_read_error(SharedString::default());
     desk.rest();
     assert_eq!(desk.told(), "");
+    // Without a page to come, one that was seen is told only once.
+    desk.shell.tell("seen");
+    desk.rest();
+    assert_eq!(desk.told(), "seen");
+    desk.shell.submit(Action::Move(1));
+    desk.until(|desk| !desk.told().contains("seen"));
+    desk.rest();
+    assert!(!desk.told().contains("seen"), "{}", desk.told());
+    desk.shell.tell("seen");
+    assert!(desk.shell.quit(), "{}", desk.ui.get_question());
 }
 
 fn undoing_everything_is_no_unsaved_change(desk: &Desk) {
@@ -615,6 +626,21 @@ fn staying_leaves_no_question_behind(desk: &Desk) {
     desk.rest();
     assert_eq!(desk.ui.get_choices().row_count(), 0);
     assert!(desk.dirty(a) && desk.dirty(b));
+}
+
+fn staying_does_not_hold_back_a_message(desk: &Desk) {
+    let [a, b] = ["a.txt", "b.txt"].map(|name| desk.open(name));
+    desk.edit(a);
+    desk.edit(b);
+    desk.until(|desk| desk.dirty(a) && desk.dirty(b));
+    desk.shell.close(vec![a], false);
+    desk.shell.answer(SAVE);
+    desk.shell.close(vec![b], false);
+    assert!(desk.asks("b.txt"));
+    desk.shell.answer(2);
+    desk.until(|desk| desk.ui.get_tabs().row_count() == 1);
+    desk.rest();
+    assert!(desk.told().contains("舊版無法保留"), "{}", desk.told());
 }
 
 fn an_undone_edit_leaves_no_trace_behind(desk: &Desk) {
