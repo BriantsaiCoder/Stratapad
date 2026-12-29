@@ -1179,11 +1179,12 @@ fn replace(
         let e = io::Error::other("the current content cannot be kept");
         Err((SaveError::Io(e), why.into()))
     };
-    if let Some(text) = &unsaved {
-        protect(shelf.keep_text(path, text))?;
-    }
+    // The unsaved text is newer than the file, and the list goes by this order.
     if expected != Expected::Free {
         protect(shelf.keep(path))?;
+    }
+    if let Some(text) = &unsaved {
+        protect(shelf.keep_text(path, text))?;
     }
     let result = Snapshot::of(&source).save(path, &expected, cancel, progress);
     result.map_err(|e| {
@@ -1419,7 +1420,8 @@ mod tests {
         let versions = history.versions(&path).unwrap();
         let text = |v: &stratapad_session::Version| fs::read_to_string(&v.file).unwrap();
         let texts: Vec<_> = versions.iter().map(text).collect();
-        assert_eq!(texts, ["new\r\n", "unsaved new\r\n"]);
+        assert_eq!(texts, ["unsaved new\r\n", "new\r\n"]);
+        assert!(versions[0].written >= versions[1].written);
     }
 
     #[test]
