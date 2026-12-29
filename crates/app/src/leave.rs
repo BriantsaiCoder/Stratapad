@@ -21,7 +21,7 @@ pub enum Ended {
     Changed,
     /// The encoding lacks a character.
     Unencodable,
-    /// The file has bytes that UTF-8 cannot take over.
+    /// The document has bytes that no save could keep as they are shown.
     Damaged,
     Failed,
 }
@@ -179,7 +179,7 @@ impl Leave {
             },
             Ended::Changed => {
                 let text = format!(
-                    "「{name}」已由其他程式變更或移除，所以沒有儲存。\n覆寫會失去那些變更。你的修改仍保留在這裡。"
+                    "「{name}」已由其他程式變更或移除，所以沒有儲存。\n覆寫會失去那些變更。這裡的內容仍然保留。"
                 );
                 self.ask(text, &[SaveAs, Overwrite, Stay], 2)
             }
@@ -192,7 +192,12 @@ impl Leave {
                 self.ask(text, &[Stay], 0)
             }
             Ended::Failed => {
-                let text = format!("無法儲存「{name}」。{why}\n你的修改仍保留在這裡。");
+                let kept = if dirty {
+                    "\n你的修改仍保留在這裡。"
+                } else {
+                    ""
+                };
+                let text = format!("無法儲存「{name}」。{why}{kept}");
                 self.ask(text, &[Retry, SaveAs, Stay], 0)
             }
         }
@@ -259,6 +264,8 @@ mod tests {
             ..copy.clone()
         };
         leave.sending(&copy);
+        leave.saved(Ended::Failed, "", "a", false);
+        assert!(!leave.question.contains("修改"), "there are none");
         leave.saved(Ended::Failed, "", "a", true);
         assert!(leave.question.contains("copy.txt"));
         assert_eq!(leave.answer(0), Step::Save(copy.clone()));
@@ -267,6 +274,8 @@ mod tests {
         leave.sending(&utf8);
         leave.saved(Ended::Changed, "", "a", true);
         assert_eq!(leave.answer(1), Step::Save(utf8.clone()));
+        leave.saved(Ended::Failed, "", "a", false);
+        assert!(!leave.question.contains("修改"), "there are none");
         leave.saved(Ended::Failed, "", "a", true);
         assert_eq!(leave.answer(1), Step::SaveAs { utf8: true });
         // Another save starts over.

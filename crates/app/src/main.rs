@@ -600,6 +600,7 @@ fn display(ui: &Pad, req: &Request, frame: Frame) {
     ui.set_fraction(frame.fraction);
     ui.set_ready(frame.ready);
     ui.set_editable(frame.locked.is_none());
+    ui.set_conflict(frame.conflict);
     let extent = frame.page.columns.saturating_sub(req.view.width);
     ui.set_horizontal(extent > 0);
     ui.set_across(frame.left as f32 / extent.max(1) as f32);
@@ -979,7 +980,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             Action::Pause => {
                 req.paused = !req.paused;
-                if !req.paused {
+                // Reading the file again would drop what was typed meanwhile.
+                if !req.paused && req.edited.is_none() && !ui.get_dirty() {
                     req.generation += 1;
                 }
             }
@@ -1150,10 +1152,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let Some(ui) = weak.upgrade() else { return };
         let ended = Ended::from_code(code);
         ui.set_saving(false);
-        if ended == Ended::Saved {
-            // It may still warn about a conflict that is settled now.
-            ui.set_read_error(SharedString::default());
-        }
+        // It may still speak of a save that runs or a conflict that is settled.
+        ui.set_read_error(SharedString::default());
         let step = state
             .borrow_mut()
             .saved(ended, &why, &ui.get_label(), dirty);

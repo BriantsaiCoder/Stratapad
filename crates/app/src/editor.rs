@@ -121,6 +121,15 @@ impl Caret {
         Ok(())
     }
 
+    /// Typed and pasted line endings follow the document.
+    fn endings(&self, buffer: &Buffer, text: &str) -> io::Result<String> {
+        if !text.contains(['\r', '\n']) {
+            return Ok(text.to_owned());
+        }
+        let beside = buffer.beside(&self.range())?;
+        Ok(with_endings(text, buffer.index.eol, beside))
+    }
+
     /// Put the caret at a line and column again, as close as the text allows.
     pub fn place(&mut self, buffer: &mut Buffer, (line, column): (u64, usize)) -> io::Result<()> {
         let at = buffer.at(line.clamp(1, buffer.lines()), column)?;
@@ -153,7 +162,7 @@ impl Caret {
     ) -> io::Result<Option<&'static str>> {
         match command {
             Command::Insert(text) => {
-                let text = with_endings(&text, buffer.index.eol);
+                let text = self.endings(buffer, &text)?;
                 self.replace(buffer, &text, Edit::Type)?;
             }
             Command::Copy(window) => return self.copy(buffer, window),
@@ -165,7 +174,7 @@ impl Caret {
             }
             Command::Paste(window) => match platform::paste(window) {
                 Ok(Some(text)) => {
-                    let text = with_endings(&text, buffer.index.eol);
+                    let text = self.endings(buffer, &text)?;
                     self.replace(buffer, &text, Edit::Other)?;
                 }
                 Ok(None) => return Ok(Some("剪貼簿沒有文字內容。")),
@@ -329,18 +338,23 @@ impl Caret {
     }
 }
 
-/// Typed and pasted line endings follow the document.
-fn with_endings(text: &str, eol: Option<Eol>) -> String {
-    if !text.contains(['\r', '\n']) {
-        return text.to_owned();
-    }
+/// Next to a lone CR or LF a line ending is written in full, or both would
+/// count as one.
+fn with_endings(text: &str, eol: Option<Eol>, (cr, lf): (bool, bool)) -> String {
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
-    match eol {
+    let mut text = match eol {
         Some(Eol::Lf) => text,
         Some(Eol::CrLf) => text.replace('\n', "\r\n"),
         Some(Eol::Cr) => text.replace('\n', "\r"),
         None => text.replace('\n', platform::newline()),
+    };
+    if cr && text.starts_with('\n') {
+        text.insert(0, '\r');
     }
+    if lf && text.ends_with('\r') {
+        text.push('\n');
+    }
+    text
 }
 
 /// Text that an input method has not committed yet, shown at the caret. The
@@ -552,8 +566,14 @@ mod tests {
     #[test]
     fn pasted_endings_follow_the_document() {
         let text = "a\r\nb\rc\n";
-        assert_eq!(with_endings(text, Some(Eol::Lf)), "a\nb\nc\n");
-        assert_eq!(with_endings(text, Some(Eol::CrLf)), "a\r\nb\r\nc\r\n");
-        assert_eq!(with_endings("中", Some(Eol::Cr)), "中");
+        let alone = (false, false);
+        assert_eq!(with_endings(text, Some(Eol::Lf), alone), "a\nb\nc\n");
+        assert_eq!(
+            with_endings(text, Some(Eol::CrLf), alone),
+            "a\r\nb\r\nc\r\n"
+        );
+        assert_eq!(with_endings("中", Some(Eol::Cr), (true, true)), "中");
+        assert_eq!(with_endings("\n", Some(Eol::Lf), (true, true)), "\r\n");
+        assert_eq!(with_endings("\n", Some(Eol::Cr), (true, true)), "\r\n");
     }
 }

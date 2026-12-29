@@ -263,12 +263,16 @@ impl Document {
                 .path
                 .metadata()
                 .is_ok_and(|meta| Stamp::new(&meta) == self.stamp);
-        // Undoing everything meanwhile must not throw away what can be redone.
-        let undone = self.conflict && self.index.as_ref().is_some_and(Buffer::can_redo);
-        if self.dirty() || undone {
+        // The lock of an edited document keeps its text readable, whatever
+        // happens to the file. It may be the only copy, or have a redo.
+        if self.index.as_ref().is_some_and(Buffer::locks) {
             if differs && !self.conflict {
-                self.notice =
-                    Some("檔案已在外部變更。未存修改仍保留，儲存時會先詢問是否覆寫。".into());
+                let kept = if self.dirty() {
+                    "檔案已在外部變更。未存修改仍保留，儲存時會先詢問是否覆寫。"
+                } else {
+                    "檔案已在外部變更或移除，這裡仍是先前的內容。可重新載入，或儲存後選擇覆寫。"
+                };
+                self.notice = Some(kept.into());
             }
             if check || replaced {
                 self.conflict = differs;
@@ -276,7 +280,7 @@ impl Document {
             return false;
         }
         // Replacing the file is also how a save ends.
-        if differs || self.conflict || replaced && !self.detached {
+        if differs || replaced && !self.detached {
             self.stale = true;
             self.job = None;
             self.waiting = false;
@@ -834,6 +838,12 @@ fn trouble(error: &SaveError, cancelled: bool) -> (Ended, String) {
             Ended::Damaged,
             format!("第 {line} 行有無法以 {encoding} 解讀的資料，轉換編碼會遺失內容。"),
         ),
+        SaveError::Joined { line } => (
+            Ended::Damaged,
+            format!(
+                "第 {line} 行有不完整的字元（顯示為 �），儲存後會和後面的文字合成別的字。請先刪除它再儲存。"
+            ),
+        ),
         SaveError::Io(e) => (Ended::Failed, platform::save_error(e).into()),
     }
 }
@@ -1364,7 +1374,7 @@ mod tests {
         std::fs::write(&path, "ignored").unwrap();
         assert!(!doc.changed(true));
         std::fs::write(&copy, "again").unwrap();
-        assert!(doc.changed(true));
+        assert!(!doc.changed(true) && frame(&mut doc).conflict);
 
         doc.run(vec![Command::Allow(false), insert("D")], false)
             .unwrap();
@@ -1431,6 +1441,51 @@ mod tests {
             assert!(doc.dirty() && !doc.changed(true));
             assert_eq!(page(doc, 1, false).page.rows, ["Aone"]);
         });
+    }
+
+    #[test]
+    fn a_document_that_was_edited_outlives_its_file() {
+        // Undone first, changed by another program afterwards.
+        scratch("undone-first", "one", |path, doc| {
+            doc.run(vec![insert("A"), Command::Undo], false).unwrap();
+            std::fs::write(path.with_file_name("new"), "outside").unwrap();
+            std::fs::rename(path.with_file_name("new"), path).unwrap();
+            assert!(!doc.changed(true));
+            let shown = page(doc, 1, false);
+            assert!(shown.conflict && shown.notice.unwrap().contains("重新載入"));
+            doc.run(vec![Command::Redo], false).unwrap();
+            assert_eq!(page(doc, 1, false).page.rows, ["Aone"]);
+        });
+        // Saved, then removed by another program.
+        scratch("removed", "one", |path, doc| {
+            doc.run(vec![insert("A")], false).unwrap();
+            assert_eq!(save(doc, None), Ended::Saved);
+            std::fs::remove_file(path).unwrap();
+            assert!(!doc.dirty() && !doc.changed(true));
+            assert_eq!(save(doc, None), Ended::Changed);
+            assert_eq!(save(doc, Some(path.into())), Ended::Saved);
+            assert_eq!(std::fs::read(path).unwrap(), b"Aone");
+            assert!(!doc.changed(true) && !page(doc, 1, false).conflict);
+        });
+    }
+
+    #[test]
+    fn a_new_row_next_to_a_lone_ending_stays_a_row() {
+        // A progress line in an LF file, and an LF in a CR file.
+        for (text, column, rows) in [("10%\r100%\ndone\n", 0, 5), ("a\rb\nc\rd\r", 1, 6)] {
+            scratch("ending", text, |_, doc| {
+                page(doc, 1, false);
+                let end = Command::Point {
+                    line: 2,
+                    column,
+                    select: false,
+                };
+                doc.run(vec![end, insert("\n")], false).unwrap();
+                assert_eq!(page(doc, 1, false).total, Some(rows));
+                doc.run(vec![Command::Undo], false).unwrap();
+                assert_eq!(page(doc, 1, false).total, Some(rows - 1));
+            });
+        }
     }
 
     #[test]

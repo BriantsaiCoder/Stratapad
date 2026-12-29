@@ -462,6 +462,23 @@ fn a_long_row_is_edited_far_from_its_start() {
     });
 }
 
+/// The end of an edited piece can leave a slice less room than a character has.
+#[test]
+fn a_long_row_is_measured_in_whole_characters() {
+    let unit = "👩\u{200d}💻";
+    let body = unit.repeat(2 * SAMPLE / unit.len());
+    for extra in 1..=8 {
+        sample(body.as_bytes(), |path| {
+            let mut buffer = open(path, "UTF-8");
+            let at = (10 * unit.len()) as u64;
+            let insert = "x".repeat(extra);
+            buffer.edit(at..at, &insert, Edit::Other, 0..0).unwrap();
+            let end = buffer.place(buffer.len()).unwrap();
+            assert_eq!(end, (1, crate::columns(&body) + extra));
+        });
+    }
+}
+
 #[test]
 fn words_are_steps_and_cross_rows() {
     sample("let a中 = foo(1);\r\n  end".as_bytes(), |path| {

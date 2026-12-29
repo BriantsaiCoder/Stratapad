@@ -64,6 +64,9 @@ pub enum SaveError {
     /// Converting would replace bytes that nobody can read.
     #[error("line {line}: damaged {encoding} text cannot be converted")]
     Damaged { line: u64, encoding: &'static str },
+    /// The file would hold another character than the page shows.
+    #[error("line {line}: an unfinished character would absorb what follows it")]
+    Joined { line: u64 },
     #[error("another program changed the file")]
     Changed,
     /// The file lost its name. Its content is safe under another one.
@@ -98,6 +101,10 @@ impl Snapshot {
             Ok(path) => path,
             Err(e) if e.kind() == io::ErrorKind::NotFound && expected.is_none() => path.into(),
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(SaveError::Changed),
+            // Some virtual disks cannot tell the final name of a file.
+            Err(_) if path.symlink_metadata().is_ok_and(|m| !m.is_symlink()) => {
+                std::path::absolute(path)?
+            }
             Err(e) => return Err(e.into()),
         };
         let check = || match (expected, path.metadata()) {
@@ -177,6 +184,7 @@ impl Snapshot {
         let mut block = vec![0; BLOCK];
         let mut line = 1;
         let mut cr = false;
+        let mut cut = Vec::new();
         for piece in self.pieces.iter() {
             let from = if piece.added { UTF_8 } else { self.base };
             let (mut at, end) = (piece.start, piece.start + piece.len);
@@ -184,11 +192,15 @@ impl Snapshot {
                 while at < end {
                     let n = (end - at).min(BLOCK as u64) as usize;
                     self.source.read_block(at, &mut block[..n], cancel)?;
+                    if absorbs(to, &std::mem::take(&mut cut), &block[..n]) {
+                        return Err(SaveError::Joined { line });
+                    }
                     put(&block[..n])?;
                     at += n as u64;
                 }
                 line += piece.breaks - u64::from(cr && piece.lf);
                 cr = piece.cr;
+                cut = self.cut(piece, &mut block, cancel)?;
                 continue;
             }
             while at < end {
@@ -215,19 +227,67 @@ impl Snapshot {
                         encoding: from.name(),
                     })?;
                 line -= u64::from(cr && text.starts_with('\n'));
-                put(
-                    &encode(&text, to).map_err(|(at, character)| SaveError::Unencodable {
-                        line: line + endings(&text.as_bytes()[..at]).count() as u64,
-                        character,
-                        encoding: to.name(),
-                    })?,
-                )?;
+                let data = encode(&text, to).map_err(|(at, character)| SaveError::Unencodable {
+                    line: line + endings(&text.as_bytes()[..at]).count() as u64,
+                    character,
+                    encoding: to.name(),
+                })?;
+                if absorbs(to, &std::mem::take(&mut cut), &data) {
+                    return Err(SaveError::Joined { line });
+                }
+                put(&data)?;
                 line += endings(text.as_bytes()).count() as u64;
                 cr = text.ends_with('\r');
             }
         }
         Ok(size)
     }
+
+    /// The bytes of a character that the end of an unchanged piece cuts off.
+    fn cut(&self, piece: &Piece, block: &mut [u8], cancel: &AtomicBool) -> io::Result<Vec<u8>> {
+        let end = piece.start + piece.len;
+        let mut at = if [UTF_8, encoding_rs::UTF_16LE, encoding_rs::UTF_16BE].contains(&self.base) {
+            // A few whole units hold every unfinished character.
+            piece.start + piece.len.saturating_sub(3) / 2 * 2
+        } else {
+            // Elsewhere only a byte below the digits is always a character of
+            // its own, so the one after it starts another.
+            let mut to = end;
+            loop {
+                let n = (to - piece.start).min(SAMPLE as u64) as usize;
+                self.source
+                    .read_block(to - n as u64, &mut block[..n], cancel)?;
+                if let Some(i) = block[..n].iter().rposition(|b| *b < b'0') {
+                    break to - (n - 1 - i) as u64;
+                }
+                to -= n as u64;
+                if to == piece.start {
+                    break to;
+                }
+            }
+        };
+        while at < end {
+            let n = (end - at).min(SAMPLE as u64) as usize;
+            self.source.read_block(at, &mut block[..n], cancel)?;
+            let whole = page::complete(self.base, &block[..n]);
+            if at + n as u64 == end {
+                return Ok(block[whole..n].to_vec());
+            }
+            at += whole.max(1) as u64;
+        }
+        Ok(Vec::new())
+    }
+}
+
+/// Whether the unfinished character `cut` reads differently in front of `next`.
+fn absorbs(encoding: &'static Encoding, cut: &[u8], next: &[u8]) -> bool {
+    if cut.is_empty() {
+        return false;
+    }
+    let next = &next[..next.len().min(8)];
+    let both = [cut, next].concat();
+    let read = |data| encoding.decode_without_bom_handling(data).0;
+    page::complete(encoding, &both) < cut.len() || read(&both) != read(cut) + read(next)
 }
 
 /// Encode without loss, or tell the first character that would not come back.
@@ -399,6 +459,64 @@ mod tests {
             assert!(matches!(saved, Err(SaveError::Changed)));
             assert_eq!(fs::read(path).unwrap(), b"theirs");
         });
+    }
+
+    /// The page shows � for a character that is cut in half. What follows it
+    /// must not turn into its other half on disk.
+    #[test]
+    fn a_cut_character_never_swallows_what_follows() {
+        let long = [b"A".as_slice(), &b"\xb4\xfa".repeat(BLOCK), b"A\xb4\xfa"].concat();
+        let cut = [&long, b"\xb8".as_slice()].concat();
+        let n = long.len() as u64;
+        for (label, data, range, text, fine) in [
+            // Fixed columns cut the second character. Its next byte is a space.
+            (
+                "Big5",
+                b"\xb4\xfa\xb8 \xa4\xa4\n".as_slice(),
+                3..4,
+                "",
+                false,
+            ),
+            ("Big5", b"\xb4\xfa\xb8 \xa4\xa4\n", 3..3, "A", false),
+            ("Big5", b"\xb4\xfa\xb8 \xa4\xa4\n", 3..3, "中", false),
+            ("Big5", b"\xb4\xfa\xb8 \xa4\xa4\n", 3..3, "\n", true),
+            ("Big5", b"\xb4\xfa\xb8 \xa4\xa4\n", 2..3, "", true),
+            ("Big5", b"\xb4\xfa\xb8 \xa4\xa4\n", 4..4, "A", true),
+            ("Big5", &long, n..n, "A", true),
+            ("Big5", &cut, n + 1..n + 1, "A", false),
+            ("GB18030", b"\xd6\xd0 \xd6", 4..4, "ABC", false),
+            ("GB18030", b"a\x81", 2..2, "0", false),
+            ("Shift_JIS", b"\x93\xfa \x93", 4..4, "ABC", false),
+            ("UTF-16LE", b"\xff\xfea\0c", 3..3, "new", false),
+            (
+                "UTF-16LE",
+                b"\xff\xfea\0\x3d\xd8b\0\x69\xdc",
+                4..6,
+                "",
+                false,
+            ),
+            ("UTF-8", b"\xe4\xb8", 2..2, "ABC", true),
+            ("UTF-8", b"\xe4\xb8A\xad", 2..3, "", false),
+        ] {
+            alone(data, |path| {
+                let (mut buffer, stamp) = open(path, label);
+                buffer.edit(range, text, Edit::Other, 0..0).unwrap();
+                let (cancel, progress) = go();
+                let saved = buffer
+                    .snapshot()
+                    .save(path, Some(&stamp), &cancel, &progress);
+                if fine {
+                    saved.unwrap();
+                    let (again, _) = open(path, label);
+                    let all = |b: &Buffer| b.text(0..b.len(), &cancel).unwrap();
+                    assert!(all(&again) == all(&buffer), "{label} {text}");
+                } else {
+                    let refused = matches!(saved, Err(SaveError::Joined { line: 1 }));
+                    assert!(refused, "{label} {text}: {saved:?}");
+                    assert!(fs::read(path).unwrap() == data);
+                }
+            });
+        }
     }
 
     #[test]

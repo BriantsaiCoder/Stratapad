@@ -617,6 +617,13 @@ impl Buffer {
         Ok((self.code(&mut Block::default(), start)?, start))
     }
 
+    /// Whether a lone CR ends right before the range and an LF starts right
+    /// after it. New text must not complete either to a CRLF.
+    pub fn beside(&self, range: &Range<u64>) -> io::Result<(bool, bool)> {
+        let after = self.code(&mut Block::default(), range.end)?;
+        Ok((self.code_before(range.start)?.0 == CR, after == LF))
+    }
+
     /// Where the row ends whose next one starts at `next`.
     fn before_ending(&self, next: u64) -> io::Result<u64> {
         match self.code_before(next)? {
@@ -701,7 +708,13 @@ impl Buffer {
             // Finish a character that the limit or the block would cut.
             let size = match page::complete(encoding, &data[..size]) {
                 _ if whole => size,
-                0 => data.len().min(4),
+                0 => {
+                    let first = &data[..data.len().min(4)];
+                    match page::complete(encoding, first) {
+                        0 => first.len(),
+                        n => n,
+                    }
+                }
                 n => n,
             };
             decode(encoding, &data[..size], at, &mut out);

@@ -74,6 +74,8 @@ slint::slint! {
         // The caret can be placed, for selecting even while the text is read-only.
         in property <bool> ready;
         in-out property <bool> dirty;
+        // The file on disk is not the one that was read or saved.
+        in-out property <bool> conflict;
         in property <bool> saving;
         in property <[Decor]> decor;
         private property <[Decor]> no-decor;
@@ -218,7 +220,7 @@ slint::slint! {
                 HorizontalLayout {
                     padding: 9px; spacing: 8px;
                     Button { text: "開啟檔案"; clicked => { root.open-file(); } }
-                    if root.opened : Button { text: root.saving ? "儲存中…" : "儲存"; enabled: root.dirty && !root.saving; clicked => { root.save(); root.focus-document(); } }
+                    if root.opened : Button { text: root.saving ? "儲存中…" : "儲存"; enabled: (root.dirty || root.conflict) && !root.saving; clicked => { root.save(); root.focus-document(); } }
                     Text { text: root.opened ? (root.dirty ? "● " : "") + root.label : "Stratapad"; overflow: elide; min-width: 0px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
                     if root.log : Button { text: root.following ? "停止跟隨" : "跟隨檔尾"; clicked => { root.follow(); } }
                     entry := LineEdit {
