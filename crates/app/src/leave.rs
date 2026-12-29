@@ -7,7 +7,6 @@ use std::path::PathBuf;
 #[derive(Clone, Debug, PartialEq)]
 pub enum After {
     Close,
-    Open(PathBuf),
     Reload(String),
 }
 
@@ -51,6 +50,7 @@ enum Choice {
     SaveAsUtf8,
     Discard,
     Stop,
+    Restore,
     Stay,
 }
 
@@ -65,6 +65,7 @@ impl Choice {
             Self::SaveAsUtf8 => "以 UTF-8 另存…",
             Self::Discard => "不儲存",
             Self::Stop => "停止儲存",
+            Self::Restore => "還原",
             Self::Stay => "取消",
         }
     }
@@ -81,6 +82,8 @@ pub enum Step {
         utf8: bool,
     },
     StopSaving,
+    /// Replace the file with this version.
+    Restore(PathBuf),
     Done,
 }
 
@@ -93,11 +96,21 @@ pub struct Leave {
     pub first: usize,
     /// The save that ran last. Trying it again must not change where it goes.
     last: Save,
+    /// The version that the open question is about.
+    version: PathBuf,
 }
 
 impl Leave {
     pub fn sending(&mut self, save: &Save) {
-        self.last = save.clone();
+        // Only the first try may rely on what the file dialog asked.
+        self.last = Save {
+            picked: false,
+            ..save.clone()
+        };
+    }
+    /// Something waits for the document to be out of the way.
+    pub fn waiting(&self) -> bool {
+        self.after.is_some()
     }
     pub fn labels(&self) -> impl Iterator<Item = &'static str> {
         self.choices.iter().map(|c| c.label())
@@ -128,6 +141,17 @@ impl Leave {
         self.ask(text, &[Choice::Save, Choice::Discard, Choice::Stay], 0)
     }
 
+    /// Ask before a former version replaces the file.
+    pub fn restore(&mut self, version: PathBuf, name: &str, when: &str, dirty: bool) -> Step {
+        let unsaved = if dirty { "和未儲存的修改" } else { "" };
+        let text = format!(
+            "要把「{name}」還原為 {when} 的版本嗎？\n整個檔案會換成該版本的內容。目前的檔案{unsaved}會先保留到本機歷史，無法保留時就不會還原。"
+        );
+        self.after = None;
+        self.version = version;
+        self.ask(text, &[Choice::Restore, Choice::Stay], 1)
+    }
+
     pub fn answer(&mut self, choice: usize) -> Step {
         let Some(choice) = self.choices.get(choice).copied() else {
             return Step::Done;
@@ -145,6 +169,7 @@ impl Leave {
             Choice::SaveAs => Step::SaveAs { utf8: save.utf8 },
             Choice::SaveAsUtf8 => Step::SaveAs { utf8: true },
             Choice::Discard => self.after.take().map_or(Step::Done, Step::Go),
+            Choice::Restore => Step::Restore(std::mem::take(&mut self.version)),
             Choice::Stop => {
                 self.after = None;
                 Step::StopSaving
@@ -213,7 +238,7 @@ mod tests {
         let mut leave = Leave::default();
         let clean = leave.request(After::Close, "a", false, false);
         assert_eq!(clean, Step::Go(After::Close));
-        let open = After::Open("b".into());
+        let open = After::Reload("b".into());
         // Saving first, then going on.
         assert_eq!(leave.request(open.clone(), "a", true, false), Step::Ask);
         assert_eq!(leave.answer(0), Step::Save(Save::default()));
@@ -271,7 +296,10 @@ mod tests {
         assert_eq!(leave.answer(0), Step::Save(copy.clone()));
         leave.saved(Ended::Unencodable, "", "a", true);
         assert_eq!(leave.answer(0), Step::Save(utf8.clone()));
-        leave.sending(&utf8);
+        leave.sending(&Save {
+            picked: true,
+            ..utf8.clone()
+        });
         leave.saved(Ended::Changed, "", "a", true);
         assert_eq!(leave.answer(1), Step::Save(utf8.clone()));
         leave.saved(Ended::Failed, "", "a", false);
@@ -291,6 +319,11 @@ mod tests {
         assert_eq!(leave.request(After::Close, "a", true, true), Step::Ask);
         assert_eq!(leave.saved(Ended::Cancelled, "", "a", true), Step::Ask);
         assert_eq!(leave.answer(1), Step::Go(After::Close));
+        let old = leave.restore("v".into(), "a", "12:00", true);
+        assert!(old == Step::Ask && leave.question.contains("未儲存的修改"));
+        assert_eq!(leave.answer(leave.first), Step::Done);
+        leave.restore("v".into(), "a", "12:00", false);
+        assert_eq!(leave.answer(0), Step::Restore("v".into()));
         for code in 0..6 {
             assert_eq!(Ended::from_code(code) as i32, code);
         }

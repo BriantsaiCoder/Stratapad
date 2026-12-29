@@ -16,10 +16,14 @@ unsafe_code = "deny"
 
 [dependencies]
 stratapad-core = { path = "../core" }
+stratapad-session = { path = "../session" }
 tracing = { version = "0.1.45", default-features = false, features = ["std"] }
 slint = { version = "1.19.1", default-features = false, features = ["std", "backend-winit", "compat-1-2","unstable-winit-030"] }
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt"] }
 notify = "9.0.1"
+
+[dev-dependencies]
+tempfile = "3.27.0"
 
 [target.'cfg(not(windows))'.dependencies]
 slint = { version = "1.19.1", default-features = false, features = ["renderer-femtovg"] }

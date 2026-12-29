@@ -49,7 +49,24 @@ pub enum Command {
     Allow(bool),
     Save(Save),
     StopSaving,
+    /// Replace the file with a former version of it.
+    Restore(PathBuf),
+    /// Set or remove a bookmark. Without a line it is the caret's, or that of
+    /// the first row on screen.
+    Mark(Option<u64>, Rows),
+    NextMark {
+        forward: bool,
+        rows: Rows,
+    },
+    ClearMarks,
+    /// Add bookmarks from the last session.
+    Marks(Vec<u64>),
+    /// Only bring the caret on screen.
+    Reveal,
 }
+
+/// The first line on screen and the number of rows, if the lines have numbers.
+pub type Rows = Option<(u64, usize)>;
 
 /// Where and how to save. Without a path the file is saved in its place.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -58,6 +75,8 @@ pub struct Save {
     pub utf8: bool,
     /// Replace the file even if another program changed it.
     pub overwrite: bool,
+    /// The file dialog just returned the name, and asked if it was in use.
+    pub picked: bool,
 }
 
 impl Command {
@@ -75,7 +94,8 @@ impl Command {
     }
     /// Whether the caret has to be on screen afterwards.
     pub fn reveals(&self) -> bool {
-        self.edits() || matches!(self, Self::Go { .. } | Self::Point { .. })
+        let moves = matches!(self, Self::Go { .. } | Self::Point { .. });
+        self.edits() || moves || matches!(self, Self::NextMark { .. } | Self::Reveal)
     }
 }
 
@@ -83,6 +103,7 @@ impl Command {
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct Look {
     pub changed: bool,
+    pub marked: bool,
     pub select: Option<(usize, usize)>,
     pub caret: Option<usize>,
     pub underline: Option<(usize, usize)>,
@@ -229,7 +250,8 @@ impl Caret {
                 self.jump(word.end, true);
                 buffer.seal();
             }
-            Command::Allow(_) | Command::Save(_) | Command::StopSaving => {}
+            // The document takes care of the others.
+            _ => {}
         }
         Ok(None)
     }
@@ -385,6 +407,7 @@ pub fn compose(
     let head = preedit.floor_char_boundary(cursor);
     let look = Look {
         changed: look.changed,
+        marked: look.marked,
         select: None,
         caret: Some(start + columns(&preedit[..head])),
         underline: Some((start, start + columns(preedit))),

@@ -10,6 +10,7 @@ use std::{
 pub struct Style {
     pub width: u32,
     pub height: u32,
+    pub left: u32,
     pub top: u32,
     /// Physical pixels at the top left uncovered for the read-error banner.
     pub cover: u32,
@@ -22,6 +23,8 @@ pub struct Style {
     pub gutter: u32,
     pub select: u32,
     pub mark: u32,
+    /// Bookmarks.
+    pub teal: u32,
     pub visible: bool,
 }
 
@@ -205,6 +208,7 @@ mod surface {
     const TEXT_LEFT: f32 = 96.;
     const GUTTER: f32 = 84.;
     const NUMBER_RIGHT: f32 = 74.;
+    const DOT: f32 = 4.;
 
     /// Wait for a job, or return false once the painter is dropped. A parked
     /// core takes milliseconds to wake while scrolling, so stay awake for two
@@ -534,7 +538,7 @@ mod surface {
                 }
                 swap.Present(0, DXGI_PRESENT(0)).ok()?;
                 if place {
-                    self.root.SetOffsetX2(0.)?;
+                    self.root.SetOffsetX2(style.left as f32)?;
                     self.root.SetOffsetY2(style.top as f32)?;
                     self.root.SetClip2(&D2D_RECT_F {
                         left: 0.,
@@ -566,7 +570,7 @@ mod surface {
                 (old.width, old.height, old.scale) != (style.width, style.height, style.scale);
             let look = |s: &Style| {
                 (
-                    s.ink, s.paper, s.gutter, s.cell, s.control, s.select, s.mark,
+                    s.ink, s.paper, s.gutter, s.cell, s.control, s.select, s.mark, s.teal,
                 )
             };
             if resized || look(&old) != look(style) {
@@ -690,6 +694,7 @@ mod surface {
                 let (ink, faint) = (brush(style.ink, 1.)?, brush(style.ink, 0.7)?);
                 let (paper, gutter) = (brush(style.paper, 1.)?, brush(style.gutter, 1.)?);
                 let (select, mark) = (brush(style.select, 1.)?, brush(style.mark, 1.)?);
+                let teal = brush(style.teal, 1.)?;
                 let area = |left, right, slot: usize| D2D_RECT_F {
                     left,
                     right,
@@ -713,6 +718,15 @@ mod surface {
                         bar.top += top;
                         d2d.FillRectangle(&bar, brush);
                     };
+                    if look.marked {
+                        let mut dot = D2D1_ELLIPSE {
+                            radiusX: DOT,
+                            radiusY: DOT,
+                            ..Default::default()
+                        };
+                        (dot.point.X, dot.point.Y) = (2. + DOT, (slot as f32 + 0.5) * row);
+                        d2d.FillEllipse(&dot, &teal);
+                    }
                     if look.changed {
                         bar(GUTTER - 5., GUTTER - 1., 0., row, &mark);
                     }

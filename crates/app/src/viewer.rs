@@ -86,12 +86,14 @@ impl Watch {
 }
 
 use crate::{
-    editor::{Caret, Command, Look, Save},
+    editor::{Caret, Command, Look, Rows, Save},
     leave::Ended,
     platform,
+    shelf::Shelf,
 };
 use std::{
-    io,
+    collections::BTreeSet,
+    fs, io,
     path::PathBuf,
     sync::atomic::AtomicU64,
     thread::JoinHandle,
@@ -101,20 +103,37 @@ use stratapad_core::{
     Buffer, Eol, Expected, FileSource, Format, IndexJob, Page, SaveError, Saved, Snapshot, Stamp,
     Viewport,
 };
+use stratapad_session::Kept;
+
+/// More bookmarks than this are not listed.
+pub const LISTED: usize = 1000;
 
 /// A save on its own thread, so that editing goes on.
 struct Saving {
-    thread: JoinHandle<Result<Saved, SaveError>>,
-    snapshot: Arc<Snapshot>,
+    /// The result and what to tell the reader along with it.
+    thread: JoinHandle<(Result<Saved, SaveError>, Option<String>)>,
+    /// What was written, or None for a former version.
+    snapshot: Option<Arc<Snapshot>>,
     cancel: Arc<AtomicBool>,
     progress: Arc<AtomicU64>,
     size: u64,
     path: PathBuf,
     /// The format to return to if the save fails.
-    before: Format,
+    before: Option<Format>,
+}
+
+/// What a document takes over from the last time it was open.
+#[derive(Clone, Default)]
+pub struct Before {
+    pub caret: (u64, usize),
+    pub marks: BTreeSet<u64>,
+    /// This is a former version of another file.
+    pub version: bool,
+    pub shelf: Shelf,
 }
 
 pub struct Document {
+    /// Empty for a document that has no file yet.
     path: PathBuf,
     source: Arc<FileSource>,
     watch: Watch,
@@ -124,6 +143,16 @@ pub struct Document {
     caret: Caret,
     // Where the caret goes once the text can be edited.
     home: (u64, usize),
+    /// Bookmarks until the index is there, and always in a binary file.
+    marks: BTreeSet<u64>,
+    /// A line to show without an index, which knows no caret.
+    leap: Option<u64>,
+    /// Edits so far, to notice that the text of a bookmark may have changed.
+    edits: u64,
+    version: bool,
+    shelf: Shelf,
+    /// The reader knows that this file gets no former versions.
+    warned: bool,
     /// A command moved the caret since a page was asked to stay.
     moved: bool,
     // What the reader chose, instead of the default for this file.
@@ -214,17 +243,46 @@ impl Document {
         };
         // A busy log grows before its first page is read.
         source.allow_growth(true);
-        Ok(Self {
+        let stamp = Stamp {
+            bytes: source.bytes(),
+            ..stamp
+        };
+        Ok(Self::new(path, source, stamp, watch, wake))
+    }
+
+    /// A new document without a file.
+    pub fn blank(wake: SyncSender<()>) -> io::Result<Self> {
+        let nowhere = Path::new("");
+        let stamp = Stamp {
+            bytes: 0,
+            modified: None,
+            id: None,
+        };
+        let watch = Watch::new(nowhere, wake.clone());
+        Ok(Self::new(nowhere, FileSource::blank()?, stamp, watch, wake))
+    }
+
+    fn new(
+        path: &Path,
+        source: Arc<FileSource>,
+        stamp: Stamp,
+        watch: Watch,
+        wake: SyncSender<()>,
+    ) -> Self {
+        Self {
             path: path.into(),
-            stamp: Stamp {
-                bytes: source.bytes(),
-                ..stamp
-            },
+            stamp,
             source,
             watch,
             wake,
             caret: Caret::default(),
             home: (1, 0),
+            marks: BTreeSet::new(),
+            leap: None,
+            edits: 0,
+            version: false,
+            shelf: Shelf::default(),
+            warned: false,
             moved: false,
             allow: None,
             detached: false,
@@ -240,7 +298,51 @@ impl Document {
             partial: false,
             progress: 0,
             stale: false,
-        })
+        }
+    }
+
+    pub fn resume(&mut self, before: Before) {
+        self.home = before.caret;
+        self.marks = before.marks;
+        self.version = before.version;
+        self.shelf = before.shelf;
+    }
+
+    fn untitled(&self) -> bool {
+        self.path.as_os_str().is_empty()
+    }
+
+    pub fn marks(&self) -> &BTreeSet<u64> {
+        self.index.as_ref().map_or(&self.marks, |b| &b.marks)
+    }
+
+    /// Changes whenever the text next to the bookmarks may have changed.
+    pub fn version_of_text(&self) -> (u64, bool) {
+        (self.edits, self.index.is_some())
+    }
+
+    /// The bookmarks with the start of their lines, or None if cancelled.
+    pub fn list_marks(&mut self, cancel: &AtomicBool) -> io::Result<Option<Vec<(u64, String)>>> {
+        let lines: Vec<u64> = self.marks().iter().take(LISTED).copied().collect();
+        let mut listed = Vec::with_capacity(lines.len());
+        for top in lines {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            let view = Viewport {
+                top,
+                left: 0,
+                rows: 1,
+                width: 200,
+            };
+            let text = match self.index.as_mut() {
+                Some(buffer) => buffer.visible(view, cancel)?.rows.pop(),
+                // Finding a line without an index can take long.
+                None => Some("（行索引完成後顯示內容）".into()),
+            };
+            listed.push((top, text.unwrap_or_default()));
+        }
+        Ok(Some(listed))
     }
 
     pub fn interval(&self, follow: bool) -> Duration {
@@ -248,7 +350,7 @@ impl Document {
             Duration::from_millis(50)
         } else if follow {
             Duration::from_millis(350)
-        } else if self.watch.watcher.is_none() {
+        } else if self.watch.watcher.is_none() && !self.untitled() {
             Duration::from_secs(2)
         } else {
             Duration::from_secs(30)
@@ -256,8 +358,8 @@ impl Document {
     }
 
     pub fn changed(&mut self, check: bool) -> bool {
-        if self.saving.is_some() {
-            // The save compares the file itself and is about to replace it.
+        // The save compares the file itself and is about to replace it.
+        if self.saving.is_some() || self.untitled() {
             return false;
         }
         let replaced = self.watch.changed();
@@ -332,14 +434,12 @@ impl Document {
         }
     }
 
-    pub fn set_home(&mut self, home: (u64, usize)) {
-        self.home = home;
-    }
-
     /// Why the text cannot be edited, or None if it can.
     pub fn locked(&self, follow: bool) -> Option<&'static str> {
         if self.source.binary() {
             Some("二進位檔")
+        } else if self.version {
+            Some("歷史版本")
         } else if follow {
             Some("跟隨檔尾中")
         } else if self.index.is_none() {
@@ -395,9 +495,22 @@ impl Document {
                 Command::Allow(_) if self.source.binary() => {
                     self.notice = Some("二進位檔只能閱讀，無法編輯。".into());
                 }
+                Command::Allow(_) if self.version => self.notice = Some(refusal("歷史版本")),
                 Command::Allow(on) => self.allow = Some(on),
                 Command::Save(save) => self.save(save),
                 Command::StopSaving => self.stop_saving(),
+                Command::Restore(version) => self.restore(version, follow),
+                Command::ClearMarks => match self.index.as_mut() {
+                    Some(buffer) => buffer.clear_marks(),
+                    None => self.marks.clear(),
+                },
+                Command::Marks(lines) => {
+                    let last = self.last_line();
+                    let known = lines.into_iter().filter(|line| *line <= last);
+                    self.marks_mut().extend(known);
+                }
+                Command::Mark(line, rows) => self.mark(line, rows, follow),
+                Command::NextMark { forward, rows } => self.next_mark(forward, rows, follow),
                 command => {
                     let locked = self.locked(follow);
                     if command.edits()
@@ -415,6 +528,7 @@ impl Document {
                         continue;
                     };
                     self.moved |= command.reveals();
+                    self.edits += u64::from(command.edits());
                     match self.caret.run(buffer, command) {
                         Ok(note) => {
                             if let Some(note) = note {
@@ -430,6 +544,70 @@ impl Document {
             self.caret.settle(buffer)?;
         }
         Ok(())
+    }
+
+    fn marks_mut(&mut self) -> &mut BTreeSet<u64> {
+        let marks = &mut self.marks;
+        self.index
+            .as_mut()
+            .map_or(marks, |buffer| &mut buffer.marks)
+    }
+
+    /// The last line, as far as it is known.
+    fn last_line(&self) -> u64 {
+        let lines = self.index.as_ref().map(Buffer::lines).or(self.count);
+        lines.unwrap_or(u64::MAX)
+    }
+
+    /// The line that a bookmark command starts from.
+    fn here(&self, rows: Rows) -> Option<u64> {
+        let (top, count) = rows?;
+        let line = self.home().0;
+        let shown = (top..top + count as u64).contains(&line);
+        // Without a caret only the page tells where the reader is.
+        Some(if shown || self.locked(false).is_none() {
+            line
+        } else {
+            top
+        })
+    }
+
+    fn mark(&mut self, line: Option<u64>, rows: Rows, follow: bool) {
+        let Some(line) = line.or_else(|| self.here(rows)).filter(|_| !follow) else {
+            self.notice = Some("這裡還沒有行號，無法加入書籤。請先停止跟隨或等候行索引。".into());
+            return;
+        };
+        if line <= self.last_line() {
+            let marks = self.marks_mut();
+            if !marks.remove(&line) {
+                marks.insert(line);
+            }
+        }
+    }
+
+    fn next_mark(&mut self, forward: bool, rows: Rows, follow: bool) {
+        let Some(line) = self.here(rows).filter(|_| !follow) else {
+            self.notice = Some("這裡還沒有行號，無法前往書籤。請先停止跟隨或等候行索引。".into());
+            return;
+        };
+        let marks = self.marks();
+        // Start over at the other end.
+        let next = if forward {
+            marks.range(line + 1..).next().or_else(|| marks.first())
+        } else {
+            marks.range(..line).next_back().or_else(|| marks.last())
+        };
+        let Some(&line) = next else {
+            self.notice = Some("這個檔案沒有書籤。按 Ctrl+F2 或點行號可加入。".into());
+            return;
+        };
+        match self.index.as_mut() {
+            Some(buffer) => match self.caret.place(buffer, (line, 0)) {
+                Ok(()) => self.moved = true,
+                Err(e) => self.notice = Some(platform::edit_error(&e).into()),
+            },
+            None => (self.home, self.leap) = ((line, 0), Some(line)),
+        }
     }
 
     fn save(&mut self, save: Save) {
@@ -448,6 +626,7 @@ impl Document {
         };
         let path = save.path.clone().unwrap_or_else(|| self.path.clone());
         let before = buffer.format;
+        let (shelf, warned) = (self.shelf.clone(), self.warned);
         if save.utf8 {
             buffer.format = before.to_utf8();
         }
@@ -464,20 +643,109 @@ impl Document {
             let (snapshot, path) = (snapshot.clone(), path.clone());
             let (cancel, progress) = (cancel.clone(), progress.clone());
             let wake = self.wake.clone();
+            let picked = save.picked;
             move || {
+                // The dialog asked before it returned a name in use.
+                let expected = match path.try_exists() {
+                    Ok(true) if picked => Expected::Any,
+                    _ => expected,
+                };
+                let kept = match path.try_exists() {
+                    Ok(false) => Ok(None),
+                    _ => shelf.keep(&path),
+                };
                 let result = snapshot.save(&path, &expected, &cancel, &progress);
+                let told = match (&result, kept) {
+                    (Ok(_), Ok(Some(Kept::Yes(_)))) => {
+                        shelf.tidy();
+                        None
+                    }
+                    (Ok(_), Ok(Some(Kept::TooLarge))) if !warned => {
+                        Some("已儲存。檔案超過 10 MB，所以沒有保留舊版。".into())
+                    }
+                    (Ok(_), Err(e)) if !warned => Some(format!(
+                        "已儲存，但舊版無法保留到本機歷史。{}",
+                        platform::save_error(&e)
+                    )),
+                    // The file still is what this version was copied from.
+                    (Err(e), Ok(Some(Kept::Yes(version)))) if !lost(e) => {
+                        discard(&version);
+                        None
+                    }
+                    _ => None,
+                };
                 let _ = wake.try_send(());
-                result
+                (result, told)
             }
         });
         self.saving = Some(Saving {
             thread,
-            snapshot,
+            snapshot: Some(snapshot),
             cancel,
             progress,
             size,
             path,
-            before,
+            before: Some(before),
+        });
+    }
+
+    /// Replace the file with a former version. What it holds now, on disk and
+    /// unsaved, becomes a version first. Otherwise nothing changes.
+    fn restore(&mut self, version: PathBuf, follow: bool) {
+        let refused = if self.saving.is_some() {
+            Some("正在儲存，完成後再試一次。")
+        } else if follow {
+            Some("跟隨檔尾時無法還原。請先停止跟隨。")
+        } else {
+            None
+        };
+        if let Some(why) = refused {
+            self.notice = Some(why.into());
+            self.ended = Some((Ended::Cancelled, String::new()));
+            return;
+        }
+        let unsaved = self.index.as_mut().filter(|buffer| buffer.dirty());
+        let unsaved = unsaved.map(Buffer::snapshot);
+        let (cancel, progress) = <(Arc<AtomicBool>, Arc<AtomicU64>)>::default();
+        let thread = std::thread::spawn({
+            let (path, shelf) = (self.path.clone(), self.shelf.clone());
+            let (cancel, progress) = (cancel.clone(), progress.clone());
+            let wake = self.wake.clone();
+            move || {
+                let mut kept = Vec::new();
+                let result = replace(
+                    &version, &path, unsaved, &shelf, &mut kept, &cancel, &progress,
+                );
+                match &result {
+                    Ok(_) => shelf.tidy(),
+                    Err((e, _)) if lost(e) => {}
+                    Err(_) => kept.iter().for_each(|version| discard(version)),
+                }
+                let _ = wake.try_send(());
+                match result {
+                    Ok(saved) => {
+                        let told = "已還原。先前的內容保留在本機歷史。";
+                        (Ok(saved), Some(told.into()))
+                    }
+                    Err((e, why)) => {
+                        let same = if lost(&e) {
+                            ""
+                        } else {
+                            "檔案和未存修改都沒有變更。"
+                        };
+                        (Err(e), Some(format!("沒有還原。{why}{same}")))
+                    }
+                }
+            }
+        });
+        self.saving = Some(Saving {
+            thread,
+            snapshot: None,
+            cancel,
+            progress,
+            size: 1,
+            path: self.path.clone(),
+            before: None,
         });
     }
 
@@ -493,35 +761,73 @@ impl Document {
     }
 
     fn finish_saving(&mut self, saving: Saving) {
-        let result = saving.thread.join().unwrap_or_else(|_| {
-            Err(SaveError::Io(io::Error::other(
-                "the save stopped unexpectedly",
-            )))
+        let (result, told) = saving.thread.join().unwrap_or_else(|_| {
+            let stopped = io::Error::other("the save stopped unexpectedly");
+            (Err(SaveError::Io(stopped)), None)
         });
+        let Some(snapshot) = &saving.snapshot else {
+            return self.finish_restoring(result, told);
+        };
         let Some(buffer) = self.index.as_mut() else {
             return;
         };
         self.ended = Some(match result {
             Ok(saved) => {
-                if let Some(left) = &saved.left {
-                    self.notice = Some(leftover(left, saved.foreign));
-                }
-                buffer.saved(&saving.snapshot);
+                self.warned |= told.is_some();
+                let left = saved.left.as_ref();
+                let left = left.map(|left| leftover(left, saved.foreign));
+                self.notice = left.or(told).or(self.notice.take());
+                buffer.saved(snapshot);
                 self.stamp = saved.stamp;
                 self.detached = true;
                 (self.conflict, self.gone) = (false, false);
                 if saving.path != self.path {
                     self.watch = Watch::new(&saving.path, self.wake.clone());
                     self.path = saving.path;
+                    self.version = false;
                 }
                 self.turn_over();
                 (Ended::Saved, String::new())
             }
             Err(e) => {
-                buffer.format = saving.before;
+                buffer.format = saving.before.unwrap_or(buffer.format);
                 trouble(&e, saving.cancel.load(Ordering::Relaxed))
             }
         });
+    }
+
+    fn finish_restoring(&mut self, result: Result<Saved, SaveError>, told: Option<String>) {
+        self.notice = told;
+        self.ended = Some((Ended::Cancelled, String::new()));
+        let Ok(saved) = result else { return };
+        self.ended = Some((Ended::Saved, String::new()));
+        if let Some(left) = &saved.left {
+            self.notice = Some(leftover(left, saved.foreign));
+        }
+        if let Err(e) = self.start_over(None) {
+            // The text here is the former one, so saving it has to ask.
+            self.conflict = true;
+            let why = platform::read_error(&e);
+            self.notice = Some(format!("檔案已還原，但這裡無法重新讀取。{why}"));
+        }
+    }
+
+    /// Read the file again and keep everything else.
+    fn start_over(&mut self, encoding: Option<&str>) -> io::Result<()> {
+        let mut copy = Self::open(&self.path, encoding, self.wake.clone())?;
+        copy.resume(Before {
+            caret: self.home(),
+            marks: self.marks().clone(),
+            version: self.version,
+            shelf: self.shelf.clone(),
+        });
+        copy.allow = self.allow;
+        copy.edits = self.edits + 1;
+        copy.warned = self.warned;
+        copy.notice = self.notice.take();
+        copy.ended = self.ended.take();
+        *self = copy;
+        Ok(())
     }
 
     /// Nothing protects the first file from other programs without an edit, so
@@ -530,12 +836,8 @@ impl Document {
         if self.index.as_ref().is_some_and(Buffer::locks) {
             return;
         }
-        let copy = Self::open(&self.path, Some(self.encoding()), self.wake.clone());
-        if let Ok(mut copy) = copy {
-            copy.home = self.caret.at;
-            copy.allow = self.allow;
-            copy.notice = self.notice.take();
-            *self = copy;
+        if let Err(e) = self.start_over(Some(self.encoding())) {
+            tracing::warn!("cannot read the saved file again: {e}");
         }
     }
 
@@ -572,6 +874,8 @@ impl Document {
                 Ok(index) => {
                     let mut buffer = Buffer::new(index)?;
                     self.caret.place(&mut buffer, self.home)?;
+                    buffer.marks = std::mem::take(&mut self.marks);
+                    buffer.marks.split_off(&(buffer.lines() + 1));
                     self.index = Some(buffer);
                 }
                 Err(_) if self.source.binary() => {}
@@ -696,6 +1000,9 @@ impl Document {
             self.job = None;
             self.waiting = false;
         }
+        if let Some(line) = self.leap.take().filter(|_| !follow) {
+            spot = Spot::Line(line.saturating_sub(view.rows as u64 / 2).max(1));
+        }
         self.moved &= reveal;
         if self.moved
             && !follow
@@ -776,13 +1083,18 @@ impl Document {
             .or(page.encoding)
             .unwrap_or(src.encoding());
         let locked = self.locked(follow);
-        let top = spot.line(None, 0).filter(|_| index.is_some());
-        let looks = page.rows.iter().zip(0..).map(|(text, i)| match top {
-            Some(top) => Look {
-                changed: page.changed.get(i as usize) == Some(&true),
-                ..self.caret.look(top + i, text, view, locked.is_none())
-            },
-            None => Look::default(),
+        let marks = self.marks();
+        let looks = page.rows.iter().zip(0..).map(|(text, i)| {
+            let Some(line) = spot.line(None, 0).map(|top| top + i) else {
+                return Look::default();
+            };
+            let mut look = Look::default();
+            if index.is_some() {
+                look = self.caret.look(line, text, view, locked.is_none());
+                look.changed = page.changed.get(i as usize) == Some(&true);
+            }
+            look.marked = marks.contains(&line);
+            look
         });
         let looks = looks.collect();
         let selected = index.and_then(|_| self.caret.selected());
@@ -824,8 +1136,75 @@ impl Drop for Document {
     }
 }
 
+/// Whether the file is not in its place after a failed save.
+fn lost(e: &SaveError) -> bool {
+    matches!(e, SaveError::Moved { .. })
+}
+
+/// Remove a version that turned out to be of no use.
+fn discard(version: &Path) {
+    if let Err(e) = fs::remove_file(version) {
+        // It is only a copy, and the limits remove it later.
+        tracing::warn!("cannot remove an unused version: {e}");
+    }
+}
+
+/// Copy a former version over the file once everything there is kept. Return
+/// why nothing happened, in the words of the reader.
+fn replace(
+    version: &Path,
+    path: &Path,
+    unsaved: Option<Snapshot>,
+    shelf: &Shelf,
+    kept: &mut Vec<PathBuf>,
+    cancel: &AtomicBool,
+    progress: &AtomicU64,
+) -> Result<Saved, (SaveError, String)> {
+    let failed = |e: io::Error, why: &str| {
+        let why = format!("{why}{}", platform::save_error(&e));
+        (SaveError::Io(e), why)
+    };
+    let source = FileSource::open(version).map_err(|e| failed(e, "無法讀取這個版本。"))?;
+    let expected = match Stamp::of(path) {
+        Ok(stamp) => Expected::Same(stamp),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Expected::Free,
+        Err(e) => return Err(failed(e, "無法讀取目前的檔案。")),
+    };
+    let mut protect = |result: io::Result<Option<Kept>>| {
+        let why = match result {
+            Ok(Some(Kept::Yes(version))) => {
+                kept.push(version);
+                return Ok(());
+            }
+            Ok(Some(Kept::Excluded)) => "這個檔案排除在本機歷史之外，無法先保留目前內容。",
+            Ok(Some(Kept::Binary)) => "目前內容是二進位資料，無法先保留。",
+            Ok(Some(Kept::TooLarge)) => "目前內容超過 10 MB，無法先保留。",
+            Ok(None) => "本機歷史已關閉，無法先保留目前內容。",
+            Err(e) => return Err(failed(e, "無法先保留目前內容。")),
+        };
+        let e = io::Error::other("the current content cannot be kept");
+        Err((SaveError::Io(e), why.into()))
+    };
+    if let Some(text) = &unsaved {
+        protect(shelf.keep_text(path, text))?;
+    }
+    if expected != Expected::Free {
+        protect(shelf.keep(path))?;
+    }
+    let result = Snapshot::of(&source).save(path, &expected, cancel, progress);
+    result.map_err(|e| {
+        let why = match trouble(&e, cancel.load(Ordering::Relaxed)) {
+            (Ended::Changed, _) => "其他程式剛好改了檔案。請再試一次。".into(),
+            (Ended::Cancelled, _) => "已停止。".into(),
+            (_, why) => why,
+        };
+        (e, why)
+    })
+}
+
 fn refusal(why: &str) -> String {
     match why {
+        "歷史版本" => "這是歷史版本，只能閱讀。可以另存新檔，或還原成目前的檔案。".into(),
         "二進位檔" => "二進位檔只能閱讀，無法編輯。".into(),
         "跟隨檔尾中" => "跟隨檔尾時無法編輯。請先停止跟隨。".into(),
         "索引未完成" => "行索引完成後才能編輯。".into(),
@@ -887,6 +1266,283 @@ fn trouble(error: &SaveError, cancelled: bool) -> (Ended, String) {
 mod tests {
     use super::*;
     use std::{fs, io::Write, time::Duration};
+    use stratapad_session::History;
+
+    fn view(rows: usize) -> Viewport {
+        Viewport {
+            top: 1,
+            left: 0,
+            rows,
+            width: 40,
+        }
+    }
+
+    fn show(doc: &mut Document, spot: Spot, reveal: bool) -> Frame {
+        let cancel = AtomicBool::new(false);
+        doc.frame(view(4), spot, false, false, reveal, &cancel)
+            .unwrap()
+    }
+
+    fn wait(doc: &mut Document) -> (Ended, Option<String>) {
+        let start = Instant::now();
+        while doc.saving() {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            doc.advance().unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        (doc.take_ended().unwrap().0, doc.notice.take())
+    }
+
+    fn shelf(dir: &Path, settings: stratapad_session::Settings) -> (Shelf, History) {
+        let history = History::new(dir.join("history"));
+        let shelf = Shelf::missing();
+        shelf.set(history.clone(), settings);
+        (shelf, history)
+    }
+
+    #[test]
+    fn saving_keeps_the_former_version_and_never_waits_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        fs::write(&path, "one\n").unwrap();
+        let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+        let mut doc = Document::open(&path, None, tx.clone()).unwrap();
+        let (kept, history) = shelf(dir.path(), Default::default());
+        let resume = |doc: &mut Document, shelf: Shelf| {
+            doc.resume(Before {
+                caret: (1, 0),
+                shelf,
+                ..Before::default()
+            })
+        };
+        resume(&mut doc, kept);
+        let edit = |doc: &mut Document| {
+            doc.run(vec![Command::Insert("x".into())], false).unwrap();
+            doc.run(vec![Command::Save(Save::default())], false)
+                .unwrap();
+            wait(doc)
+        };
+        let texts = || {
+            let versions = history.versions(&path).unwrap();
+            let text = |v: &stratapad_session::Version| fs::read_to_string(&v.file).unwrap();
+            versions.iter().map(text).collect::<Vec<_>>()
+        };
+        assert_eq!(edit(&mut doc), (Ended::Saved, None));
+        assert_eq!(edit(&mut doc), (Ended::Saved, None));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "xxone\n");
+        assert_eq!(texts(), ["xone\n", "one\n"]);
+        // A copy that has no name yet replaces nothing, so nothing is kept.
+        let copy = dir.path().join("copy.txt");
+        let save = Save {
+            path: Some(copy.clone()),
+            picked: true,
+            ..Save::default()
+        };
+        doc.run(vec![Command::Save(save.clone())], false).unwrap();
+        assert_eq!(wait(&mut doc), (Ended::Saved, None));
+        assert!(history.versions(&copy).unwrap().is_empty());
+        // A save that fails leaves no version of what is still in place.
+        fs::write(&copy, "foreign").unwrap();
+        doc.run(vec![Command::Insert("y".into())], false).unwrap();
+        doc.run(vec![Command::Save(Save::default())], false)
+            .unwrap();
+        assert_eq!(wait(&mut doc).0, Ended::Changed);
+        assert!(history.versions(&copy).unwrap().is_empty());
+        // The dialog asked before it returned a name in use. Without it nobody
+        // agreed to replace the file.
+        let second = Save {
+            picked: false,
+            ..save.clone()
+        };
+        doc.run(vec![Command::Save(second)], false).unwrap();
+        assert_eq!(wait(&mut doc).0, Ended::Changed);
+        doc.run(vec![Command::Save(save)], false).unwrap();
+        assert_eq!(wait(&mut doc).0, Ended::Saved);
+        let found = history.versions(&copy).unwrap();
+        assert_eq!(fs::read_to_string(&found[0].file).unwrap(), "foreign");
+        // Without a folder for them the text is saved anyway, and told once.
+        let mut doc = Document::open(&path, None, tx).unwrap();
+        resume(&mut doc, Shelf::missing());
+        let (ended, told) = edit(&mut doc);
+        assert!(ended == Ended::Saved && told.unwrap().contains("舊版無法保留"));
+        assert_eq!(edit(&mut doc), (Ended::Saved, None));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "xxxxone\n");
+    }
+
+    #[test]
+    fn restoring_keeps_what_is_there_or_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        let old = dir.path().join("old");
+        fs::write(&path, "new\r\n").unwrap();
+        fs::write(&old, "old\n").unwrap();
+        let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+        let open = |shelf: Shelf| {
+            let mut doc = Document::open(&path, None, tx.clone()).unwrap();
+            doc.resume(Before {
+                caret: (1, 0),
+                shelf,
+                ..Before::default()
+            });
+            doc.run(vec![Command::Insert("unsaved ".into())], false)
+                .unwrap();
+            doc
+        };
+        let settings = |history, exclude: &[&str]| stratapad_session::Settings {
+            history,
+            exclude: exclude.iter().map(|rule| rule.to_string()).collect(),
+            ..Default::default()
+        };
+        // Whatever stops the copy stops everything.
+        let (off, history) = shelf(dir.path(), settings(false, &[]));
+        let (excluded, _) = shelf(dir.path(), settings(true, &["a.*"]));
+        for shelf in [Shelf::missing(), off, excluded] {
+            let mut doc = open(shelf);
+            doc.run(vec![Command::Restore(old.clone())], false).unwrap();
+            let (ended, told) = wait(&mut doc);
+            assert_eq!(ended, Ended::Cancelled);
+            let told = told.unwrap();
+            assert!(
+                told.contains("沒有還原") && told.contains("沒有變更"),
+                "{told}"
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), "new\r\n");
+            let page = show(&mut doc, Spot::Line(1), false).page.rows;
+            assert_eq!(page[0], "unsaved new");
+            assert!(doc.dirty() && history.versions(&path).unwrap().is_empty());
+        }
+        let (kept, _) = shelf(dir.path(), settings(true, &[]));
+        // The version itself can be gone by now.
+        let mut doc = open(kept);
+        doc.run(vec![Command::Restore(dir.path().join("gone"))], false)
+            .unwrap();
+        assert_eq!(wait(&mut doc).0, Ended::Cancelled);
+        assert!(doc.dirty() && history.versions(&path).unwrap().is_empty());
+        doc.run(vec![Command::Restore(old)], false).unwrap();
+        let (ended, told) = wait(&mut doc);
+        assert!(ended == Ended::Saved && told.unwrap().contains("已還原"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "old\n");
+        assert_eq!(show(&mut doc, Spot::Line(1), false).page.rows[0], "old");
+        assert!(!doc.dirty() && !doc.conflict);
+        let versions = history.versions(&path).unwrap();
+        let text = |v: &stratapad_session::Version| fs::read_to_string(&v.file).unwrap();
+        let texts: Vec<_> = versions.iter().map(text).collect();
+        assert_eq!(texts, ["new\r\n", "unsaved new\r\n"]);
+    }
+
+    #[test]
+    fn a_former_version_is_only_read_until_it_gets_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("1");
+        fs::write(&old, "old\n").unwrap();
+        let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+        let mut doc = Document::open(&old, None, tx).unwrap();
+        doc.resume(Before {
+            caret: (1, 0),
+            version: true,
+            ..Before::default()
+        });
+        doc.run(
+            vec![Command::Allow(true), Command::Insert("x".into())],
+            false,
+        )
+        .unwrap();
+        let page = show(&mut doc, Spot::Line(1), false);
+        assert_eq!(page.locked, Some("歷史版本"));
+        assert!(page.notice.unwrap().contains("只能閱讀") && !doc.dirty());
+        let copy = dir.path().join("copy.txt");
+        doc.run(
+            vec![Command::Save(Save {
+                path: Some(copy.clone()),
+                picked: true,
+                ..Save::default()
+            })],
+            false,
+        )
+        .unwrap();
+        assert_eq!(wait(&mut doc).0, Ended::Saved);
+        doc.run(vec![Command::Insert("x".into())], false).unwrap();
+        assert!(doc.dirty() && doc.path() == copy);
+        assert_eq!(fs::read_to_string(old).unwrap(), "old\n");
+    }
+
+    #[test]
+    fn bookmarks_work_with_and_without_an_index() {
+        let path = std::env::temp_dir().join(format!("stratapad-marks-{}.txt", std::process::id()));
+        let body: String = (1..=30).map(|n| format!("row {n}\n")).collect();
+        for (body, indexed) in [(body.clone(), true), (format!("{body}\0"), false)] {
+            fs::write(&path, body).unwrap();
+            let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+            let mut doc = Document::open(&path, None, tx).unwrap();
+            doc.resume(Before {
+                caret: (1, 0),
+                // The file was longer the last time.
+                marks: [20, 500].into(),
+                ..Before::default()
+            });
+            let rows = Some((1, 4));
+            let first = show(&mut doc, Spot::Line(1), false);
+            assert!(first.looks.iter().all(|look| !look.marked));
+            doc.run(vec![Command::Mark(Some(3), rows)], false).unwrap();
+            let page = show(&mut doc, Spot::Line(1), false);
+            let marked: Vec<_> = page.looks.iter().map(|look| look.marked).collect();
+            assert_eq!(marked, [false, false, true, false]);
+            assert!(!doc.dirty(), "a bookmark is no change of the text");
+            let mut next = |forward, rows| {
+                let go = Command::NextMark { forward, rows };
+                doc.run(vec![go], false).unwrap();
+                let page = show(&mut doc, Spot::Line(rows.unwrap().0), true);
+                (doc.home().0, page.spot.line(None, 0).unwrap())
+            };
+            assert_eq!(next(true, rows), (3, 1));
+            let (line, top) = next(true, rows);
+            assert!(line == 20 && (top..top + 4).contains(&20), "{top}");
+            if indexed {
+                assert_eq!(next(true, Some((top, 4))).0, 3, "around the end");
+                assert_eq!(next(false, rows).0, 20, "and around the start");
+                let list = doc.list_marks(&AtomicBool::new(false)).unwrap().unwrap();
+                assert_eq!(list, [(3, "row 3".into()), (20, "row 20".into())]);
+                let stop = AtomicBool::new(true);
+                assert!(doc.list_marks(&stop).unwrap().is_none());
+            }
+            doc.run(
+                vec![Command::Mark(Some(3), rows), Command::ClearMarks],
+                false,
+            )
+            .unwrap();
+            assert!(doc.marks().is_empty());
+            // While following, the rows have no numbers.
+            doc.run(vec![Command::Mark(None, None)], true).unwrap();
+            assert!(doc.notice.take().unwrap().contains("停止跟隨"));
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_new_document_gets_its_file_with_the_first_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+        let mut doc = Document::blank(tx).unwrap();
+        doc.resume(Before::default());
+        assert!(!doc.changed(true) && !doc.dirty());
+        doc.run(vec![Command::Insert("第一行\n".into())], false)
+            .unwrap();
+        assert!(doc.dirty() && !doc.changed(true));
+        let path = dir.path().join("a.txt");
+        doc.run(
+            vec![Command::Save(Save {
+                path: Some(path.clone()),
+                picked: true,
+                ..Save::default()
+            })],
+            false,
+        )
+        .unwrap();
+        assert_eq!(wait(&mut doc).0, Ended::Saved);
+        let text = format!("第一行{}", platform::newline());
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        assert!(!doc.dirty() && doc.path() == path && !doc.changed(true));
+    }
 
     #[test]
     fn scrollbar_tracks_last_full_screen_and_short_files() {
