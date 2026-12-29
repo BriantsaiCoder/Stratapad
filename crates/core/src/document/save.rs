@@ -177,8 +177,10 @@ impl Snapshot {
         }
         // Look at once, so that nobody else's version is taken for this one.
         // The file is saved, even if a lost connection hides it now.
+        let id = Stamp::of(file.path())?.id;
         let look = || {
-            let found = Stamp::of(&path).ok().filter(|found| found.bytes == size);
+            let own = |found: &Stamp| found.bytes == size && found.id == id;
+            let found = Stamp::of(&path).ok().filter(own);
             found.unwrap_or(Stamp {
                 bytes: size,
                 modified: None,
