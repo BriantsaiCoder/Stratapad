@@ -3,14 +3,8 @@ use super::{
     buffer::{Piece, endings, read},
     *,
 };
-use crate::file_source::{draft, replace, settle};
-use std::{
-    fs::{self, Metadata},
-    io::Write,
-    path::PathBuf,
-    sync::atomic::AtomicU64,
-    time::SystemTime,
-};
+use crate::file_source::{draft, examine, replace, settle};
+use std::{fs, io::Write, path::PathBuf, sync::atomic::AtomicU64, time::SystemTime};
 
 /// How the document is written. Unchanged parts keep their bytes as long as
 /// the encoding stays the one they were read with.
@@ -34,14 +28,18 @@ impl Format {
 pub struct Stamp {
     pub bytes: u64,
     pub modified: Option<SystemTime>,
+    /// Tells files of the same size and time apart, where the disk can.
+    pub id: Option<(u64, u64)>,
 }
 
 impl Stamp {
-    pub fn new(meta: &Metadata) -> Self {
-        Self {
+    pub fn of(path: &Path) -> io::Result<Self> {
+        let (meta, id) = examine(path)?;
+        Ok(Self {
             bytes: meta.len(),
             modified: meta.modified().ok(),
-        }
+            id,
+        })
     }
 }
 
@@ -104,8 +102,8 @@ pub struct Snapshot {
 /// Remove the version that a save replaced. Return false and keep it if it is
 /// not the `expected` one, because then it is somebody else's only copy.
 fn retire(backup: &Path, expected: Option<&Stamp>) -> bool {
-    let foreign = expected.is_some_and(|stamp| match fs::metadata(backup) {
-        Ok(meta) => *stamp != Stamp::new(&meta),
+    let foreign = expected.is_some_and(|stamp| match Stamp::of(backup) {
+        Ok(found) => *stamp != found,
         Err(e) => e.kind() != io::ErrorKind::NotFound,
     });
     if !foreign {
@@ -151,8 +149,8 @@ impl Snapshot {
             }
             Err(e) => return Err(e.into()),
         };
-        let check = || match (known, path.metadata()) {
-            (Some(stamp), Ok(meta)) if *stamp != Stamp::new(&meta) => Err(SaveError::Changed),
+        let check = || match (known, Stamp::of(&path)) {
+            (Some(stamp), Ok(found)) if *stamp != found => Err(SaveError::Changed),
             (Some(_), Err(e)) if e.kind() == io::ErrorKind::NotFound => Err(SaveError::Changed),
             (Some(_), Err(e)) => Err(e.into()),
             _ => Ok(()),
@@ -180,12 +178,12 @@ impl Snapshot {
         // Look at once, so that nobody else's version is taken for this one.
         // The file is saved, even if a lost connection hides it now.
         let look = || {
-            let meta = fs::metadata(&path).ok().filter(|meta| meta.len() == size);
-            let unknown = Stamp {
+            let found = Stamp::of(&path).ok().filter(|found| found.bytes == size);
+            found.unwrap_or(Stamp {
                 bytes: size,
                 modified: None,
-            };
-            meta.map_or(unknown, |meta| Stamp::new(&meta))
+                id: None,
+            })
         };
         let (mut left, mut foreign) = (None, false);
         let stamp;
@@ -471,7 +469,7 @@ mod tests {
     fn open(path: &Path, label: &str) -> (Buffer, Stamp) {
         let source = FileSource::open_as(path, label).unwrap();
         let index = source.start_index().unwrap().finish(&source).unwrap();
-        let stamp = Stamp::new(&path.metadata().unwrap());
+        let stamp = Stamp::of(path).unwrap();
         (Buffer::new(index).unwrap(), stamp)
     }
 
@@ -598,6 +596,28 @@ mod tests {
             let gone = snapshot.save(path, &Same(stamp.clone()), &cancel, &progress);
             assert!(matches!(gone, Err(SaveError::Changed)) && !path.exists());
             assert!(buffer.dirty());
+        });
+    }
+
+    #[test]
+    fn another_file_of_the_same_size_and_time_is_not_replaced() {
+        alone(b"mine", |path| {
+            let (mut buffer, stamp) = open(path, "UTF-8");
+            insert(&mut buffer, 4, "!");
+            let (cancel, progress) = go();
+            let other = path.with_file_name("other");
+            fs::write(&other, b"them").unwrap();
+            let time = path.metadata().unwrap().modified().unwrap();
+            let file = File::options().write(true).open(&other).unwrap();
+            file.set_modified(time).unwrap();
+            drop(file);
+            fs::rename(other, path).unwrap();
+            assert_eq!(path.metadata().unwrap().modified().unwrap(), time);
+            let saved = buffer
+                .snapshot()
+                .save(path, &Same(stamp), &cancel, &progress);
+            assert!(matches!(saved, Err(SaveError::Changed)));
+            assert_eq!(fs::read(path).unwrap(), b"them");
         });
     }
 

@@ -2,7 +2,7 @@ use memmap2::Mmap;
 mod publish;
 mod replace;
 pub use publish::publish_fixture_dir;
-pub(crate) use replace::{DENIES_WRITING, draft, hold, replace, settle};
+pub(crate) use replace::{DENIES_WRITING, draft, examine, hold, replace, settle};
 use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom},

@@ -207,7 +207,7 @@ impl Frame {
 impl Document {
     pub fn open(path: &Path, label: Option<&str>, wake: SyncSender<()>) -> io::Result<Self> {
         let watch = Watch::new(path, wake.clone());
-        let modified = path.metadata()?.modified().ok();
+        let stamp = Stamp::of(path)?;
         let source = match label {
             Some(label) => FileSource::open_as(path, label)?,
             None => FileSource::open(path)?,
@@ -218,7 +218,7 @@ impl Document {
             path: path.into(),
             stamp: Stamp {
                 bytes: source.bytes(),
-                modified,
+                ..stamp
             },
             source,
             watch,
@@ -264,9 +264,9 @@ impl Document {
         let check = self.watch.unsure.swap(false, Ordering::AcqRel) || check;
         let (mut differs, mut gone) = (false, false);
         if check || replaced {
-            let meta = self.path.metadata();
-            gone = matches!(&meta, Err(e) if e.kind() == io::ErrorKind::NotFound);
-            differs = !meta.is_ok_and(|meta| Stamp::new(&meta) == self.stamp);
+            let found = Stamp::of(&self.path);
+            gone = matches!(&found, Err(e) if e.kind() == io::ErrorKind::NotFound);
+            differs = !found.is_ok_and(|found| found == self.stamp);
         }
         // The lock of an edited document keeps its text readable, whatever
         // happens to the file. It may be the only copy, or have a redo.

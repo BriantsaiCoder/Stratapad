@@ -1,8 +1,70 @@
 //! Protect an edited file from other writers, and swap in its saved version.
 use super::{File, Path, io};
+use std::fs::Metadata;
 
 /// Whether nobody can write into a file that `hold` keeps.
 pub(crate) const DENIES_WRITING: bool = cfg!(windows);
+
+/// Describe the file that `path` names now. The number belongs to this file
+/// only, even if another one takes its name. Not every disk has such numbers.
+#[cfg(windows)]
+pub(crate) fn examine(path: &Path) -> io::Result<(Metadata, Option<(u64, u64)>)> {
+    use std::{
+        ffi::c_void,
+        os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+        ptr::null_mut,
+    };
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(file: *mut c_void, info: *mut [u32; 13]) -> i32;
+        fn GetVolumeInformationByHandleW(
+            file: *mut c_void,
+            name: *mut u16,
+            name_size: u32,
+            serial: *mut u32,
+            longest: *mut u32,
+            flags: *mut u32,
+            system: *mut u16,
+            system_size: u32,
+        ) -> i32;
+    }
+    const SUPPORTS_OPEN_BY_FILE_ID: u32 = 0x0100_0000;
+    // Asking for no access works even while another program denies reading.
+    let Ok(file) = File::options().access_mode(0).open(path) else {
+        return Ok((path.metadata()?, None));
+    };
+    let handle = file.as_raw_handle();
+    let (mut info, mut flags) = ([0; 13], 0);
+    // SAFETY: The file stays open. The system writes 13 integers and the flags.
+    // It skips the pointers that are null.
+    let known = unsafe {
+        GetFileInformationByHandle(handle, &mut info) != 0
+            && GetVolumeInformationByHandleW(
+                handle,
+                null_mut(),
+                0,
+                null_mut(),
+                null_mut(),
+                &mut flags,
+                null_mut(),
+                0,
+            ) != 0
+    };
+    // On FAT the number tells the place in the folder, and a new name moves it.
+    let id = (known && flags & SUPPORTS_OPEN_BY_FILE_ID != 0).then(|| {
+        let [.., volume, _, _, _, high, low] = info;
+        (volume.into(), u64::from(high) << 32 | u64::from(low))
+    });
+    Ok((file.metadata()?, id))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn examine(path: &Path) -> io::Result<(Metadata, Option<(u64, u64)>)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = path.metadata()?;
+    let id = (meta.dev(), meta.ino());
+    Ok((meta, Some(id)))
+}
 
 /// Open the same file again and deny writing to others while it stays open.
 /// Renaming and deleting it stay possible, because they keep its bytes.
@@ -288,7 +350,7 @@ mod tests {
         buffer.edit(0..0, "x", Edit::Type, 0..0).unwrap();
         assert_eq!(write.open(&path).unwrap_err().raw_os_error(), Some(32));
 
-        let mut stamp = Stamp::new(&path.metadata().unwrap());
+        let mut stamp = Stamp::of(&path).unwrap();
         let (cancel, progress) = Default::default();
         // Another program keeps the file from being replaced.
         let reader = File::options().read(true).share_mode(1 | 2).open(&path);
@@ -330,13 +392,13 @@ mod tests {
         let index = source.start_index().unwrap().finish(&source).unwrap();
         let mut buffer = Buffer::new(index).unwrap();
         buffer.edit(4..4, "x", Edit::Type, 4..4).unwrap();
-        let stamp = Stamp::new(&path.metadata().unwrap());
+        let stamp = Stamp::of(&path).unwrap();
         // The lock denies writing, but not setting the time.
         let mut options = File::options();
         let other = options.access_mode(FILE_WRITE_ATTRIBUTES).open(&path);
         let time = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1 << 30);
         other.unwrap().set_modified(time).unwrap();
-        assert_ne!(stamp, Stamp::new(&path.metadata().unwrap()));
+        assert_ne!(stamp, Stamp::of(&path).unwrap());
 
         let (cancel, progress) = Default::default();
         let text = buffer.text(0..buffer.len(), &cancel).unwrap();
@@ -389,7 +451,7 @@ mod tests {
         let index = source.start_index().unwrap().finish(&source).unwrap();
         let mut buffer = Buffer::new(index).unwrap();
         buffer.edit(0..0, "x", Edit::Type, 0..0).unwrap();
-        let stamp = Stamp::new(&path.metadata().unwrap());
+        let stamp = Stamp::of(&path).unwrap();
         let (cancel, progress) = Default::default();
         let snapshot = buffer.snapshot();
         snapshot
@@ -418,7 +480,7 @@ mod tests {
         let index = source.start_index().unwrap().finish(&source).unwrap();
         let mut buffer = Buffer::new(index).unwrap();
         buffer.edit(0..0, "x", Edit::Type, 0..0).unwrap();
-        let stamp = Stamp::new(&path.metadata().unwrap());
+        let stamp = Stamp::of(&path).unwrap();
         let (cancel, progress) = Default::default();
         let snapshot = buffer.snapshot();
         let saved = snapshot.save(&path, &Expected::Same(stamp.clone()), &cancel, &progress);
