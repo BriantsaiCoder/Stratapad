@@ -139,20 +139,28 @@ const DISCARD: usize = 1;
 fn windows() {
     let (tx, events) = mpsc::channel();
     slint::platform::set_platform(Box::new(Screen(tx))).unwrap();
-    let scenes: [(&str, Scene); 7] = [
+    let scenes: [(&str, Scene); 12] = [
         ("messages stay", messages_stay_until_the_reader_goes_on),
         ("undo", undoing_everything_is_no_unsaved_change),
         ("quit", quitting_asks_about_what_was_typed_meanwhile),
-        ("last words", a_closed_tab_can_still_say_what_went_wrong),
+        ("blocked: close", a_closed_tab_can_still_say_what_went_wrong),
         ("two ways", closing_a_second_tab_does_not_forget_the_first),
         ("two windows", two_windows_do_not_undo_each_others_settings),
         ("gone", a_version_of_a_missing_file_opens_instead),
+        ("undo and leave", an_undone_edit_leaves_no_trace_behind),
+        ("bookmarks", giving_up_edits_puts_the_bookmarks_back),
+        (
+            "deleted",
+            quitting_asks_about_a_file_that_is_deleted_meanwhile,
+        ),
+        ("blocked: away", a_save_says_what_went_wrong_from_behind),
+        ("blocked: quit", quitting_waits_until_a_message_was_seen),
     ];
     let mut failed = Vec::new();
     for (name, scene) in scenes {
         let dir = tempfile::tempdir().unwrap();
-        // Only one of them cannot keep former versions.
-        let blocked = name == "last words";
+        // Some of them cannot keep former versions.
+        let blocked = name.starts_with("blocked");
         if blocked {
             fs::create_dir_all(dir.path().join("data")).unwrap();
             fs::write(dir.path().join("data/history"), "in the way").unwrap();
@@ -245,6 +253,114 @@ fn a_closed_tab_can_still_say_what_went_wrong(desk: &Desk) {
     );
 }
 
+fn a_save_says_what_went_wrong_from_behind(desk: &Desk) {
+    let (other, id) = (desk.open("b.txt"), desk.open("a.txt"));
+    desk.edit(id);
+    desk.shell.close(vec![id], false);
+    desk.shell.answer(SAVE);
+    desk.shell.select(other);
+    desk.until(|desk| desk.ui.get_tabs().row_count() == 1);
+    desk.rest();
+    let told = desk.told();
+    assert!(
+        told.contains("a.txt") && told.contains("舊版無法保留"),
+        "{told}"
+    );
+}
+
+fn quitting_waits_until_a_message_was_seen(desk: &Desk) {
+    let (a, b) = (desk.open("a.txt"), desk.open("b.txt"));
+    let start = || {
+        assert!(!desk.shell.quit());
+        desk.shell.answer(SAVE);
+        desk.until(|desk| desk.shell.done.get() || desk.asks("舊版無法保留"));
+        assert!(!desk.shell.done.get());
+    };
+    desk.edit(a);
+    start();
+    assert!(desk.asks("a.txt"));
+    // Staying is possible, and the next time starts over.
+    desk.shell.answer(1);
+    desk.rest();
+    assert!(!desk.shell.done.get() && desk.ui.get_tabs().row_count() == 2);
+    desk.edit(b);
+    start();
+    assert!(desk.asks("b.txt") && !desk.asks("a.txt"));
+    desk.shell.answer(0);
+    assert!(desk.shell.done.get());
+}
+
+fn an_undone_edit_leaves_no_trace_behind(desk: &Desk) {
+    let (other, id) = (desk.open("b.txt"), desk.open("a.txt"));
+    desk.edit(id);
+    desk.shell.submit(Action::Do(Command::Undo));
+    desk.shell.select(other);
+    desk.rest();
+    assert!(!desk.dirty(id));
+}
+
+fn giving_up_edits_puts_the_bookmarks_back(desk: &Desk) {
+    let id = desk.open("a.txt");
+    let kept = |desk: &Desk| desk.shell.state.borrow().session().tabs[0].clone();
+    let point = |line| Command::Point {
+        line,
+        column: 0,
+        select: false,
+    };
+    for command in [Command::Marks(vec![100]), point(50)] {
+        desk.shell.submit(Action::Do(command));
+    }
+    desk.until(|desk| (kept(desk).marks, kept(desk).caret) == (vec![100], (50, 0)));
+    let push = |desk: &Desk| {
+        for command in [point(1), Command::Insert("\n".repeat(5))] {
+            desk.shell.submit(Action::Do(command));
+        }
+        desk.until(|desk| desk.ui.get_dirty());
+        desk.rest();
+        // What the next run would find on disk has not moved.
+        assert_eq!(kept(desk).marks, [100]);
+    };
+    let there = |desk: &Desk| {
+        desk.until(|desk| desk.ui.get_ready() && !desk.ui.get_dirty());
+        desk.rest();
+        assert_eq!(kept(desk).marks, [100]);
+    };
+    push(desk);
+    desk.shell.reload(String::new());
+    desk.shell.answer(DISCARD);
+    there(desk);
+    push(desk);
+    desk.shell.close(vec![id], false);
+    desk.shell.answer(DISCARD);
+    desk.shell.reopen_tab();
+    there(desk);
+    // Once they are saved, the lines are where the edits moved them.
+    for command in [point(1), Command::Insert("\n".repeat(5))] {
+        desk.shell.submit(Action::Do(command));
+    }
+    desk.shell.save();
+    desk.until(|desk| !desk.ui.get_saving() && !desk.ui.get_dirty());
+    desk.until(|desk| kept(desk).marks == [105]);
+}
+
+fn quitting_asks_about_a_file_that_is_deleted_meanwhile(desk: &Desk) {
+    let (clean, id) = (desk.open("a.txt"), desk.open("b.txt"));
+    // Even an undone edit keeps the text readable once the file is gone.
+    desk.edit(clean);
+    desk.shell.submit_to(clean, Action::Do(Command::Undo));
+    desk.edit(id);
+    desk.until(|desk| desk.dirty(id) && !desk.dirty(clean));
+    assert!(!desk.shell.quit());
+    assert!(desk.asks("b.txt"));
+    fs::remove_file(desk.dir.join("a.txt")).unwrap();
+    desk.until(|desk| desk.dirty(clean));
+    desk.shell.answer(DISCARD);
+    assert!(!desk.shell.done.get() && desk.asks("a.txt"));
+    // Its content is only here, so it can be written again.
+    desk.shell.answer(DISCARD);
+    assert!(desk.shell.done.get());
+}
+
 fn closing_a_second_tab_does_not_forget_the_first(desk: &Desk) {
     let (clean, id, dirty) = (desk.open("b.txt"), desk.open("a.txt"), desk.open("c.txt"));
     desk.edit(id);
@@ -268,9 +384,12 @@ fn two_windows_do_not_undo_each_others_settings(desk: &Desk) {
     let second = Desk::new(desk.events, &desk.dir, "data");
     assert!(second.told().contains("另一個"), "{}", second.told());
     assert!(desk.told().is_empty());
-    assert!(desk.shell.exclude("*.one"));
+    assert_eq!(desk.shell.exclude("*.one"), "");
     desk.shell.flush();
-    assert!(second.shell.exclude("*.two"));
+    assert_eq!(second.shell.exclude("*.two"), "");
+    for part in ["", "logs/*.txt", "a\\b", "c:"] {
+        assert!(!second.shell.exclude(part).is_empty(), "{part}");
+    }
     second.shell.flush();
     desk.shell.change(|now| now.history = false);
     desk.shell.flush();
@@ -285,11 +404,11 @@ fn two_windows_do_not_undo_each_others_settings(desk: &Desk) {
     let away = desk.dir.join("away");
     fs::rename(&config, &away).unwrap();
     fs::write(&config, "in the way").unwrap();
-    assert!(desk.shell.exclude("*.three"));
+    assert_eq!(desk.shell.exclude("*.three"), "");
     desk.shell.flush();
     fs::remove_file(&config).unwrap();
     fs::rename(&away, &config).unwrap();
-    assert!(desk.shell.exclude("*.four"));
+    assert_eq!(desk.shell.exclude("*.four"), "");
     desk.shell.flush();
     let exclude = store.settings().0.exclude;
     assert_eq!(exclude, ["*.one", "*.two", "*.three", "*.four"]);

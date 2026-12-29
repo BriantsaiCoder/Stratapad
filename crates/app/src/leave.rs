@@ -51,6 +51,7 @@ enum Choice {
     Discard,
     Stop,
     Restore,
+    End,
     Stay,
 }
 
@@ -66,6 +67,7 @@ impl Choice {
             Self::Discard => "不儲存",
             Self::Stop => "停止儲存",
             Self::Restore => "還原",
+            Self::End => "結束",
             Self::Stay => "取消",
         }
     }
@@ -84,6 +86,8 @@ pub enum Step {
     StopSaving,
     /// Replace the file with this version.
     Restore(PathBuf),
+    /// The reader has seen the last messages.
+    End,
     Done,
 }
 
@@ -148,6 +152,13 @@ impl Leave {
         self.ask(text, &[Choice::Restore, Choice::Stay], 1)
     }
 
+    /// Show what no tab can tell any more once the program has ended.
+    pub fn end(&mut self, messages: &[String]) -> Step {
+        self.after = Some(After::Close);
+        let text = format!("{}\n要結束 Stratapad 嗎？", messages.join("\n"));
+        self.ask(text, &[Choice::End, Choice::Stay], 0)
+    }
+
     pub fn answer(&mut self, choice: usize) -> Step {
         let Some(choice) = self.choices.get(choice).copied() else {
             return Step::Done;
@@ -165,6 +176,10 @@ impl Leave {
             Choice::SaveAs => Step::SaveAs { utf8: save.utf8 },
             Choice::SaveAsUtf8 => Step::SaveAs { utf8: true },
             Choice::Discard => self.after.take().map_or(Step::Done, Step::Go),
+            Choice::End => {
+                self.after = None;
+                Step::End
+            }
             Choice::Restore => Step::Restore(std::mem::take(&mut self.version)),
             Choice::Stop => {
                 self.after = None;

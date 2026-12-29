@@ -78,6 +78,8 @@ struct Plan {
     quit: bool,
     /// What the reader gave up: the tabs, each with its last edit.
     given_up: Vec<(i32, u64)>,
+    /// What to tell before the window closes.
+    messages: Vec<String>,
 }
 
 type Change = Box<dyn Fn(&mut Settings) + Send>;
@@ -215,14 +217,18 @@ fn read(store: Store) -> Loaded {
             "設定檔無法讀取，所以暫停保留舊版。請到「檔案 → 資料與隱私」確認設定。".to_owned(),
         );
     }
-    let mut lock = store.lock().unwrap_or_else(|e| {
-        trouble.push(unwritable(&e));
-        None
-    });
-    if lock.is_none() && trouble.is_empty() {
-        trouble
-            .push("已有另一個 Stratapad 視窗。這個視窗的分頁、書籤和最近開啟清單不會保留。".into());
-    }
+    let mut lock = match store.lock() {
+        Ok(lock) => {
+            if lock.is_none() {
+                trouble.push(format!("已有另一個 Stratapad 視窗。{FORGETS}"));
+            }
+            lock
+        }
+        Err(e) => {
+            trouble.push(unwritable(&e));
+            None
+        }
+    };
     let mut session = Session::default();
     if lock.is_some() {
         let bad;
@@ -232,6 +238,7 @@ fn read(store: Store) -> Loaded {
             if store.data.join("session.json").exists() {
                 // It may be fine next time, so do not replace it.
                 lock = None;
+                trouble.push(FORGETS.into());
             }
         }
     }
@@ -243,6 +250,8 @@ fn read(store: Store) -> Loaded {
         trouble: (!trouble.is_empty()).then(|| trouble.concat()),
     }
 }
+
+const FORGETS: &str = "這個視窗的分頁、書籤和最近開啟清單不會保留。";
 
 fn unwritable(e: &io::Error) -> String {
     format!(
@@ -612,11 +621,11 @@ impl Shell {
         let running = {
             let mut state = self.state.borrow_mut();
             if state.plan.is_none() || quit {
-                let given_up = Vec::new();
                 state.plan = Some(Plan {
                     ids: Vec::new(),
                     quit,
-                    given_up,
+                    given_up: Vec::new(),
+                    messages: Vec::new(),
                 });
                 false
             } else {
@@ -652,7 +661,7 @@ impl Shell {
 
     fn go_on(&self) {
         loop {
-            let (next, quit) = {
+            let (next, quit, messages) = {
                 let mut state = self.state.borrow_mut();
                 let Some(mut plan) = state.plan.take() else {
                     return;
@@ -667,7 +676,12 @@ impl Shell {
                     };
                     plan.ids = state.tabs.iter().filter(open).map(|tab| tab.id).collect();
                 }
-                let next = (plan.ids.first().copied(), plan.quit);
+                let mut messages = Vec::new();
+                if plan.ids.is_empty() && !plan.messages.is_empty() {
+                    messages = std::mem::take(&mut plan.messages);
+                    plan.ids.push(state.active);
+                }
+                let next = (plan.ids.first().copied(), plan.quit, messages);
                 state.plan = Some(plan);
                 next
             };
@@ -678,6 +692,11 @@ impl Shell {
                 }
                 return;
             };
+            if !messages.is_empty() {
+                self.with(id, |tab| tab.leave.end(&messages));
+                self.present();
+                return;
+            }
             if self.busy(id) {
                 self.select(id);
                 self.leave(id, After::Close);
@@ -696,10 +715,8 @@ impl Shell {
     fn settle(&self, id: i32) {
         let quit = {
             let mut state = self.state.borrow_mut();
-            let typed = state.tab(id).map(|tab| tab.request().typed);
             state.plan.as_mut().is_some_and(|plan| {
                 plan.ids.retain(|other| *other != id);
-                plan.given_up.extend(typed.map(|typed| (id, typed)));
                 plan.quit
             })
         };
@@ -820,9 +837,12 @@ impl Shell {
 
     pub fn answer(&self, choice: usize) {
         let id = self.active();
-        if let Some(step) = self.with(id, |tab| tab.leave.answer(choice)) {
-            self.proceed(id, step);
+        let step = self.with(id, |tab| (tab.leave.answer(choice), tab.request().typed));
+        let Some((step, typed)) = step else { return };
+        if let (Step::Go(After::Close), Some(plan)) = (&step, &mut self.state.borrow_mut().plan) {
+            plan.given_up.push((id, typed));
         }
+        self.proceed(id, step);
     }
 
     pub fn saved(&self, id: i32, code: i32, why: &str, dirty: bool) {
@@ -835,10 +855,21 @@ impl Shell {
         }
         let step = self.with(id, |tab| {
             tab.saving = false;
-            let name = tab.request().name();
-            tab.leave.saved(ended, why, &name, dirty)
+            let (name, notice) = {
+                let req = tab.request();
+                (req.name(), req.notice.clone())
+            };
+            (tab.leave.saved(ended, why, &name, dirty), name, notice)
         });
-        let Some(step) = step else { return };
+        let Some((step, name, notice)) = step else {
+            return;
+        };
+        let message = notice.as_ref().map(|notice| format!("「{name}」{notice}"));
+        if let Some(plan) = &mut self.state.borrow_mut().plan
+            && plan.quit
+        {
+            plan.messages.extend(message.clone());
+        }
         if ended == Ended::Saved {
             let path = self.with(id, |tab| tab.request().entry()).flatten();
             if let Some(entry) = path {
@@ -852,6 +883,15 @@ impl Shell {
         }
         self.refresh();
         self.proceed(id, step);
+        if self.with(id, |_| ()).is_none() {
+            // Only another tab can still show it.
+            message.into_iter().for_each(|message| self.tell(&message));
+        } else if id == self.active()
+            && let Some(notice) = notice
+        {
+            // The page that brings it may be there already.
+            ui.set_read_error(notice.into());
+        }
     }
 
     fn proceed(&self, id: i32, step: Step) {
@@ -875,7 +915,7 @@ impl Shell {
         let mut gone = false;
         match step {
             Step::Ask | Step::Done => {}
-            Step::Go(After::Close) => {
+            Step::Go(After::Close) | Step::End => {
                 self.settle(id);
                 gone = true;
             }
@@ -1439,13 +1479,15 @@ impl Shell {
         self.list_versions();
     }
 
-    /// Return whether the rule was taken.
-    pub fn exclude(&self, rule: &str) -> bool {
+    /// Return why the rule was not taken, or nothing.
+    pub fn exclude(&self, rule: &str) -> &'static str {
         let rule = rule.trim().trim_matches('"');
-        // Part of a path would never match anything.
-        let usable = Path::new(rule).is_absolute() || !rule.contains(['/', '\\', ':']);
-        if rule.is_empty() || !usable {
-            return false;
+        if rule.is_empty() {
+            return "請輸入檔名規則或完整路徑。";
+        }
+        if !Path::new(rule).is_absolute() && rule.contains(['/', '\\', ':']) {
+            // Part of a path would never match anything.
+            return "沒有加入。資料夾請用完整路徑，檔名規則不能含有 /、\\ 或 :。";
         }
         let rule = rule.to_owned();
         self.change(move |settings| {
@@ -1453,7 +1495,7 @@ impl Shell {
                 settings.exclude.push(rule.clone());
             }
         });
-        true
+        ""
     }
 
     pub fn include(&self, at: usize) {
@@ -1497,6 +1539,29 @@ mod gui;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_that_keeps_nothing_always_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store {
+            config: dir.path().join("config"),
+            data: dir.path().join("data"),
+        };
+        // The list of open files cannot be read or moved away.
+        fs::create_dir_all(store.data.join("session.json")).unwrap();
+        fs::create_dir_all(store.data.join("session.bad/x")).unwrap();
+        let told = |loaded: &Loaded| loaded.trouble.clone().unwrap_or_default();
+        let first = read(store.clone());
+        assert!(first.lock.is_none() && told(&first).contains("不會保留"));
+        fs::remove_dir(store.data.join("session.json")).unwrap();
+        // Two things can be wrong at once.
+        let first = read(store.clone());
+        assert!(first.lock.is_some() && first.trouble.is_none());
+        fs::create_dir_all(&store.config).unwrap();
+        fs::write(store.config.join("settings.json"), "{").unwrap();
+        let second = told(&read(store));
+        assert!(second.contains("設定檔") && second.contains("另一個"));
+    }
 
     #[test]
     fn files_with_one_name_are_told_apart_by_their_folders() {

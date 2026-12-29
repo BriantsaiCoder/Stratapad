@@ -122,7 +122,12 @@ struct Saving {
     path: PathBuf,
     /// The format to return to if the save fails.
     before: Option<Format>,
+    /// The places in the text that is written.
+    places: Places,
 }
+
+/// The caret and the bookmarks.
+type Places = ((u64, usize), BTreeSet<u64>);
 
 /// What a document takes over from the last time it was open.
 #[derive(Clone, Default)]
@@ -150,6 +155,8 @@ pub struct Document {
     marks: BTreeSet<u64>,
     /// A line to show without an index, which knows no caret.
     leap: Option<u64>,
+    /// The places in the text on disk, while there are unsaved edits.
+    places: Places,
     /// Edits so far, to notice that the text of a bookmark may have changed.
     edits: u64,
     version: bool,
@@ -295,6 +302,7 @@ impl Document {
             home: (1, 0),
             marks: BTreeSet::new(),
             leap: None,
+            places: ((1, 0), BTreeSet::new()),
             edits: 0,
             version: false,
             shelf: Shelf::default(),
@@ -350,6 +358,17 @@ impl Document {
 
     pub fn marks(&self) -> &BTreeSet<u64> {
         self.index.as_ref().map_or(&self.marks, |b| &b.marks)
+    }
+
+    /// The caret and the bookmarks for whoever reads the file from disk again.
+    pub fn places(&self) -> (&(u64, usize), &BTreeSet<u64>) {
+        if self.index.as_ref().is_some_and(Buffer::dirty) {
+            (&self.places.0, &self.places.1)
+        } else if self.index.is_some() {
+            (&self.caret.at, self.marks())
+        } else {
+            (&self.home, &self.marks)
+        }
     }
 
     /// Changes whenever the text next to the bookmarks may have changed.
@@ -539,10 +558,16 @@ impl Document {
                 Command::Save(save) => self.save(save),
                 Command::StopSaving => self.stop_saving(),
                 Command::Restore(version) => self.restore(version, follow),
-                Command::ClearMarks => match self.index.as_mut() {
-                    Some(buffer) => buffer.clear_marks(),
-                    None => self.marks.clear(),
-                },
+                Command::ClearMarks => {
+                    self.places.1.clear();
+                    if let Some(saving) = &mut self.saving {
+                        saving.places.1.clear();
+                    }
+                    match self.index.as_mut() {
+                        Some(buffer) => buffer.clear_marks(),
+                        None => self.marks.clear(),
+                    }
+                }
                 Command::Marks(lines) => {
                     let last = self.last_line();
                     let known = lines.into_iter().filter(|line| *line <= last);
@@ -566,6 +591,9 @@ impl Document {
                         }
                         continue;
                     };
+                    if command.edits() && !buffer.dirty() {
+                        self.places = (self.caret.at, buffer.marks.clone());
+                    }
                     self.moved |= command.reveals();
                     self.edits += u64::from(command.edits());
                     match self.caret.run(buffer, command) {
@@ -671,6 +699,7 @@ impl Document {
         }
         let (size, encoding) = (buffer.len(), before.encoding.name());
         let snapshot = Arc::new(buffer.snapshot());
+        let places = (self.caret.at, buffer.marks.clone());
         let expected = match (save.overwrite, &save.path) {
             (true, _) => Expected::Any,
             // A name that was free when it was picked may be taken by now.
@@ -684,6 +713,7 @@ impl Document {
             let wake = self.wake.clone();
             move || {
                 let kept = match path.try_exists() {
+                    _ if cancel.load(Ordering::Relaxed) => Ok(None),
                     Ok(false) => Ok(None),
                     _ => shelf.keep(&path, encoding),
                 };
@@ -720,6 +750,7 @@ impl Document {
             size,
             path,
             before: Some(before),
+            places,
         });
     }
 
@@ -783,6 +814,7 @@ impl Document {
             size: 1,
             path: self.path.clone(),
             before: None,
+            places: Places::default(),
         });
     }
 
@@ -795,6 +827,11 @@ impl Document {
     /// How the last save ended, once.
     pub fn take_ended(&mut self) -> Option<(Ended, String)> {
         self.ended.take()
+    }
+
+    /// What no page has told yet.
+    pub fn take_notice(&mut self) -> Option<String> {
+        self.notice.take()
     }
 
     fn finish_saving(&mut self, saving: Saving) {
@@ -817,6 +854,7 @@ impl Document {
                 let left = left.map(|left| leftover(left, saved.foreign));
                 self.notice = left.or(told).or(self.notice.take());
                 buffer.saved(snapshot);
+                self.places = saving.places;
                 self.stamp = saved.stamp;
                 self.detached = true;
                 (self.conflict, self.gone) = (false, false);
@@ -1602,6 +1640,33 @@ mod tests {
             (page_text(&mut doc).as_str(), doc.encoding()),
             ("one", "UTF-16LE")
         );
+    }
+
+    #[test]
+    fn unsaved_text_that_grows_when_it_is_written_is_too_large() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        fs::write(&path, b"\xff\xfea\0").unwrap();
+        let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+        let mut doc = Document::open(&path, None, tx).unwrap();
+        let (shelf, history) = shelf(dir.path(), Default::default());
+        doc.resume(Before {
+            caret: (1, 0),
+            shelf,
+            ..Before::default()
+        });
+        doc.run(vec![Command::Save(Save::default())], false)
+            .unwrap();
+        // Six million letters have twice as many bytes in this encoding.
+        doc.run(vec![Command::Insert("b".repeat(6_000_000))], false)
+            .unwrap();
+        let version = dir.path().join("version.txt");
+        fs::write(&version, "old").unwrap();
+        doc.take_ended();
+        doc.run(vec![Command::Restore(version)], false).unwrap();
+        let (_, told) = wait(&mut doc);
+        assert!(told.unwrap().contains("超過 10 MB"));
+        assert!(doc.dirty() && history.versions(&path).unwrap().is_empty());
     }
 
     #[test]

@@ -529,7 +529,7 @@ fn connect(ui: &Pad, shell: &Rc<Shell>, typing: bool) {
     on!(on_clear_recent, |s| s.clear_recent());
     on!(on_show_folder, |s, data| s.show_folder(data));
     let rules = shell.clone();
-    ui.on_add_exclude(move |rule| rules.exclude(&rule));
+    ui.on_add_exclude(move |rule| rules.exclude(&rule).into());
     let (weak, open) = (ui.as_weak(), shell.clone());
     ui.on_open_file(move || {
         let Some(ui) = weak.upgrade() else { return };

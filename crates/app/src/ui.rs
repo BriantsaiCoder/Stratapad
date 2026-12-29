@@ -177,7 +177,9 @@ slint::slint! {
         callback restore-version(int);
         callback original-found();
         in-out property <bool> privacy;
-        changed privacy => { root.focus-document(); }
+        changed privacy => { root.refusal = ""; root.focus-document(); }
+        // Why the last rule was not taken.
+        property <string> refusal;
         in property <string> settings-folder;
         in property <string> data-folder;
         in property <bool> restore;
@@ -185,7 +187,7 @@ slint::slint! {
         in property <[string]> exclude;
         callback set-restore(bool);
         callback set-history(bool);
-        callback add-exclude(string) -> bool;
+        callback add-exclude(string) -> string;
         callback exclude-current(bool);
         callback remove-exclude(int);
         callback clear-recent();
@@ -768,12 +770,14 @@ slint::slint! {
                                 spacing: 8px;
                                 rule := LineEdit {
                                     placeholder-text: "檔名規則或完整路徑，例如 *.sql"; horizontal-stretch: 1;
-                                    accepted => { if (root.add-exclude(self.text)) { self.text = ""; } }
+                                    accepted => { root.refusal = root.add-exclude(self.text); if (root.refusal == "") { self.text = ""; } }
+                                    edited => { root.refusal = ""; }
                                 }
-                                Button { text: "加入"; enabled: rule.text != ""; clicked => { if (root.add-exclude(rule.text)) { rule.text = ""; } } }
+                                Button { text: "加入"; enabled: rule.text != ""; clicked => { rule.accepted(rule.text); } }
                                 Button { text: "排除目前檔案"; enabled: root.opened; clicked => { root.exclude-current(false); } }
                                 Button { text: "排除所在資料夾"; enabled: root.opened; clicked => { root.exclude-current(true); } }
                             }
+                            if root.refusal != "": Text { wrap: word-wrap; font-weight: 600; text: root.refusal; }
                             Text { text: "最近開啟"; font-weight: 600; }
                             HorizontalLayout {
                                 spacing: 8px;

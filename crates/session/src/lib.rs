@@ -8,7 +8,7 @@ use std::{
     fs, io,
     io::{Read, Write},
     path::{Path, PathBuf},
-    time::SystemTime,
+    time::{SystemTime, UNIX_EPOCH},
 };
 pub use stratapad_core::fold;
 
@@ -149,6 +149,11 @@ impl Store {
     pub fn save_session(&self, session: &Session) -> io::Result<()> {
         // JSON has no way to write a name that is not Unicode.
         let mut session = session.clone();
+        // Nor is there one for a time before 1970.
+        let writable = |near: &Near| near.modified.is_none_or(|time| time >= UNIX_EPOCH);
+        for tab in &mut session.tabs {
+            tab.near = tab.near.take().filter(writable);
+        }
         let active = session.active;
         let before = session.tabs.iter().take(active);
         session.active -= before.filter(|t| t.path.to_str().is_none()).count();
@@ -256,6 +261,29 @@ mod tests {
         fs::write(&path, r#"{"restore": false, "later": 1}"#).unwrap();
         let (settings, error) = store.settings();
         assert!(!settings.restore && settings.history && error.is_none());
+    }
+
+    #[test]
+    fn a_file_from_before_1970_does_not_stop_the_session() {
+        let (_dir, store) = store();
+        let old = UNIX_EPOCH - std::time::Duration::from_secs(1);
+        let tab = |modified| Entry {
+            path: "a.log".into(),
+            near: Some(Near {
+                line: 1,
+                at: 3,
+                bytes: 99,
+                modified: Some(modified),
+            }),
+            ..Entry::default()
+        };
+        let session = Session {
+            tabs: vec![tab(old), tab(SystemTime::now())],
+            ..Session::default()
+        };
+        store.save_session(&session).unwrap();
+        let tabs = store.session().0.tabs;
+        assert!(tabs[0].near.is_none() && tabs[1] == session.tabs[1]);
     }
 
     #[test]

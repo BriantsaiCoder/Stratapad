@@ -45,7 +45,8 @@ pub struct Request {
     /// The name of a document that has no file yet.
     pub blank: Option<String>,
     pub origin: Option<Origin>,
-    /// Where the caret and the bookmarks are, as far as the worker knows.
+    /// Where the caret and the bookmarks are in the text on disk, as far as the
+    /// worker knows. Whoever gives up unsaved changes goes on from there.
     pub caret: (u64, usize),
     pub marks: BTreeSet<u64>,
     pub near: Option<Near>,
@@ -518,10 +519,13 @@ pub fn worker(
         saving = busy;
         req.dirty = document.as_ref().is_some_and(Document::dirty);
         // This page may never be shown, but the message has to be.
-        let mut notice = match &mut result {
-            Ok(Some(frame)) => frame.notice.take(),
+        let mut notice = match (&mut result, &mut document) {
+            (Ok(Some(frame)), _) => frame.notice.take(),
+            // Nor may there be a page at all.
+            (_, Some(doc)) if ended.is_some() => doc.take_notice(),
             _ => None,
         };
+        let mut settled = false;
         let mut latest = requests.lock().expect("request mutex");
         // Otherwise the reader has left this document in the meantime.
         if latest.generation == generation {
@@ -529,16 +533,18 @@ pub fn worker(
             if latest.hidden && latest.edited.is_some_and(|r| r <= req.revision) {
                 // No page will come that answers it.
                 latest.edited = None;
+                settled = true;
             }
             if let Some(doc) = &document {
-                latest.caret = doc.home();
+                let (caret, marks) = doc.places();
+                latest.caret = *caret;
+                if latest.marks != *marks {
+                    latest.marks = marks.clone();
+                }
                 if let Ok(Some(frame)) = &result
                     && let Some(near) = doc.near(frame.spot)
                 {
                     latest.near = Some(near);
-                }
-                if latest.marks != *doc.marks() {
-                    latest.marks = doc.marks().clone();
                 }
             }
             if ended.is_none() && notice.is_some() {
@@ -550,35 +556,21 @@ pub fn worker(
             }
         }
         drop(latest);
-        if std::mem::replace(&mut unsaved, req.dirty) != req.dirty {
+        if std::mem::replace(&mut unsaved, req.dirty) != req.dirty || settled {
             let tell = |ui: Pad| ui.invoke_tabs_changed();
             if window.upgrade_in_event_loop(tell).is_err() {
                 break;
             }
         }
         if let Some((ended, why)) = ended {
-            let (latest, revision, name) = (requests.clone(), req.revision, req.name());
+            let (latest, revision) = (requests.clone(), req.revision);
             let tell = move |ui: Pad| {
                 let dirty = {
-                    let req = latest.lock().expect("request mutex");
+                    let mut req = latest.lock().expect("request mutex");
+                    req.notice = notice.or(req.notice.take());
                     req.dirty || req.edited.is_some_and(|r| r > revision)
                 };
                 ui.invoke_save_done(id, ended as i32, why.into(), dirty);
-                // The end of a save clears the message line, even if the page
-                // that came with it is already there.
-                if let Some(notice) = notice {
-                    let mut latest = latest.lock().expect("request mutex");
-                    if latest.closed {
-                        // Only another tab can still show it.
-                        drop(latest);
-                        ui.invoke_trouble(format!("「{name}」{notice}").into());
-                        return;
-                    }
-                    if !latest.hidden {
-                        ui.set_read_error(notice.as_str().into());
-                    }
-                    latest.notice = Some(notice);
-                }
             };
             if window.upgrade_in_event_loop(tell).is_err() {
                 break;

@@ -5,7 +5,7 @@ use std::{
     fs, io,
     io::{Read, Write},
     path::{Component, Path, PathBuf},
-    sync::{Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use stratapad_core::{FileSource, Snapshot};
@@ -77,7 +77,7 @@ pub struct Rules {
     places: Vec<PathBuf>,
     /// The places, and where links or mapped drives among them led a moment
     /// ago. Asking a disk that is out of reach can take long.
-    patterns: Mutex<Option<(Instant, Vec<String>)>>,
+    patterns: Mutex<Option<(Instant, Arc<Vec<String>>)>>,
 }
 
 impl Rules {
@@ -105,20 +105,25 @@ impl Rules {
         if self.names.iter().any(|rule| matches(rule, &own)) {
             return true;
         }
-        let mut known = self.patterns.lock().unwrap_or_else(PoisonError::into_inner);
-        let fresh = |known: &mut (Instant, _)| known.0.elapsed() < LEADS;
-        let (_, patterns) = match known.take_if(fresh) {
-            Some(fresh) => known.insert(fresh),
-            None => {
-                let real = self.places.iter().filter_map(|place| resolved(place));
-                let all = self.places.iter().cloned().chain(real);
-                let all = all.map(|place| plain(&place)).collect();
-                known.insert((Instant::now(), all))
-            }
-        };
+        let patterns = self.patterns();
         let path = PathBuf::from(plain(path));
         let mut places = path.ancestors().map(Path::to_string_lossy);
         places.any(|place| patterns.iter().any(|rule| matches(rule, &place)))
+    }
+
+    fn patterns(&self) -> Arc<Vec<String>> {
+        let known = || self.patterns.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((since, patterns)) = &*known()
+            && since.elapsed() < LEADS
+        {
+            return patterns.clone();
+        }
+        // No other save has to wait while this one asks a slow disk.
+        let real = self.places.iter().filter_map(|place| resolved(place));
+        let all = self.places.iter().cloned().chain(real);
+        let all = Arc::new(all.map(|place| plain(&place)).collect());
+        *known() = Some((Instant::now(), Arc::clone(&all)));
+        all
     }
 }
 
@@ -214,10 +219,7 @@ impl History {
         }
         let mut draft = self.draft(&whole)?;
         // It may be growing.
-        let size = io::copy(&mut (&mut file).take(FILE_LIMIT + 1), &mut draft)?;
-        if size > FILE_LIMIT {
-            return Ok(Kept::TooLarge);
-        }
+        io::copy(&mut (&mut file).take(FILE_LIMIT + 1), &mut draft)?;
         if let Ok(modified) = meta.modified() {
             draft.as_file().set_modified(modified)?;
         }
@@ -256,13 +258,13 @@ impl History {
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let mut file = tempfile::Builder::new().prefix(DRAFT).tempfile_in(&dir)?;
+                let mut file = unfinished(&dir)?;
                 file.write_all(&serde_json::to_vec(&Origin { path })?)?;
                 file.persist(origin).map_err(|e| e.error)?;
             }
             Err(e) => return Err(e),
         }
-        tempfile::Builder::new().prefix(DRAFT).tempfile_in(dir)
+        unfinished(&dir)
     }
 
     /// The versions of a file, the newest one first.
@@ -319,9 +321,19 @@ impl History {
     }
 }
 
+/// A file that is no version yet. Its name tells when it was started, because
+/// its date is that of the file it is copied from.
+fn unfinished(dir: &Path) -> io::Result<tempfile::NamedTempFile> {
+    let prefix = format!("{DRAFT}{}-", millis(SystemTime::now()));
+    tempfile::Builder::new().prefix(&prefix).tempfile_in(dir)
+}
+
 /// Keep a finished copy, unless its content has to stay out. It counts as a
 /// version once it has its final name.
 fn publish(mut draft: tempfile::NamedTempFile, encoding: Option<&str>) -> io::Result<Kept> {
+    if draft.as_file().metadata()?.len() > FILE_LIMIT {
+        return Ok(Kept::TooLarge);
+    }
     if secret(fs::File::open(draft.path())?)? {
         return Ok(Kept::Excluded);
     }
@@ -385,13 +397,15 @@ fn list(dir: &Path) -> io::Result<Vec<Version>> {
 
 /// Remove what an interrupted copy left behind.
 fn drop_drafts(dir: &Path, now: SystemTime) {
+    let day = 86_400_000;
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-        let draft = entry.file_name().to_string_lossy().starts_with(DRAFT);
-        let old = |meta: fs::Metadata| {
-            let age = now.duration_since(meta.modified().ok()?).ok()?;
-            Some(age > Duration::from_secs(86400))
-        };
-        if draft && entry.metadata().ok().and_then(old) == Some(true) {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let started = name.strip_prefix(DRAFT).and_then(|rest| {
+            let (started, _) = rest.split_once('-')?;
+            started.parse::<u64>().ok()
+        });
+        if started.is_some_and(|started| millis(now).saturating_sub(started) > day) {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -572,6 +586,20 @@ mod tests {
         let later = SystemTime::now() + Duration::from_secs((DAYS + 1) * 86400);
         history.tidy(later).unwrap();
         assert!(history.versions(&file).unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_a_copy_that_was_given_up_is_removed() {
+        let (_dir, history, file) = history();
+        let now = SystemTime::now();
+        let draft = history.draft(&whole(&file)).unwrap();
+        // The copy of an old file looks as old as the file.
+        let old = now - Duration::from_secs(365 * 86400);
+        draft.as_file().set_modified(old).unwrap();
+        history.tidy(now).unwrap();
+        assert!(draft.path().exists(), "it is being written");
+        history.tidy(now + Duration::from_secs(2 * 86400)).unwrap();
+        assert!(!draft.path().exists());
     }
 
     #[test]
