@@ -1226,9 +1226,10 @@ impl Shell {
         let window = self.window.clone();
         std::thread::spawn(move || {
             let (found, note) = match history.versions(&path) {
-                Ok(found) if found.is_empty() && kept => {
-                    (found, "還沒有舊版。下次儲存時會保留儲存前的內容。")
-                }
+                Ok(found) if found.is_empty() && kept => (
+                    found,
+                    "還沒有舊版。儲存時會保留儲存前的內容，已排除的檔案除外。",
+                ),
                 Ok(found) if !kept => (found, "目前不保留舊版。可到「檔案 → 資料與隱私」開啟。"),
                 Ok(found) => (found, ""),
                 Err(e) => {
