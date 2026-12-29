@@ -465,18 +465,32 @@ fn a_long_row_is_edited_far_from_its_start() {
 /// The end of an edited piece can leave a slice less room than a character has.
 #[test]
 fn a_long_row_is_measured_in_whole_characters() {
-    let unit = "👩\u{200d}💻";
-    let body = unit.repeat(2 * SAMPLE / unit.len());
-    for extra in 1..=8 {
-        sample(body.as_bytes(), |path| {
-            let mut buffer = open(path, "UTF-8");
-            let at = (10 * unit.len()) as u64;
-            let insert = "x".repeat(extra);
-            buffer.edit(at..at, &insert, Edit::Other, 0..0).unwrap();
-            let end = buffer.place(buffer.len()).unwrap();
-            assert_eq!(end, (1, crate::columns(&body) + extra));
-        });
+    let couple = "👩\u{200d}💻";
+    for unit in [couple.into(), "👩\u{200d}".repeat(80) + couple] {
+        let body = unit.repeat(2 * SAMPLE / unit.len());
+        for extra in 1..=8 {
+            sample(body.as_bytes(), |path| {
+                let mut buffer = open(path, "UTF-8");
+                let end = buffer.place(buffer.len()).unwrap();
+                assert_eq!(end, (1, crate::columns(&body)));
+                let at = (10 * unit.len()) as u64;
+                let insert = "x".repeat(extra);
+                buffer.edit(at..at, &insert, Edit::Other, 0..0).unwrap();
+                let end = buffer.place(buffer.len()).unwrap();
+                assert_eq!(end, (1, crate::columns(&body) + extra));
+            });
+        }
     }
+}
+
+#[test]
+fn a_file_cut_inside_its_last_ending_is_edited() {
+    sample(b"a\0\r\0\n", |path| {
+        let mut buffer = open(path, "UTF-16LE");
+        buffer.edit(4..4, "b", Edit::Other, 4..4).unwrap();
+        assert_eq!(buffer.place(5).unwrap(), (2, 1));
+        assert_eq!(all(&buffer), "a\rb\u{fffd}");
+    });
 }
 
 proptest! {

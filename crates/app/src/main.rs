@@ -472,6 +472,7 @@ fn worker(
                         // Nothing can be typed until the file is read again.
                         ui.set_editable(false);
                         ui.set_ready(false);
+                        ui.set_conflict(false);
                     }
                     if probe {
                         measure::benchmark_line(format_args!("viewer failed: {e}"));

@@ -301,7 +301,9 @@ impl Span {
                 && let Some((split, last)) = text.0.grapheme_indices(true).next_back()
                 && split > 0
             {
-                let from = complete(enc, &buf[..size.saturating_sub(256)]);
+                // No encoding takes more than twice the bytes of UTF-8.
+                let back = 256.max(2 * last.len() + 4);
+                let from = complete(enc, &buf[..size.saturating_sub(back)]);
                 let tail = super::buffer::read(enc, &buf[from..size]);
                 if let Some(at) = tail.text.len().checked_sub(last.len()) {
                     size = from + tail.offset(at) as usize;

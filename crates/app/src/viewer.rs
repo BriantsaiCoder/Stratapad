@@ -274,12 +274,14 @@ impl Document {
                 let kept = "檔案已不在原處，內容只剩這裡。請儲存並選擇覆寫，或另存新檔。";
                 self.notice = Some(kept.into());
             } else if differs && !gone && (self.gone || !self.conflict) {
-                let kept = if self.dirty() {
+                let kept = if self.index.as_ref().is_some_and(Buffer::dirty) {
                     "檔案已在外部變更。未存修改仍保留，儲存時會先詢問是否覆寫。"
                 } else {
                     "檔案已在外部變更，這裡仍是先前的內容。可重新載入，或儲存後選擇覆寫。"
                 };
                 self.notice = Some(kept.into());
+            } else if (check || replaced) && self.gone && !gone {
+                self.notice = Some("檔案已回到原處。".into());
             }
             if check || replaced {
                 (self.conflict, self.gone) = (differs, gone);
@@ -1489,6 +1491,29 @@ mod tests {
             assert_eq!(std::fs::read(path).unwrap(), b"Aone");
             assert!(!doc.dirty());
             assert!(!doc.changed(true) && !page(doc, 1, false).conflict);
+        });
+    }
+
+    #[test]
+    fn a_file_that_comes_back_is_named_for_what_it_is() {
+        scratch("back", "one", |path, doc| {
+            let away = path.with_file_name("away");
+            doc.run(vec![insert("A")], false).unwrap();
+            assert_eq!(save(doc, None), Ended::Saved);
+            std::fs::rename(path, &away).unwrap();
+            assert!(!doc.changed(true) && doc.dirty());
+            page(doc, 1, false);
+            // The same file again.
+            std::fs::rename(&away, path).unwrap();
+            assert!(!doc.changed(true) && !doc.dirty());
+            assert!(page(doc, 1, false).notice.unwrap().contains("回到原處"));
+            std::fs::remove_file(path).unwrap();
+            assert!(!doc.changed(true) && doc.dirty());
+            page(doc, 1, false);
+            // Another one. Leaving does not ask now, so do not promise that.
+            std::fs::write(path, "other").unwrap();
+            assert!(!doc.changed(true) && !doc.dirty());
+            assert!(!page(doc, 1, false).notice.unwrap().contains("未存"));
         });
     }
 

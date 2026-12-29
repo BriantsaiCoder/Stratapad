@@ -163,9 +163,10 @@ impl LineIndex {
                 },
             )?;
         }
-        if cut && at < self.source.bytes {
+        let size = self.source.unit();
+        if cut && at + size <= self.source.bytes {
             let mut unit = [0; 2];
-            let unit = &mut unit[..self.source.unit() as usize];
+            let unit = &mut unit[..size as usize];
             self.source.read_at(at, unit)?;
             cut = self.source.code(unit) == LF;
             count -= u64::from(cut);
