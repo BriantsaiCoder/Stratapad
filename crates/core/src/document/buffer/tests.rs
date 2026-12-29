@@ -710,6 +710,8 @@ proptest! {
             buffer.marks.extend(marks.iter().copied());
             let first = marked(&buffer);
             let mut text = rows.join(ending);
+            // The bookmark of each row, for as long as no edit reaches into the row.
+            let mut kept: Vec<bool> = (1..9).map(|n| first.contains(&n)).collect();
             for (from, to, new) in actions {
                 let (a, b) = (from.index(text.len() + 1), to.index(text.len() + 1));
                 let range = a.min(b)..a.max(b).min(a.min(b) + 9);
@@ -717,15 +719,23 @@ proptest! {
                 let snap = |at: usize| at - usize::from(text[..at].ends_with('\r') && text[at..].starts_with('\n'));
                 let range = snap(range.start)..snap(range.end);
                 let new = new.replace('\n', ending);
+                let row = |at: usize| text[..at].matches(ending).count();
+                let starts = |at: usize| at == 0 || text[..at].ends_with(ending);
+                let ends = |at: usize| at == text.len() || text[at..].starts_with(ending);
+                let (top, last) = (row(range.start), row(range.end));
+                let mut rows = vec![false; new.matches(ending).count() + 1];
+                if ends(range.start) && (new.starts_with(ending) || new.is_empty() && ends(range.end)) {
+                    rows[0] = kept[top];
+                }
+                if starts(range.end) && (new.ends_with(ending) || new.is_empty() && starts(range.start)) {
+                    *rows.last_mut().unwrap() |= kept[last];
+                }
+                kept.splice(top..=last, rows);
                 buffer.edit(range.start as u64..range.end as u64, &new, Edit::Other, 0..0).unwrap();
                 text.replace_range(range, &new);
             }
-            let split = text.replace("\r\n", "\n").replace('\r', "\n");
-            for (row, line) in split.split('\n').zip(1..) {
-                let origin = rows.iter().position(|r| r == row);
-                if origin.is_some_and(|n| first.contains(&(n as u64 + 1))) {
-                    prop_assert!(buffer.marks.contains(&line), "{} of {:?}", line, split);
-                }
+            for (_, line) in kept.iter().zip(1..).filter(|(kept, _)| **kept) {
+                prop_assert!(buffer.marks.contains(&line), "{} of {:?}", line, text);
             }
             prop_assert!(marked(&buffer).iter().all(|&line| line <= buffer.lines()));
             let last = marked(&buffer);
