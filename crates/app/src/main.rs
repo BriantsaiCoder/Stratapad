@@ -1053,6 +1053,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let (submit, leave, weak) = (submit.clone(), leave.clone(), ui.as_weak());
         Rc::new(move |step| {
             let Some(ui) = weak.upgrade() else { return };
+            if matches!(step, Step::Save(_) | Step::SaveAs { .. }) && ui.get_saving() {
+                // The answers after a failure belong to the save that is running.
+                ui.set_read_error("正在儲存，完成後再試一次。".into());
+                return;
+            }
             let send = |save: Save| {
                 leave.borrow_mut().sending(&save);
                 submit(Action::Do(Command::Save(save)));
@@ -1144,6 +1149,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     ui.on_save_done(move |code, why, dirty| {
         let Some(ui) = weak.upgrade() else { return };
         let ended = Ended::from_code(code);
+        ui.set_saving(false);
         if ended == Ended::Saved {
             // It may still warn about a conflict that is settled now.
             ui.set_read_error(SharedString::default());

@@ -289,8 +289,10 @@ impl Document {
         self.index.as_ref().is_some_and(Buffer::dirty)
     }
 
+    /// The text is not simply that of the file any more, or the file is locked
+    /// against the program that writes it, even after everything was undone.
     pub fn detached(&self) -> bool {
-        self.detached
+        self.detached || self.index.as_ref().is_some_and(Buffer::locks)
     }
 
     pub fn saving(&self) -> bool {
@@ -810,6 +812,14 @@ fn refusal(why: &str) -> String {
 /// Tell why a save failed in the words of the reader.
 fn trouble(error: &SaveError, cancelled: bool) -> (Ended, String) {
     match error {
+        SaveError::Moved { kept, source } => (
+            Ended::Failed,
+            format!(
+                "原檔內容完整，但目前改名為「{}」。{}",
+                kept.display(),
+                platform::save_error(source)
+            ),
+        ),
         _ if cancelled => (Ended::Cancelled, String::new()),
         SaveError::Changed => (Ended::Changed, String::new()),
         SaveError::Unencodable {
@@ -823,14 +833,6 @@ fn trouble(error: &SaveError, cancelled: bool) -> (Ended, String) {
         SaveError::Damaged { line, encoding } => (
             Ended::Damaged,
             format!("第 {line} 行有無法以 {encoding} 解讀的資料，轉換編碼會遺失內容。"),
-        ),
-        SaveError::Moved { kept, source } => (
-            Ended::Failed,
-            format!(
-                "原檔內容完整，但目前改名為「{}」。{}",
-                kept.display(),
-                platform::save_error(source)
-            ),
         ),
         SaveError::Io(e) => (Ended::Failed, platform::save_error(e).into()),
     }
@@ -1429,6 +1431,29 @@ mod tests {
             assert!(doc.dirty() && !doc.changed(true));
             assert_eq!(page(doc, 1, false).page.rows, ["Aone"]);
         });
+    }
+
+    #[test]
+    fn following_after_an_undone_edit_opens_the_file_again() {
+        scratch("undone", "one", |_, doc| {
+            assert!(!doc.detached());
+            doc.run(vec![insert("A"), Command::Undo], false).unwrap();
+            // The lock would stop the program that writes the log.
+            assert!(!doc.dirty() && doc.detached());
+        });
+    }
+
+    #[test]
+    fn a_moved_file_is_named_even_after_stopping() {
+        let (kept, source) = (
+            "dir/kept.old".into(),
+            io::ErrorKind::PermissionDenied.into(),
+        );
+        let (ended, why) = trouble(&SaveError::Moved { kept, source }, true);
+        assert_eq!(ended, Ended::Failed);
+        assert!(why.contains("kept.old"));
+        let stopped = trouble(&SaveError::Io(io::ErrorKind::Interrupted.into()), true);
+        assert_eq!(stopped.0, Ended::Cancelled);
     }
 
     #[test]

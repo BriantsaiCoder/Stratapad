@@ -161,21 +161,22 @@ impl Leave {
         self.after = None;
     }
 
-    pub fn saved(&mut self, ended: Ended, why: &str, name: &str, dirty: bool) -> Step {
+    pub fn saved(&mut self, ended: Ended, why: &str, document: &str, dirty: bool) -> Step {
         use Choice::*;
         self.choices.clear();
         let target = self.last.path.as_ref().and_then(|p| p.file_name());
         let target = target.map(|n| n.to_string_lossy().into_owned());
-        let name = target.as_deref().unwrap_or(name);
+        let name = target.as_deref().unwrap_or(document);
         match ended {
             Ended::Saved => match self.after.take() {
                 Some(after) => self.request(after, name, dirty, false),
                 None => Step::Done,
             },
-            Ended::Cancelled => {
-                self.after = None;
-                Step::Done
-            }
+            // Someone may have asked to leave after stopping the save.
+            Ended::Cancelled => match self.after.take() {
+                Some(after) => self.request(after, document, dirty, false),
+                None => Step::Done,
+            },
             Ended::Changed => {
                 let text = format!(
                     "「{name}」已由其他程式變更或移除，所以沒有儲存。\n覆寫會失去那些變更。你的修改仍保留在這裡。"
@@ -276,6 +277,11 @@ mod tests {
         assert_eq!(leave.answer(leave.first), Step::Done);
         leave.request(After::Close, "a", true, true);
         assert_eq!(leave.answer(0), Step::StopSaving);
+        assert_eq!(leave.saved(Ended::Cancelled, "", "a", true), Step::Done);
+        // Leaving while a stopped save winds down still gets an answer.
+        assert_eq!(leave.request(After::Close, "a", true, true), Step::Ask);
+        assert_eq!(leave.saved(Ended::Cancelled, "", "a", true), Step::Ask);
+        assert_eq!(leave.answer(1), Step::Go(After::Close));
         for code in 0..6 {
             assert_eq!(Ended::from_code(code) as i32, code);
         }

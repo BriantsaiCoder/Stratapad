@@ -141,7 +141,14 @@ impl Snapshot {
         } else {
             file.persist_noclobber(&path).map_err(|e| e.error)?;
         }
-        let stamp = Stamp::new(&fs::metadata(&path)?);
+        // The file is saved, even if a lost connection hides it now.
+        let stamp = fs::metadata(&path).map_or(
+            Stamp {
+                bytes: size,
+                modified: None,
+            },
+            |meta| Stamp::new(&meta),
+        );
         Ok(Saved { stamp, left })
     }
 
@@ -368,6 +375,29 @@ mod tests {
             let gone = snapshot.save(path, Some(&stamp), &cancel, &progress);
             assert!(matches!(gone, Err(SaveError::Changed)) && !path.exists());
             assert!(buffer.dirty());
+        });
+    }
+
+    #[test]
+    fn a_file_replaced_during_the_save_is_kept() {
+        alone(b"one", |path| {
+            let (mut buffer, stamp) = open(path, "UTF-8");
+            insert(&mut buffer, 3, &"x".repeat(32 << 20));
+            let snapshot = buffer.snapshot();
+            let (cancel, progress) = go();
+            let theirs = path.with_file_name("theirs");
+            fs::write(&theirs, b"theirs").unwrap();
+            let saved = std::thread::scope(|scope| {
+                let save = scope.spawn(|| snapshot.save(path, Some(&stamp), &cancel, &progress));
+                while progress.load(Ordering::Relaxed) == 0 && !save.is_finished() {
+                    std::thread::yield_now();
+                }
+                fs::rename(theirs, path).unwrap();
+                save.join().unwrap()
+            });
+            assert!(progress.load(Ordering::Relaxed) > 0);
+            assert!(matches!(saved, Err(SaveError::Changed)));
+            assert_eq!(fs::read(path).unwrap(), b"theirs");
         });
     }
 

@@ -229,6 +229,65 @@ proptest! {
     }
 }
 
+#[derive(Clone, Debug)]
+enum Key {
+    Type(char),
+    Backspace,
+    Delete,
+    Move(Index),
+}
+
+fn key() -> impl Strategy<Value = Key> {
+    prop_oneof![
+        4 => prop_oneof![Just('a'), Just(' '), Just('中'), Just('\n')].prop_map(Key::Type),
+        3 => Just(Key::Backspace),
+        2 => Just(Key::Delete),
+        1 => any::<Index>().prop_map(Key::Move),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::with_cases(192) })]
+
+    /// Neighbouring keys share an undo step, which must not lose any of them.
+    #[test]
+    fn joined_keys_are_undone_and_redone(
+        base in "[ab \r\n中]{0,12}",
+        keys in vec(key(), 1..40),
+    ) {
+        sample(base.as_bytes(), |path| {
+            let mut buffer = open(path, "UTF-8");
+            let mut text: Vec<char> = base.chars().collect();
+            let mut at = text.len();
+            let bytes = |text: &[char]| text.iter().map(|c| c.len_utf8() as u64).sum::<u64>();
+            for key in keys {
+                let (range, new, kind) = match key {
+                    Key::Type(c) => (at..at, Some(c), Edit::Type),
+                    Key::Backspace => (at.saturating_sub(1)..at, None, Edit::Erase),
+                    Key::Delete => (at..(at + 1).min(text.len()), None, Edit::Erase),
+                    Key::Move(to) => {
+                        at = to.index(text.len() + 1);
+                        continue;
+                    }
+                };
+                let place = bytes(&text[..range.start])..bytes(&text[..range.end]);
+                let caret = bytes(&text[..at]);
+                let new: String = new.into_iter().collect();
+                buffer.edit(place, &new, kind, caret..caret).unwrap();
+                at = range.start + new.chars().count();
+                text.splice(range, new.chars());
+            }
+            let text: String = text.into_iter().collect();
+            prop_assert_eq!(all(&buffer), text.as_str());
+            while buffer.undo().is_some() {}
+            prop_assert_eq!(all(&buffer), base.as_str());
+            while buffer.redo().is_some() {}
+            prop_assert_eq!(all(&buffer), text.as_str());
+            Ok(())
+        })?;
+    }
+}
+
 fn enter(buffer: &mut Buffer, at: u64, text: &str) {
     buffer.edit(at..at, text, Edit::Type, at..at).unwrap();
 }
