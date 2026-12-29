@@ -372,6 +372,8 @@ mod tests {
         let usual = icacls(&path, &[]);
         let user = format!("{}:F", std::env::var("USERNAME").unwrap());
         icacls(&path, &["/inheritance:r", "/grant:r", &user]);
+        // In a folder that passes nothing on, these entries are not inherited.
+        icacls(&path, &["/remove:g", "*S-1-5-18", "*S-1-5-32-544"]);
         let private = icacls(&path, &[]);
         assert_ne!(private, usual);
         let draft = draft(dir.path(), Some(&path)).unwrap();
