@@ -132,7 +132,9 @@ impl Snapshot {
             Err(e) if e.kind() == io::ErrorKind::NotFound && known.is_none() => {
                 let mut path = std::path::absolute(path)?;
                 // A link without its file still says where the file belongs.
-                while let Ok(next) = path.read_link() {
+                while *expected == Expected::Any
+                    && let Ok(next) = path.read_link()
+                {
                     path = path.parent().unwrap_or(Path::new("")).join(next);
                 }
                 // Only the full form of a folder may be long on Windows.
@@ -675,6 +677,10 @@ mod tests {
             insert(&mut buffer, 0, "new ");
             fs::remove_file(path).unwrap();
             let (cancel, progress) = go();
+            // The link takes the name, so ask first.
+            let taken = buffer.snapshot().save(&link, &Free, &cancel, &progress);
+            assert!(matches!(taken, Err(SaveError::Changed)), "{taken:?}");
+            assert!(!path.exists());
             let saved = buffer.snapshot().save(&link, &Any, &cancel, &progress);
             assert!(saved.is_ok(), "{saved:?}");
             assert!(link.is_symlink());
