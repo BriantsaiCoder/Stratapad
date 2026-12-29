@@ -515,7 +515,7 @@ fn half_a_unit_at_the_end_is_no_line_ending() {
                     for from in [0, 2, 4] {
                         for (to, text) in [(from, "x"), (from, "\n"), (from, "\r"), (4, "")] {
                             let mut buffer = open(path, label);
-                            let mut check = |buffer: &mut Buffer| {
+                            let check = |buffer: &mut Buffer| {
                                 let text = all(buffer);
                                 let what = format!("{label} {data:x?} {from}..{to} {text:?}");
                                 let mut lines = 1;
