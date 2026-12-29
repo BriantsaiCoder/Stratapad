@@ -252,8 +252,10 @@ mod surface {
     }
 
     /// One turn of a short wait. Traced builds use it to watch the display.
+    /// It must yield. Windows can leave the UI thread queued behind this one on
+    /// a single processor for the whole wait, while the others are parked.
     fn idle(canvas: &Option<Canvas>) {
-        std::hint::spin_loop();
+        std::thread::yield_now();
         let _swap = canvas.as_ref().and_then(|canvas| canvas.swap.as_ref());
         #[cfg(feature = "perf-trace")]
         if let Some(swap) = _swap {
@@ -285,7 +287,7 @@ mod surface {
             age: ((clock() - stats.SyncQPCTime) as f64 * 1e9 / hz as f64) as i64,
         });
         while at.elapsed() < Duration::from_micros(200) {
-            std::hint::spin_loop();
+            std::thread::yield_now();
         }
     }
 
@@ -827,6 +829,49 @@ mod surface {
             b: part(0),
             a: part(24) * opacity,
         }
+    }
+
+    #[test]
+    fn a_wait_after_a_page_lets_the_ui_thread_run() {
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadAffinityMask};
+        // Both threads share a processor, as they can while the others are parked.
+        fn share() {
+            // SAFETY: The pseudo handle always means the calling thread.
+            assert_ne!(unsafe { SetThreadAffinityMask(GetCurrentThread(), 1) }, 0);
+        }
+        let lost = || {
+            let (page, pages) = mpsc::channel();
+            let (wake, rx) = mpsc::channel();
+            let text = std::thread::spawn(move || {
+                share();
+                next(&rx, pages.recv().ok(), || idle(&None))
+            });
+            std::thread::sleep(Duration::from_millis(5));
+            // Overlap for several time slices, so that both threads get a turn.
+            // Without a yield, the wait takes about half of the time.
+            let start = Instant::now();
+            let overlap = Duration::from_millis(150);
+            page.send(start + overlap).unwrap();
+            let (mut last, mut lost) = (start, Duration::ZERO);
+            while start.elapsed() < overlap {
+                let now = Instant::now();
+                if now - last > Duration::from_micros(20) {
+                    lost += now - last;
+                }
+                last = now;
+            }
+            drop(wake);
+            assert!(!text.join().unwrap());
+            lost.as_secs_f64() / overlap.as_secs_f64()
+        };
+        std::thread::spawn(move || {
+            share();
+            // Other programs can interrupt one attempt, hardly all of them.
+            let lost = [lost(), lost(), lost()];
+            assert!(lost.iter().any(|share| *share < 0.2), "{lost:?}");
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
