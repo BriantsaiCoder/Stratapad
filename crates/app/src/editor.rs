@@ -75,8 +75,6 @@ pub struct Save {
     pub utf8: bool,
     /// Replace the file even if another program changed it.
     pub overwrite: bool,
-    /// The file dialog just returned the name, and asked if it was in use.
-    pub picked: bool,
 }
 
 impl Command {

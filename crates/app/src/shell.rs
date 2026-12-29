@@ -462,11 +462,17 @@ impl Shell {
             let tip = path
                 .as_ref()
                 .map_or(name.clone(), |p| p.display().to_string());
+            let req = tab.request();
+            // A tab has no room for the seconds and the year of a version.
+            let short = req.origin.as_ref().and_then(|origin| {
+                let file = origin.path.file_name()?.to_string_lossy();
+                Some(format!("{file}（{}）", origin.when.get(5..16)?))
+            });
             ui::Tab {
                 id: tab.id,
-                name: title.into(),
+                name: short.unwrap_or(title).into(),
                 tip: tip.into(),
-                dirty: tab.request().unsaved(),
+                dirty: req.unsaved(),
                 saving: tab.saving,
             }
         };
@@ -883,10 +889,11 @@ impl Shell {
             Ok(Some(path)) => self.send(
                 id,
                 Save {
-                    path: Some(std::path::absolute(&path).unwrap_or(path)),
                     utf8,
-                    picked: true,
-                    ..Save::default()
+                    // The dialog asked before it returned a name in use. A
+                    // file that shows up later was never agreed to.
+                    overwrite: path.exists(),
+                    path: Some(std::path::absolute(&path).unwrap_or(path)),
                 },
             ),
             Ok(None) => {
@@ -1141,6 +1148,7 @@ impl Shell {
         let history = self.state.borrow().store.as_ref().map(Store::history);
         let (Some(history), Some(path)) = (history, self.current()) else {
             self.versions.lock().expect("versions").clear();
+            ui.set_picked(-1);
             ui.set_versions(ModelRc::default());
             ui.set_versions_note("文件儲存成檔案後，才會保留舊版。".into());
             return;
@@ -1168,6 +1176,8 @@ impl Shell {
             let show = move |ui: Pad| {
                 if newest.load(Ordering::Relaxed) == look {
                     *shown.lock().expect("versions") = found;
+                    // The same row may be another version by now.
+                    ui.set_picked(-1);
                     ui.set_versions(ModelRc::new(VecModel::from(rows)));
                     ui.set_versions_note(note.into());
                 }

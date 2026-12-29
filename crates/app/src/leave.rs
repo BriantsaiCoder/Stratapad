@@ -102,11 +102,7 @@ pub struct Leave {
 
 impl Leave {
     pub fn sending(&mut self, save: &Save) {
-        // Only the first try may rely on what the file dialog asked.
-        self.last = Save {
-            picked: false,
-            ..save.clone()
-        };
+        self.last = save.clone();
     }
     /// Something waits for the document to be out of the way.
     pub fn waiting(&self) -> bool {
@@ -296,10 +292,7 @@ mod tests {
         assert_eq!(leave.answer(0), Step::Save(copy.clone()));
         leave.saved(Ended::Unencodable, "", "a", true);
         assert_eq!(leave.answer(0), Step::Save(utf8.clone()));
-        leave.sending(&Save {
-            picked: true,
-            ..utf8.clone()
-        });
+        leave.sending(&utf8);
         leave.saved(Ended::Changed, "", "a", true);
         assert_eq!(leave.answer(1), Step::Save(utf8.clone()));
         leave.saved(Ended::Failed, "", "a", false);

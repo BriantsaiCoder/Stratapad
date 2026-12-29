@@ -160,7 +160,7 @@ slint::slint! {
         // The side bar shows nothing, the bookmarks or the former versions.
         in-out property <int> panel;
         private property <length> side-width: 280px;
-        private property <int> picked: -1;
+        in-out property <int> picked: -1;
         callback panel-changed();
         changed panel => {
             root.picked = -1;
@@ -386,8 +386,8 @@ slint::slint! {
                     if root.old : Button { text: "還原此版本…"; clicked => { root.restore-version(-1); } }
                     if root.opened && !root.old : Button { text: root.saving ? "儲存中…" : "儲存"; enabled: (root.dirty || root.conflict) && !root.saving; clicked => { root.save(); root.focus-document(); } }
                     Rectangle { horizontal-stretch: 1; }
-                    if root.opened : Button { text: "書籤"; checkable: true; checked: root.panel == 1; clicked => { root.panel = root.panel == 1 ? 0 : 1; } }
-                    if root.opened : Button { text: "歷史"; checkable: true; checked: root.panel == 2; clicked => { root.panel = root.panel == 2 ? 0 : 2; } }
+                    if root.opened : Button { text: "書籤"; checkable: true; checked: root.panel == 1; property <int> open: root.panel; changed open => { self.checked = self.open == 1; } clicked => { root.panel = root.panel == 1 ? 0 : 1; } }
+                    if root.opened : Button { text: "歷史"; checkable: true; checked: root.panel == 2; property <int> open: root.panel; changed open => { self.checked = self.open == 2; } clicked => { root.panel = root.panel == 2 ? 0 : 2; } }
                     if root.log : Button { text: root.following ? "停止跟隨" : "跟隨檔尾"; clicked => { root.follow(); } }
                     entry := LineEdit {
                         enabled: root.opened; width: 112px;

@@ -643,13 +643,7 @@ impl Document {
             let (snapshot, path) = (snapshot.clone(), path.clone());
             let (cancel, progress) = (cancel.clone(), progress.clone());
             let wake = self.wake.clone();
-            let picked = save.picked;
             move || {
-                // The dialog asked before it returned a name in use.
-                let expected = match path.try_exists() {
-                    Ok(true) if picked => Expected::Any,
-                    _ => expected,
-                };
                 let kept = match path.try_exists() {
                     Ok(false) => Ok(None),
                     _ => shelf.keep(&path),
@@ -1335,7 +1329,6 @@ mod tests {
         let copy = dir.path().join("copy.txt");
         let save = Save {
             path: Some(copy.clone()),
-            picked: true,
             ..Save::default()
         };
         doc.run(vec![Command::Save(save.clone())], false).unwrap();
@@ -1348,15 +1341,14 @@ mod tests {
             .unwrap();
         assert_eq!(wait(&mut doc).0, Ended::Changed);
         assert!(history.versions(&copy).unwrap().is_empty());
-        // The dialog asked before it returned a name in use. Without it nobody
-        // agreed to replace the file.
-        let second = Save {
-            picked: false,
-            ..save.clone()
-        };
-        doc.run(vec![Command::Save(second)], false).unwrap();
+        // The name was free when it was picked, so nobody agreed to this.
+        doc.run(vec![Command::Save(save.clone())], false).unwrap();
         assert_eq!(wait(&mut doc).0, Ended::Changed);
-        doc.run(vec![Command::Save(save)], false).unwrap();
+        let agreed = Save {
+            overwrite: true,
+            ..save
+        };
+        doc.run(vec![Command::Save(agreed)], false).unwrap();
         assert_eq!(wait(&mut doc).0, Ended::Saved);
         let found = history.versions(&copy).unwrap();
         assert_eq!(fs::read_to_string(&found[0].file).unwrap(), "foreign");
@@ -1454,7 +1446,6 @@ mod tests {
         doc.run(
             vec![Command::Save(Save {
                 path: Some(copy.clone()),
-                picked: true,
                 ..Save::default()
             })],
             false,
@@ -1532,7 +1523,6 @@ mod tests {
         doc.run(
             vec![Command::Save(Save {
                 path: Some(path.clone()),
-                picked: true,
                 ..Save::default()
             })],
             false,
