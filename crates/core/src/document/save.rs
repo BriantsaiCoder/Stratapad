@@ -130,7 +130,18 @@ impl Snapshot {
         if cancel.load(Ordering::Relaxed) {
             return Err(cancelled().into());
         }
+        // Look at once, so that nobody else's version is taken for this one.
+        // The file is saved, even if a lost connection hides it now.
+        let look = || {
+            let meta = fs::metadata(&path).ok().filter(|meta| meta.len() == size);
+            let unknown = Stamp {
+                bytes: size,
+                modified: None,
+            };
+            meta.map_or(unknown, |meta| Stamp::new(&meta))
+        };
         let mut left = None;
+        let stamp;
         if let Some(old) = old {
             settle(file.as_file(), old)?;
             // Keeping it first turns the scratch file into an ordinary one.
@@ -140,6 +151,11 @@ impl Snapshot {
             backup.push(".old");
             let backup = PathBuf::from(backup);
             let done = replace(&path, &new, &backup);
+            stamp = look();
+            if done.is_ok() {
+                // The new version is in place, so failing here is no failure.
+                let _ = fs::remove_file(&backup);
+            }
             left = backup.try_exists().unwrap_or(false).then_some(backup);
             match (done, left.clone()) {
                 (Err(source), Some(kept)) => return Err(SaveError::Moved { kept, source }),
@@ -147,15 +163,8 @@ impl Snapshot {
             }
         } else {
             file.persist_noclobber(&path).map_err(|e| e.error)?;
+            stamp = look();
         }
-        // The file is saved, even if a lost connection hides it now.
-        let stamp = fs::metadata(&path).map_or(
-            Stamp {
-                bytes: size,
-                modified: None,
-            },
-            |meta| Stamp::new(&meta),
-        );
         Ok(Saved { stamp, left })
     }
 

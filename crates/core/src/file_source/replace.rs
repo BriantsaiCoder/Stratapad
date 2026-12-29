@@ -1,6 +1,9 @@
 //! Protect an edited file from other writers, and swap in its saved version.
 use super::{File, Path, io};
 
+/// Whether nobody can write into a file that `hold` keeps.
+pub(crate) const DENIES_WRITING: bool = cfg!(windows);
+
 /// Open the same file again and deny writing to others while it stays open.
 /// Renaming and deleting it stay possible, because they keep its bytes.
 #[cfg(windows)]
@@ -31,8 +34,8 @@ pub(crate) fn hold(file: &File) -> io::Result<File> {
 }
 
 /// Put `new` in the place of `old`, which keeps its permissions. `backup` is a
-/// free name next to them. If it exists afterwards, it holds the old content:
-/// after an error because `old` could not get its name back.
+/// free name next to them. If it exists afterwards, it holds the old content.
+/// After an error this means that `old` could not get its name back.
 #[cfg(windows)]
 pub(crate) fn replace(old: &Path, new: &Path, backup: &Path) -> io::Result<()> {
     use std::{ffi::c_void, os::windows::ffi::OsStrExt, ptr::null_mut};
@@ -73,8 +76,6 @@ pub(crate) fn replace(old: &Path, new: &Path, backup: &Path) -> io::Result<()> {
         }
         return Err(error);
     }
-    // The new version is in place, so this is no failure. The caller looks.
-    let _ = std::fs::remove_file(backup);
     Ok(())
 }
 
@@ -318,6 +319,39 @@ mod tests {
         while buffer.undo().is_some() {}
         let all = buffer.text(0..buffer.len(), &cancel).unwrap();
         assert_eq!(all, "one\n");
+    }
+    #[test]
+    fn a_new_time_on_a_locked_file_keeps_the_edits() {
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("touched.txt");
+        fs::write(&path, "one\ntwo\n").unwrap();
+        let source = FileSource::open(&path).unwrap();
+        let index = source.start_index().unwrap().finish(&source).unwrap();
+        let mut buffer = Buffer::new(index).unwrap();
+        buffer.edit(4..4, "x", Edit::Type, 4..4).unwrap();
+        let stamp = Stamp::new(&path.metadata().unwrap());
+        // The lock denies writing, but not setting the time.
+        let mut options = File::options();
+        let other = options.access_mode(FILE_WRITE_ATTRIBUTES).open(&path);
+        let time = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1 << 30);
+        other.unwrap().set_modified(time).unwrap();
+        assert_ne!(stamp, Stamp::new(&path.metadata().unwrap()));
+
+        let (cancel, progress) = Default::default();
+        let text = buffer.text(0..buffer.len(), &cancel).unwrap();
+        assert_eq!(text, "one\nxtwo\n");
+        let snapshot = buffer.snapshot();
+        let asked = snapshot.save(&path, Some(&stamp), &cancel, &progress);
+        assert!(matches!(asked, Err(crate::SaveError::Changed)), "{asked:?}");
+        let copy = dir.path().join("copy.txt");
+        for target in [&copy, &path] {
+            snapshot.save(target, None, &cancel, &progress).unwrap();
+            assert_eq!(fs::read(target).unwrap(), b"one\nxtwo\n");
+        }
+        assert!(buffer.undo().is_some());
+        let text = buffer.text(0..buffer.len(), &cancel).unwrap();
+        assert_eq!(text, "one\ntwo\n");
     }
     #[test]
     fn a_private_file_stays_private() {

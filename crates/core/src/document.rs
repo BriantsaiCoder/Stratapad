@@ -5,7 +5,7 @@ use std::{
     io::{self, Read, Seek, SeekFrom},
     path::Path,
     sync::{
-        Arc, Mutex, MutexGuard, TryLockError,
+        Arc, Mutex, MutexGuard, OnceLock, TryLockError,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{Receiver, SyncSender, sync_channel},
     },
@@ -38,6 +38,8 @@ pub struct FileSource {
     // Second handle, so visible rows never queue behind an index read.
     spare: Mutex<File>,
     modified: Option<std::time::SystemTime>,
+    // The lock of an edited file, see `hold`.
+    held: OnceLock<File>,
     pub preview: String,
     encoding: &'static Encoding,
     bom: usize,
@@ -321,7 +323,10 @@ impl FileSource {
     fn validate(&self, file: &File) -> io::Result<()> {
         let meta = file.metadata()?;
         let grown = self.growing.load(Ordering::Relaxed) && meta.len() >= self.bytes;
-        if !grown && (meta.len() != self.bytes || meta.modified().ok() != self.modified) {
+        // The lock denies writing, but other programs can still set the time.
+        let locked = crate::file_source::DENIES_WRITING && self.held.get().is_some();
+        let same = locked || meta.modified().ok() == self.modified;
+        if !grown && !(meta.len() == self.bytes && same) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "file changed; reopen it",
@@ -599,11 +604,14 @@ impl FileSource {
         }
         Ok(())
     }
-    /// Keep other programs from writing into this file until the handle closes.
-    fn hold(&self) -> io::Result<File> {
-        let held = crate::file_source::hold(&*self.reader()?)?;
-        self.check()?;
-        Ok(held)
+    /// Keep other programs from writing into this file from now on.
+    fn hold(&self) -> io::Result<()> {
+        if self.held.get().is_none() {
+            let held = crate::file_source::hold(&*self.reader()?)?;
+            self.check()?;
+            let _ = self.held.set(held);
+        }
+        Ok(())
     }
     pub fn is_large(&self) -> bool {
         self.bytes >= 100 * 1024 * 1024
@@ -716,6 +724,7 @@ impl FileSource {
             file: Mutex::new(file),
             spare: Mutex::new(spare),
             modified: metadata.modified().ok(),
+            held: OnceLock::new(),
             preview,
             encoding,
             bom,

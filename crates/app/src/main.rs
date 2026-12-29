@@ -346,11 +346,13 @@ fn worker(
         }
         req.dirty = document.as_ref().is_some_and(Document::dirty);
         req.saving = document.as_ref().is_some_and(Document::saving);
-        if let Ok(Some(frame)) = &mut result
-            && let Some(notice) = frame.notice.take()
-        {
-            // This page may never be shown, but the message has to be.
-            requests.lock().expect("request mutex").notice = Some(notice);
+        // This page may never be shown, but the message has to be.
+        let mut notice = match &mut result {
+            Ok(Some(frame)) => frame.notice.take(),
+            _ => None,
+        };
+        if ended.is_none() && notice.is_some() {
+            requests.lock().expect("request mutex").notice = notice.take();
         }
         if let Some((ended, why)) = ended {
             if let (Ended::Saved, Some(doc)) = (ended, &document) {
@@ -365,6 +367,12 @@ fn worker(
                 let edited = latest.lock().expect("request mutex").edited;
                 let dirty = dirty || edited.is_some_and(|r| r > revision);
                 ui.invoke_save_done(ended as i32, why.into(), dirty);
+                // The end of a save clears the message line, even if the page
+                // that came with it is already there.
+                if let Some(notice) = notice {
+                    ui.set_read_error(notice.as_str().into());
+                    latest.lock().expect("request mutex").notice = Some(notice);
+                }
             };
             if window.upgrade_in_event_loop(tell).is_err() {
                 break;
@@ -1062,7 +1070,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             let send = |save: Save| {
                 leave.borrow_mut().sending(&save);
-                submit(Action::Do(Command::Save(save)));
+                if !submit(Action::Do(Command::Save(save))) {
+                    // No answer will come, so nothing may wait for one.
+                    leave.borrow_mut().abandon();
+                }
             };
             let state = leave.borrow();
             if state.asking() {
@@ -1089,9 +1100,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     submit(Action::Do(Command::StopSaving));
                 }
                 Step::SaveAs { utf8 } => {
-                    let path = files.lock().expect("request mutex").path.clone();
+                    let current = || {
+                        let req = files.lock().expect("request mutex");
+                        (req.path.clone(), req.generation)
+                    };
+                    let (path, generation) = current();
                     // The dialog runs its own event loop, so hold nothing here.
                     match platform::pick(ui.window(), Some(&path.unwrap_or_default())) {
+                        // The name was picked for the document of that time.
+                        Ok(Some(_)) if current().1 != generation => {
+                            leave.borrow_mut().abandon();
+                            ui.set_read_error("文件已經更換，沒有另存。請再試一次。".into());
+                        }
                         Ok(Some(path)) => send(Save {
                             path: Some(std::path::absolute(&path).unwrap_or(path)),
                             utf8,

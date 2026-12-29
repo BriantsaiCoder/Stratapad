@@ -109,8 +109,6 @@ pub struct Buffer {
     disk: Arc<Vec<Piece>>,
     places: BTreeMap<(bool, u64), usize>,
     longs: Vec<Long>,
-    /// Keeps other programs from writing into the bytes that pieces refer to.
-    held: Option<File>,
 }
 
 fn invalid(what: &'static str) -> io::Error {
@@ -211,7 +209,6 @@ impl Buffer {
             disk: Arc::default(),
             places: BTreeMap::new(),
             longs: Vec::new(),
-            held: None,
             index,
         };
         if buffer.len > 0 {
@@ -241,7 +238,7 @@ impl Buffer {
     }
     /// The first edit locks the source file against other programs.
     pub fn locks(&self) -> bool {
-        self.held.is_some()
+        self.index.source.held.get().is_some()
     }
     pub fn source(&self) -> &Arc<FileSource> {
         &self.index.source
@@ -352,9 +349,7 @@ impl Buffer {
         if range.is_empty() && text.is_empty() {
             return Ok(());
         }
-        if self.held.is_none() {
-            self.held = Some(self.index.source.hold()?);
-        }
+        self.index.source.hold()?;
         let joins = self.joins(&range, text, kind);
         let (mut i, base) = self.find(range.start);
         let (mut j, last) = self.find(range.end);
