@@ -363,14 +363,21 @@ impl Document {
         if self.job.is_none() {
             self.start_index()?;
         }
+        // `advance` does nothing while a message waits for its page.
+        let told = self.notice.take();
+        let mut done = Ok(true);
         let start = Instant::now();
-        while (self.job.is_some() || self.waiting) && start.elapsed() < Duration::from_secs(2) {
+        while done.is_ok()
+            && (self.job.is_some() || self.waiting)
+            && start.elapsed() < Duration::from_secs(2)
+        {
             if self.job.as_ref().is_none_or(IndexJob::is_finished) {
-                self.advance()?;
+                done = self.advance();
             }
             std::thread::sleep(Duration::from_millis(1));
         }
-        Ok(())
+        self.notice = told;
+        done.map(drop)
     }
 
     pub fn run(&mut self, commands: Vec<Command>, follow: bool) -> io::Result<()> {
@@ -501,8 +508,8 @@ impl Document {
                 if saving.path != self.path {
                     self.watch = Watch::new(&saving.path, self.wake.clone());
                     self.path = saving.path;
-                    self.turn_over();
                 }
+                self.turn_over();
                 (Ended::Saved, String::new())
             }
             Err(e) => {
@@ -983,7 +990,12 @@ mod tests {
             width: 20,
             left: 0,
         };
-        let busy = doc.source.start_index().unwrap();
+        let busy = loop {
+            if let Ok(job) = doc.source.start_index() {
+                break job;
+            }
+            std::thread::yield_now();
+        };
         let cancel = AtomicBool::new(false);
         let page = doc
             .frame(view, Spot::Line(1), false, false, false, &cancel)
@@ -991,10 +1003,7 @@ mod tests {
         assert_eq!(page.page.rows, ["one", "two"]);
         assert!(page.indexing);
         drop(busy);
-        while doc.index.is_none() {
-            doc.advance().unwrap();
-            std::thread::yield_now();
-        }
+        indexed(&mut doc);
         drop(doc);
         fs::remove_file(path).unwrap();
     }
@@ -1241,10 +1250,7 @@ mod tests {
             (up.spot, up.position(view)),
             (Spot::End(1), "檔尾前 1 行".into())
         );
-        while !doc.job.as_ref().unwrap().is_finished() {
-            std::thread::yield_now();
-        }
-        doc.advance().unwrap();
+        indexed(&mut doc);
         let indexed = doc
             .frame(view, Spot::End(0), false, false, false, &cancel)
             .unwrap();
@@ -1281,10 +1287,7 @@ mod tests {
             .unwrap();
         assert!(first.indexing);
         assert_eq!(first.page.rows, ["one", "two"]);
-        while !doc.job.as_ref().unwrap().is_finished() {
-            std::thread::yield_now();
-        }
-        doc.advance().unwrap();
+        indexed(&mut doc);
         let last = doc
             .frame(view, Spot::End(0), false, false, false, &flag)
             .unwrap();
@@ -1392,6 +1395,14 @@ mod tests {
     }
 
     /// A document in its own folder, and what the tests do with it.
+    /// Other tests may hold every place for an index, so try until it is there.
+    fn indexed(doc: &mut Document) {
+        while doc.index.is_none() {
+            doc.advance().unwrap();
+            std::thread::yield_now();
+        }
+    }
+
     fn scratch(name: &str, text: &str, check: impl FnOnce(&Path, &mut Document)) {
         let dir = std::env::temp_dir().join(format!("stratapad-{name}-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
@@ -1540,6 +1551,45 @@ mod tests {
             // The caret and the switch stay as they were.
             doc.run(vec![insert("x")], false).unwrap();
             assert_eq!(page(doc, 1, false).page.rows, ["one", "txwo"]);
+        });
+    }
+
+    #[test]
+    fn saving_an_unedited_file_over_itself_goes_on_with_the_new_one() {
+        scratch("itself", "one", |path, doc| {
+            page(doc, 1, false);
+            doc.run(vec![Command::Allow(true)], false).unwrap();
+            assert_eq!(save(doc, Some(path.into())), Ended::Saved);
+            assert!(!doc.detached());
+            doc.run(vec![insert("A")], false).unwrap();
+            assert_eq!(page(doc, 1, false).page.rows, ["Aone"]);
+            assert_eq!(save(doc, None), Ended::Saved);
+            assert_eq!(std::fs::read(path).unwrap(), b"Aone");
+        });
+    }
+
+    #[test]
+    fn a_file_that_grew_before_its_first_page_is_not_edited() {
+        scratch("grew", "one", |path, doc| {
+            let mut log = std::fs::File::options().append(true).open(path).unwrap();
+            log.write_all(b"\ntwo").unwrap();
+            drop(log);
+            // Nothing could read or save this edit afterwards.
+            doc.run(vec![insert("A")], false).unwrap();
+            assert!(!doc.dirty());
+            let shown = page(doc, 1, false);
+            assert_eq!(shown.page.rows, ["one"]);
+            assert!(shown.notice.unwrap().contains("外部"));
+        });
+    }
+
+    #[test]
+    fn a_waiting_message_does_not_hold_up_the_first_key() {
+        scratch("message", "one", |_, doc| {
+            doc.notice = Some("message".into());
+            doc.run(vec![insert("A")], false).unwrap();
+            assert_eq!(doc.notice.as_deref(), Some("message"));
+            assert_eq!(page(doc, 1, false).page.rows, ["Aone"]);
         });
     }
 

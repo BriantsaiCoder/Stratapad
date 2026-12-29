@@ -99,7 +99,14 @@ impl Snapshot {
         // Replace the file that a link names, not the link.
         let path = match path.canonicalize() {
             Ok(path) => path,
-            Err(e) if e.kind() == io::ErrorKind::NotFound && expected.is_none() => path.into(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound && expected.is_none() => {
+                // Only the full form of a folder may be long on Windows.
+                let path = std::path::absolute(path)?;
+                match (path.parent().map(Path::canonicalize), path.file_name()) {
+                    (Some(Ok(parent)), Some(name)) => parent.join(name),
+                    _ => path,
+                }
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(SaveError::Changed),
             // Some virtual disks cannot tell the final name of a file.
             Err(_) if path.symlink_metadata().is_ok_and(|m| !m.is_symlink()) => {
@@ -439,6 +446,22 @@ mod tests {
         fs::write(&path, data).unwrap();
         sample(b"", |_| check(&path));
         assert_eq!(leftovers(&path), 0);
+    }
+
+    #[test]
+    fn a_new_file_in_a_folder_with_a_long_path_is_saved() {
+        alone(b"text", |path| {
+            let (mut buffer, _) = open(path, "UTF-8");
+            // Windows limits a path without a prefix to 260 characters.
+            let dir = path.with_file_name("d".repeat(120)).join("e".repeat(120));
+            fs::create_dir_all(&dir).unwrap();
+            let (cancel, progress) = go();
+            let copy = dir.join("copy.txt");
+            let saved = buffer.snapshot().save(&copy, None, &cancel, &progress);
+            assert!(saved.is_ok(), "{:?}", saved.err());
+            assert_eq!(fs::read(&copy).unwrap(), b"text");
+            assert_eq!(leftovers(&copy), 0);
+        });
     }
 
     #[test]

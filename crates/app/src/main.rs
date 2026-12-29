@@ -1052,6 +1052,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         req.sent = Instant::now();
         drop(req);
         if let Err(mpsc::TrySendError::Disconnected(_)) = wake {
+            ui.set_saving(false);
             ui.set_read_error("讀取程序已結束，請重新開啟程式。".into());
             return false;
         }

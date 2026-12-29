@@ -608,7 +608,11 @@ impl FileSource {
     fn hold(&self) -> io::Result<()> {
         if self.held.get().is_none() {
             let held = crate::file_source::hold(&*self.reader()?)?;
-            self.check()?;
+            // An edit needs the file to stay as it is, a page does not.
+            let grows = self.growing.swap(false, Ordering::Relaxed);
+            let same = self.check();
+            self.allow_growth(grows && same.is_err());
+            same?;
             let _ = self.held.set(held);
         }
         Ok(())
