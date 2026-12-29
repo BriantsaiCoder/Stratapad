@@ -138,6 +138,13 @@ impl Snapshot {
         self.pieces.iter().map(|p| p.len).sum()
     }
 
+    /// Write the document somewhere else than into its file.
+    pub fn copy(&self, to: &mut impl Write) -> Result<(), SaveError> {
+        let mut out = io::BufWriter::with_capacity(SAMPLE, to);
+        self.write(&mut out, &AtomicBool::new(false), &AtomicU64::new(0))?;
+        Ok(out.flush()?)
+    }
+
     /// On an error the file at `path` still has its former content, except
     /// for `SaveError::Moved`.
     pub fn save(

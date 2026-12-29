@@ -1,0 +1,448 @@
+//! Former versions of saved files, copied before a save replaces them.
+use crate::fold;
+use serde::{Deserialize, Serialize};
+use std::{
+    fs, io,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use stratapad_core::{FileSource, Snapshot};
+
+const DAYS: u64 = 30;
+const VERSIONS: usize = 50;
+pub const FILE_LIMIT: u64 = 10 << 20;
+const TOTAL: u64 = 1 << 30;
+const ORIGIN: &str = "origin.json";
+const DRAFT: &str = ".draft-";
+
+/// Names and folders that usually hold secrets.
+const SECRET: [&str; 19] = [
+    ".env",
+    ".env.*",
+    "*.env",
+    "*.pem",
+    "*.key",
+    "*.pfx",
+    "*.p12",
+    "*.kdbx",
+    "*.jks",
+    "id_rsa*",
+    "id_dsa*",
+    "id_ecdsa*",
+    "id_ed25519*",
+    ".npmrc",
+    ".netrc",
+    "_netrc",
+    ".pgpass",
+    "*credentials*",
+    "secrets.*",
+];
+const SECRET_FOLDERS: [&str; 4] = [".ssh", ".aws", ".gnupg", ".azure"];
+
+/// Which files never get a former version.
+#[derive(Clone, Debug, Default)]
+pub struct Rules {
+    /// Whole paths of files or folders, and name patterns with `*`.
+    pub exclude: Vec<String>,
+}
+
+impl Rules {
+    pub fn excluded(&self, path: &Path) -> bool {
+        let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
+        let own = name(path).unwrap_or_default();
+        if SECRET.iter().any(|rule| matches(rule, &own)) {
+            return true;
+        }
+        let mut folders = path.ancestors().skip(1).filter_map(name);
+        if folders.any(|name| SECRET_FOLDERS.contains(&name.as_str())) {
+            return true;
+        }
+        let path = fold(path);
+        self.exclude.iter().any(|rule| {
+            if Path::new(rule).is_absolute() {
+                let rule = fold(Path::new(rule));
+                let rule = rule.trim_end_matches(['/', '\\']);
+                let rest = path.strip_prefix(rule);
+                rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '\\']))
+            } else {
+                matches(&rule.to_lowercase(), &own)
+            }
+        })
+    }
+}
+
+/// Whether `name` fits a pattern in which `*` stands for any text.
+fn matches(pattern: &str, name: &str) -> bool {
+    let Some((first, rest)) = pattern.split_once('*') else {
+        return pattern == name;
+    };
+    let Some(mut name) = name.strip_prefix(first) else {
+        return false;
+    };
+    let mut parts = rest.split('*').peekable();
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() {
+            return name.ends_with(part);
+        }
+        match name.find(part) {
+            Some(at) => name = &name[at + part.len()..],
+            None => return false,
+        }
+    }
+    true
+}
+
+/// What became of a version that should be kept.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Kept {
+    Yes(PathBuf),
+    /// A rule or its content keeps the file out of the history.
+    Excluded,
+    Binary,
+    TooLarge,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Version {
+    pub file: PathBuf,
+    pub bytes: u64,
+    /// When the text was written.
+    pub written: SystemTime,
+    /// When it was replaced, in milliseconds.
+    kept: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Origin {
+    path: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct History {
+    root: PathBuf,
+}
+
+fn millis(time: SystemTime) -> u64 {
+    let since = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    since.as_millis().try_into().unwrap_or(u64::MAX)
+}
+
+/// One name for a file, whichever way leads to it.
+fn whole(path: &Path) -> PathBuf {
+    let parent = || Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?));
+    let found = path.canonicalize().ok().or_else(parent);
+    found.unwrap_or_else(|| std::path::absolute(path).unwrap_or_else(|_| path.into()))
+}
+
+impl History {
+    pub fn new(root: PathBuf) -> Self {
+        Self { root }
+    }
+
+    /// The folder for the versions of a file. FNV-1a gives the same name in
+    /// every release, and `origin.json` tells two files with one name apart.
+    fn folder(&self, path: &Path) -> (PathBuf, String) {
+        let path = fold(path);
+        let hash = path.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+        });
+        (self.root.join(format!("{hash:016x}")), path)
+    }
+
+    /// Copy the file as it is on disk now.
+    pub fn keep(&self, path: &Path, rules: &Rules) -> io::Result<Kept> {
+        let whole = whole(path);
+        if rules.excluded(path) || rules.excluded(&whole) {
+            return Ok(Kept::Excluded);
+        }
+        let mut file = fs::File::open(&whole)?;
+        let meta = file.metadata()?;
+        if meta.len() > FILE_LIMIT {
+            return Ok(Kept::TooLarge);
+        }
+        let source = FileSource::open(&whole)?;
+        if source.binary() {
+            return Ok(Kept::Binary);
+        }
+        if source.preview.contains("PRIVATE KEY-----") {
+            return Ok(Kept::Excluded);
+        }
+        drop(source);
+        let mut draft = self.draft(&whole)?;
+        // It may be growing.
+        let size = io::copy(&mut (&mut file).take(FILE_LIMIT + 1), &mut draft)?;
+        if size > FILE_LIMIT {
+            return Ok(Kept::TooLarge);
+        }
+        if let Ok(modified) = meta.modified() {
+            draft.as_file().set_modified(modified)?;
+        }
+        self.publish(draft).map(Kept::Yes)
+    }
+
+    /// Keep unsaved text as a version of the file at `path`.
+    pub fn keep_text(&self, path: &Path, text: &Snapshot, rules: &Rules) -> io::Result<Kept> {
+        let whole = whole(path);
+        if rules.excluded(path) || rules.excluded(&whole) {
+            return Ok(Kept::Excluded);
+        }
+        if text.bytes() > FILE_LIMIT {
+            return Ok(Kept::TooLarge);
+        }
+        let mut draft = self.draft(&whole)?;
+        text.copy(&mut draft).map_err(io::Error::other)?;
+        self.publish(draft).map(Kept::Yes)
+    }
+
+    fn draft(&self, path: &Path) -> io::Result<tempfile::NamedTempFile> {
+        let (dir, path) = self.folder(path);
+        fs::create_dir_all(&dir)?;
+        let origin = dir.join(ORIGIN);
+        match fs::File::open(&origin) {
+            Ok(file) => {
+                let found = serde_json::from_reader(file.take(1 << 20));
+                if found.is_ok_and(|found: Origin| found.path != path) {
+                    return Err(io::Error::other("two files share one history folder"));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let mut file = tempfile::Builder::new().prefix(DRAFT).tempfile_in(&dir)?;
+                file.write_all(&serde_json::to_vec(&Origin { path })?)?;
+                file.persist(origin).map_err(|e| e.error)?;
+            }
+            Err(e) => return Err(e),
+        }
+        tempfile::Builder::new().prefix(DRAFT).tempfile_in(dir)
+    }
+
+    /// The version counts once it has its final name.
+    fn publish(&self, draft: tempfile::NamedTempFile) -> io::Result<PathBuf> {
+        draft.as_file().sync_all()?;
+        let mut draft = draft;
+        let mut name = millis(SystemTime::now());
+        loop {
+            let path = draft.path().with_file_name(name.to_string());
+            match draft.persist_noclobber(&path) {
+                Ok(_) => return Ok(path),
+                Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => draft = e.file,
+                Err(e) => return Err(e.error),
+            }
+            name += 1;
+        }
+    }
+
+    /// The versions of a file, the newest one first.
+    pub fn versions(&self, path: &Path) -> io::Result<Vec<Version>> {
+        let (dir, _) = self.folder(&whole(path));
+        list(&dir)
+    }
+
+    /// Apply the limits on age, number and size.
+    pub fn tidy(&self, now: SystemTime) -> io::Result<()> {
+        self.tidy_to(now, TOTAL)
+    }
+
+    fn tidy_to(&self, now: SystemTime, total: u64) -> io::Result<()> {
+        let folders = match fs::read_dir(&self.root) {
+            Ok(folders) => folders,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let oldest = millis(
+            now.checked_sub(Duration::from_secs(DAYS * 86400))
+                .unwrap_or(now),
+        );
+        let mut result = Ok(());
+        let mut remove = |file: &Path| {
+            let gone = fs::remove_file(file);
+            if let Err(e) = gone
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                result = Err(e);
+            }
+        };
+        let mut kept = Vec::new();
+        for dir in folders.flatten().map(|entry| entry.path()) {
+            drop_drafts(&dir, now);
+            let versions = list(&dir).unwrap_or_default();
+            for (n, version) in versions.into_iter().enumerate() {
+                if n >= VERSIONS || version.kept < oldest {
+                    remove(&version.file);
+                } else {
+                    kept.push(version);
+                }
+            }
+        }
+        kept.sort_by_key(|version| std::cmp::Reverse(version.kept));
+        let mut size = 0;
+        for version in kept {
+            size += version.bytes;
+            if size > total {
+                remove(&version.file);
+            }
+        }
+        result
+    }
+}
+
+fn list(dir: &Path) -> io::Result<Vec<Version>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let version = |entry: fs::DirEntry| {
+        let meta = entry.metadata().ok()?;
+        Some(Version {
+            kept: entry.file_name().to_str()?.parse().ok()?,
+            file: entry.path(),
+            bytes: meta.len(),
+            written: meta.modified().ok()?,
+        })
+    };
+    let mut versions: Vec<_> = entries.flatten().filter_map(version).collect();
+    versions.sort_by_key(|version| std::cmp::Reverse(version.kept));
+    Ok(versions)
+}
+
+/// Remove what an interrupted copy left behind.
+fn drop_drafts(dir: &Path, now: SystemTime) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let draft = entry.file_name().to_string_lossy().starts_with(DRAFT);
+        let old = |meta: fs::Metadata| {
+            let age = now.duration_since(meta.modified().ok()?).ok()?;
+            Some(age > Duration::from_secs(86400))
+        };
+        if draft && entry.metadata().ok().and_then(old) == Some(true) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn history() -> (tempfile::TempDir, History, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::new(dir.path().join("history"));
+        let file = dir.path().join("測試.txt");
+        (dir, history, file)
+    }
+
+    fn keep(history: &History, file: &Path, text: &str) -> PathBuf {
+        fs::write(file, text).unwrap();
+        match history.keep(file, &Rules::default()).unwrap() {
+            Kept::Yes(version) => version,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn versions_are_kept_byte_by_byte_and_listed_newest_first() {
+        let (_dir, history, file) = history();
+        assert!(history.versions(&file).unwrap().is_empty());
+        for text in ["one\r\n", "two", ""] {
+            keep(&history, &file, text);
+        }
+        let read = |v: &Version| fs::read_to_string(&v.file).unwrap();
+        let versions = history.versions(&file).unwrap();
+        assert_eq!(
+            versions.iter().map(read).collect::<Vec<_>>(),
+            ["", "two", "one\r\n"]
+        );
+        // The file can be gone by now.
+        fs::remove_file(&file).unwrap();
+        assert_eq!(history.versions(&file).unwrap(), versions);
+        assert!(history.keep(&file, &Rules::default()).is_err());
+        let other = file.with_file_name("other.txt");
+        assert!(history.versions(&other).unwrap().is_empty());
+    }
+
+    #[test]
+    fn secrets_binary_and_large_files_stay_out() {
+        let (_dir, history, file) = history();
+        let none = Rules::default();
+        fs::write(&file, b"a\0b").unwrap();
+        assert_eq!(history.keep(&file, &none).unwrap(), Kept::Binary);
+        fs::write(&file, "-----BEGIN PRIVATE KEY-----\n").unwrap();
+        assert_eq!(history.keep(&file, &none).unwrap(), Kept::Excluded);
+        let large = fs::File::create(&file).unwrap();
+        large.set_len(FILE_LIMIT + 1).unwrap();
+        drop(large);
+        assert_eq!(history.keep(&file, &none).unwrap(), Kept::TooLarge);
+        let secret = file.with_file_name(".env");
+        fs::write(&secret, "KEY=1").unwrap();
+        assert_eq!(history.keep(&secret, &none).unwrap(), Kept::Excluded);
+        assert!(!history.root.exists(), "nothing was written");
+    }
+
+    #[test]
+    fn rules_name_files_folders_and_patterns() {
+        let root = std::env::temp_dir().join("work");
+        let folder = root.join("private").to_string_lossy().into_owned();
+        let rules = Rules {
+            exclude: vec![folder, "*.TMP".into(), "draft*.md".into()],
+        };
+        for (path, excluded) in [
+            ("private/a.txt", true),
+            ("private", true),
+            ("private2/a.txt", false),
+            ("a.tmp", true),
+            ("draft-1.md", true),
+            ("my draft.md", false),
+            ("notes.txt", false),
+            ("ID_RSA.pub", true),
+            (".ssh/config", true),
+            ("server.key", true),
+            (".env.local", true),
+            ("environment.txt", false),
+        ] {
+            assert_eq!(rules.excluded(&root.join(path)), excluded, "{path}");
+        }
+        assert!(matches("a*b*c", "a1b2c") && matches("*", "") && matches("a*", "a"));
+        assert!(!matches("a*bc*c", "abc") && !matches("*b", "a"));
+    }
+
+    #[test]
+    fn old_and_surplus_versions_are_removed() {
+        let (_dir, history, file) = history();
+        let first = keep(&history, &file, "12345");
+        let dir = first.parent().unwrap();
+        let now = millis(SystemTime::now());
+        for n in 0..60u64 {
+            fs::write(dir.join((now + 1000 + n).to_string()), "12345").unwrap();
+        }
+        history.tidy(SystemTime::now()).unwrap();
+        assert_eq!(history.versions(&file).unwrap().len(), VERSIONS);
+        assert!(!first.exists(), "the oldest ones go first");
+        // Another file shares the space.
+        let other = file.with_file_name("other.txt");
+        let last = keep(&history, &other, "12345");
+        history.tidy_to(SystemTime::now(), 100).unwrap();
+        assert_eq!(history.versions(&file).unwrap().len(), 20);
+        assert!(!last.exists());
+        let later = SystemTime::now() + Duration::from_secs((DAYS + 1) * 86400);
+        history.tidy(later).unwrap();
+        assert!(history.versions(&file).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unsaved_text_becomes_a_version_too() {
+        let (_dir, history, file) = history();
+        fs::write(&file, "on disk").unwrap();
+        let text = Snapshot::of(&FileSource::open(&file).unwrap());
+        let none = Rules::default();
+        assert!(matches!(
+            history.keep_text(&file, &text, &none).unwrap(),
+            Kept::Yes(_)
+        ));
+        let versions = history.versions(&file).unwrap();
+        assert_eq!(fs::read(&versions[0].file).unwrap(), b"on disk");
+        // Without a folder to write to, nothing is lost silently.
+        let blocked = History::new(file.join("history"));
+        assert!(blocked.keep(&file, &none).is_err());
+        assert!(blocked.keep_text(&file, &text, &none).is_err());
+    }
+}

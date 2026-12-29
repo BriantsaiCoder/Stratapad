@@ -13,5 +13,9 @@ allow = [
     "BSL-1.0", "Unicode-3.0", "LicenseRef-Slint-Royalty-free-2.0",
 ]
 
-# Only the SPEC file watcher at the reviewed release.
-exceptions = [{ name = "notify", version = "=9.0.1", allow = ["CC0-1.0"] }]
+# Only the reviewed releases of the SPEC file watcher and of a crate behind
+# `directories`, which is used unchanged.
+exceptions = [
+    { name = "notify", version = "=9.0.1", allow = ["CC0-1.0"] },
+    { name = "option-ext", version = "=0.2.0", allow = ["MPL-2.0"] },
+]
