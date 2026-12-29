@@ -519,15 +519,13 @@ fn connect(ui: &Pad, shell: &Rc<Shell>, typing: bool) {
         .submit(Action::Do(Command::ClearMarks)));
     on!(on_view_version, |s, row| s.view_version(row));
     on!(on_restore_version, |s, row| s.restore_version(row));
-    on!(on_set_restore, |s, to| s.change(|now| now.restore = to));
-    on!(on_set_history, |s, to| s.change(|now| now.history = to));
+    on!(on_set_restore, |s, to| s
+        .change(move |now| now.restore = to));
+    on!(on_set_history, |s, to| s
+        .change(move |now| now.history = to));
     on!(on_exclude_current, |s, folder| s.exclude_current(folder));
-    on!(on_remove_exclude, |s, at| s.change(|now| {
-        let at = at.max(0) as usize;
-        if at < now.exclude.len() {
-            now.exclude.remove(at);
-        }
-    }));
+    on!(on_remove_exclude, |s, at| s.include(at.max(0) as usize));
+    on!(on_original_found, |s| s.original_found());
     on!(on_clear_recent, |s| s.clear_recent());
     on!(on_show_folder, |s, data| s.show_folder(data));
     let rules = shell.clone();

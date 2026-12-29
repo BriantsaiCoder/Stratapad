@@ -9,6 +9,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
 };
+pub use stratapad_core::fold;
 
 /// More than this is no list of open files any more.
 const LIMIT: u64 = 8 << 20;
@@ -32,6 +33,17 @@ impl Default for Settings {
             history: true,
             exclude: Vec::new(),
         }
+    }
+}
+
+impl Settings {
+    /// Keep nothing that either of two windows keeps out.
+    pub fn stricter(mut self, other: Settings) -> Self {
+        self.history &= other.history;
+        let new = |rule: &String| !self.exclude.contains(rule);
+        let more: Vec<_> = other.exclude.into_iter().filter(new).collect();
+        self.exclude.extend(more);
+        self
     }
 }
 
@@ -63,16 +75,6 @@ impl Session {
         recent.retain(|p| fold(p) != fold(path));
         recent.insert(0, path.into());
         recent.truncate(RECENT);
-    }
-}
-
-/// The same file under another letter case is the same text here.
-pub fn fold(path: &Path) -> String {
-    let text = path.to_string_lossy();
-    if cfg!(windows) {
-        text.strip_prefix(r"\\?\").unwrap_or(&text).to_lowercase()
-    } else {
-        text.into_owned()
     }
 }
 

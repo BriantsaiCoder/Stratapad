@@ -175,6 +175,7 @@ slint::slint! {
         in property <string> versions-note;
         callback view-version(int);
         callback restore-version(int);
+        callback original-found();
         in-out property <bool> privacy;
         changed privacy => { root.focus-document(); }
         in property <string> settings-folder;

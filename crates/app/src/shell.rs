@@ -76,11 +76,16 @@ struct Plan {
     /// Close the window at the end. Until then every tab stays, so that
     /// staying after all loses nothing.
     quit: bool,
+    /// What the reader gave up: the tabs, each with its last edit.
+    given_up: Vec<(i32, u64)>,
 }
+
+type Change = Box<dyn FnOnce(&mut Settings) + Send>;
 
 enum Note {
     Session(Session),
-    Settings(Settings),
+    /// A change, and the settings that this window had before.
+    Settings(Change, Settings),
     Flush(mpsc::Sender<()>),
 }
 
@@ -143,9 +148,12 @@ pub struct Shell {
     start: Instant,
     shelf: Shelf,
     state: RefCell<State>,
-    /// The versions in the side bar, and which look at them is the newest.
-    versions: Arc<Mutex<Vec<Version>>>,
+    /// The versions in the side bar with their file, and which look at them is
+    /// the newest.
+    versions: Arc<Mutex<(PathBuf, Vec<Version>)>>,
     look: Arc<AtomicU64>,
+    /// The version to restore, and whether its original is gone.
+    found: Arc<Mutex<Option<(Origin, bool)>>>,
     done: Cell<bool>,
 }
 
@@ -211,6 +219,10 @@ fn read(store: Store) -> Loaded {
         trouble.push(unwritable(&e));
         None
     });
+    if lock.is_none() && trouble.is_empty() {
+        trouble
+            .push("已有另一個 Stratapad 視窗。這個視窗的分頁、書籤和最近開啟清單不會保留。".into());
+    }
     let mut session = Session::default();
     if lock.is_some() {
         let bad;
@@ -253,7 +265,14 @@ fn keeper(store: Store, lock: Option<fs::File>, window: slint::Weak<Pad>) -> mps
                     last = result.is_ok().then_some(session);
                     result
                 }
-                Note::Settings(settings) => store.save_settings(&settings),
+                // Another window may have changed something else.
+                // ponytail: nothing locks the file between these two steps.
+                Note::Settings(change, before) => {
+                    let (saved, error) = store.settings();
+                    let mut settings = if error.is_none() { saved } else { before };
+                    change(&mut settings);
+                    store.save_settings(&settings)
+                }
                 Note::Flush(done) => {
                     let _ = done.send(());
                     Ok(())
@@ -287,6 +306,7 @@ impl Shell {
             state: RefCell::default(),
             versions: Arc::default(),
             look: Arc::default(),
+            found: Arc::default(),
             done: Cell::new(false),
         })
     }
@@ -586,7 +606,29 @@ impl Shell {
 
     /// Close tabs, or the window, once nothing in them would be lost.
     pub fn close(&self, ids: Vec<i32>, quit: bool) {
-        self.state.borrow_mut().plan = Some(Plan { ids, quit });
+        let running = {
+            let mut state = self.state.borrow_mut();
+            if state.plan.is_none() || quit {
+                let given_up = Vec::new();
+                state.plan = Some(Plan {
+                    ids: Vec::new(),
+                    quit,
+                    given_up,
+                });
+                false
+            } else {
+                true
+            }
+        };
+        // Tabs that wait already go on waiting, behind these.
+        let (busy, idle): (Vec<_>, _) = ids.into_iter().partition(|id| !running || self.busy(*id));
+        if let Some(plan) = &mut self.state.borrow_mut().plan {
+            plan.ids.retain(|id| !busy.contains(id));
+            plan.ids.splice(..0, busy);
+        }
+        for id in idle {
+            self.drop_tab(id);
+        }
         self.go_on();
     }
 
@@ -613,6 +655,15 @@ impl Shell {
                     return;
                 };
                 plan.ids.retain(|id| state.tab(*id).is_some());
+                if plan.quit && plan.ids.is_empty() {
+                    // Answering takes time, and the tabs could be used meanwhile.
+                    let open = |tab: &&Tab| {
+                        let req = tab.request();
+                        let given_up = plan.given_up.contains(&(tab.id, req.typed));
+                        tab.saving || req.unsaved() && !given_up
+                    };
+                    plan.ids = state.tabs.iter().filter(open).map(|tab| tab.id).collect();
+                }
                 let next = (plan.ids.first().copied(), plan.quit);
                 state.plan = Some(plan);
                 next
@@ -642,9 +693,12 @@ impl Shell {
     fn settle(&self, id: i32) {
         let quit = {
             let mut state = self.state.borrow_mut();
-            let Some(plan) = &mut state.plan else { return };
-            plan.ids.retain(|other| *other != id);
-            plan.quit
+            let typed = state.tab(id).map(|tab| tab.request().typed);
+            state.plan.as_mut().is_some_and(|plan| {
+                plan.ids.retain(|other| *other != id);
+                plan.given_up.extend(typed.map(|typed| (id, typed)));
+                plan.quit
+            })
         };
         if !quit {
             self.drop_tab(id);
@@ -844,7 +898,13 @@ impl Shell {
             let current = state.plan.as_ref().and_then(|plan| plan.ids.first());
             let stays = !state.tab(id).is_some_and(|tab| tab.leave.waiting());
             if current == Some(&id) && stays {
-                state.plan = None;
+                let plan = state.plan.take();
+                if plan.is_some_and(|plan| plan.quit) {
+                    // The window stays, and so do the tabs that still wait.
+                    for tab in &mut state.tabs {
+                        tab.leave.abandon();
+                    }
+                }
             }
         }
         if writes {
@@ -966,6 +1026,7 @@ impl Shell {
         }
         req.view.rows = ui.get_rows().clamp(1, 512) as usize;
         req.view.width = ui.get_cols().clamp(1, 2048) as usize;
+        let layout = matches!(action, Action::Move(0));
         let mut command = None;
         // The numbered page on screen.
         let top = req.shown.0.line(req.total, req.view.rows);
@@ -1088,7 +1149,8 @@ impl Shell {
                 return refuse("檔案沒有回應，最後的輸入沒有套用。請確認磁碟和連線。");
             }
             if command.edits() {
-                req.edited = Some(req.revision.wrapping_add(1));
+                req.typed = req.revision.wrapping_add(1);
+                req.edited = Some(req.typed);
             }
             if matches!(command, Command::Save(_) | Command::Restore(_)) {
                 tab.saving = true;
@@ -1101,6 +1163,9 @@ impl Shell {
         req.cancel.store(true, Ordering::Relaxed);
         req.cancel = Arc::<AtomicBool>::default();
         req.revision = req.revision.wrapping_add(1);
+        if !layout {
+            req.input = req.revision;
+        }
         req.entered = entered;
         let wake = tab.wake.try_send(());
         req.sent = Instant::now();
@@ -1147,7 +1212,7 @@ impl Shell {
         }
         let history = self.state.borrow().store.as_ref().map(Store::history);
         let (Some(history), Some(path)) = (history, self.current()) else {
-            self.versions.lock().expect("versions").clear();
+            self.versions.lock().expect("versions").1.clear();
             ui.set_picked(-1);
             ui.set_versions(ModelRc::default());
             ui.set_versions_note("文件儲存成檔案後，才會保留舊版。".into());
@@ -1175,7 +1240,7 @@ impl Shell {
             let rows: Vec<_> = found.iter().map(row).collect();
             let show = move |ui: Pad| {
                 if newest.load(Ordering::Relaxed) == look {
-                    *shown.lock().expect("versions") = found;
+                    *shown.lock().expect("versions") = (path, found);
                     // The same row may be another version by now.
                     ui.set_picked(-1);
                     ui.set_versions(ModelRc::new(VecModel::from(rows)));
@@ -1192,18 +1257,30 @@ impl Shell {
         let Ok(row) = usize::try_from(row) else {
             return self.with(self.active(), |tab| tab.request().origin.clone())?;
         };
-        let version = self.versions.lock().expect("versions").get(row).cloned()?;
+        let (path, version) = {
+            let versions = self.versions.lock().expect("versions");
+            (versions.0.clone(), versions.1.get(row).cloned()?)
+        };
+        let encoding = self.with(self.active(), |tab| {
+            let req = tab.request();
+            let origin = req.origin.as_ref().and_then(|o| o.encoding.clone());
+            origin.or_else(|| req.encoding.clone())
+        });
         Some(Origin {
-            path: self.current()?,
+            path,
             when: platform::local_time(version.written),
             version: version.file,
+            encoding: encoding.flatten(),
         })
     }
 
     pub fn view_version(&self, row: i32) {
-        let Some(origin) = self.version(row) else {
-            return;
-        };
+        if let Some(origin) = self.version(row) {
+            self.view(origin);
+        }
+    }
+
+    fn view(&self, origin: Origin) {
         let known = {
             let state = self.state.borrow();
             let same = |tab: &&Tab| tab.request().origin.as_ref() == Some(&origin);
@@ -1223,14 +1300,34 @@ impl Shell {
             return;
         };
         let edited = |id| self.with(id, |tab| tab.request().unsaved());
-        let kept = self.find(&origin.path).and_then(edited) == Some(true);
-        if !kept && matches!(origin.path.try_exists(), Ok(false)) {
-            // There is nothing to replace, so the name is all that is needed.
-            let why = "找不到原檔。這是該版本的內容，按「另存新檔…」可以存回原處。";
-            self.view_version(row);
-            self.tell(why);
+        if self.find(&origin.path).and_then(edited) == Some(true) {
+            self.ask_to_restore(origin);
             return;
         }
+        let (found, window) = (self.found.clone(), self.window.clone());
+        std::thread::spawn(move || {
+            let gone = matches!(origin.path.try_exists(), Ok(false));
+            *found.lock().expect("found original") = Some((origin, gone));
+            // The window can be gone already.
+            let _ = window.upgrade_in_event_loop(|ui| ui.invoke_original_found());
+        });
+    }
+
+    /// Go on with the restore once it is known whether there is a file.
+    pub fn original_found(&self) {
+        let found = self.found.lock().expect("found original").take();
+        match found {
+            Some((origin, true)) => {
+                // There is nothing to replace, so the name is all that is needed.
+                self.view(origin);
+                self.tell("找不到原檔。這是該版本的內容，按「另存新檔…」可以存回原處。");
+            }
+            Some((origin, false)) => self.ask_to_restore(origin),
+            None => {}
+        }
+    }
+
+    fn ask_to_restore(&self, origin: Origin) {
         self.open(origin.path);
         let id = self.active();
         let step = self.with(id, |tab| {
@@ -1255,7 +1352,7 @@ impl Shell {
             return;
         };
         self.shelf
-            .set(loaded.store.history(), loaded.settings.clone());
+            .set(loaded.store.clone(), loaded.settings.clone());
         self.shelf.tidy();
         ui.set_settings_folder(loaded.store.config.display().to_string().into());
         ui.set_data_folder(loaded.store.data.display().to_string().into());
@@ -1323,15 +1420,16 @@ impl Shell {
         ui.set_exclude(ModelRc::new(VecModel::from(rules)));
     }
 
-    pub fn change(&self, change: impl FnOnce(&mut Settings)) {
+    pub fn change(&self, change: impl Fn(&mut Settings) + Send + 'static) {
         {
             let mut state = self.state.borrow_mut();
+            let before = state.settings.clone();
             change(&mut state.settings);
             let settings = state.settings.clone();
             if let Some(store) = &state.store {
-                self.shelf.set(store.history(), settings.clone());
+                self.shelf.set(store.clone(), settings);
             }
-            self.note(&state, Note::Settings(settings));
+            self.note(&state, Note::Settings(Box::new(change), before));
         }
         self.show_settings();
         self.list_versions();
@@ -1340,17 +1438,25 @@ impl Shell {
     /// Return whether the rule was taken.
     pub fn exclude(&self, rule: &str) -> bool {
         let rule = rule.trim().trim_matches('"');
-        // A name with a folder would never match anything.
-        let usable = Path::new(rule).is_absolute() || !rule.contains(['/', '\\']);
+        // Part of a path would never match anything.
+        let usable = Path::new(rule).is_absolute() || !rule.contains(['/', '\\', ':']);
         if rule.is_empty() || !usable {
             return false;
         }
-        self.change(|settings| {
-            if !settings.exclude.iter().any(|known| known == rule) {
-                settings.exclude.push(rule.into());
+        let rule = rule.to_owned();
+        self.change(move |settings| {
+            if !settings.exclude.contains(&rule) {
+                settings.exclude.push(rule.clone());
             }
         });
         true
+    }
+
+    pub fn include(&self, at: usize) {
+        let rule = self.state.borrow().settings.exclude.get(at).cloned();
+        if let Some(rule) = rule {
+            self.change(move |settings| settings.exclude.retain(|known| *known != rule));
+        }
     }
 
     pub fn exclude_current(&self, folder: bool) {
@@ -1380,6 +1486,9 @@ impl Shell {
         }
     }
 }
+
+#[cfg(test)]
+mod gui;
 
 #[cfg(test)]
 mod tests {

@@ -23,6 +23,8 @@ tracing-subscriber = { version = "0.3.24", default-features = false, features = 
 notify = "9.0.1"
 
 [dev-dependencies]
+# Tests show the window without a screen.
+slint = { version = "1.19.1", default-features = false, features = ["renderer-software"] }
 tempfile = "3.27.0"
 
 [target.'cfg(not(windows))'.dependencies]

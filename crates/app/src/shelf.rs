@@ -2,11 +2,11 @@
 use std::{
     io,
     path::Path,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::SystemTime,
 };
 use stratapad_core::Snapshot;
-use stratapad_session::{History, Kept, Rules, Settings};
+use stratapad_session::{History, Kept, Rules, Settings, Store};
 
 #[derive(Default)]
 enum State {
@@ -15,19 +15,34 @@ enum State {
     Unused,
     /// The settings are not known, or there is no folder for the versions.
     Missing,
-    Ready(History, Settings),
+    Ready(Store, Settings),
+}
+
+#[derive(Default)]
+struct Inner {
+    state: Mutex<State>,
+    /// The rules of the last version, and what they were made from.
+    rules: Mutex<(Vec<String>, Arc<Rules>)>,
 }
 
 #[derive(Clone, Default)]
-pub struct Shelf(Arc<Mutex<State>>);
+pub struct Shelf(Arc<Inner>);
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 impl Shelf {
     pub fn missing() -> Self {
-        Self(Arc::new(Mutex::new(State::Missing)))
+        let state = Mutex::new(State::Missing);
+        Self(Arc::new(Inner {
+            state,
+            ..Inner::default()
+        }))
     }
 
-    pub fn set(&self, history: History, settings: Settings) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = State::Ready(history, settings);
+    pub fn set(&self, store: Store, settings: Settings) {
+        *lock(&self.0.state) = State::Ready(store, settings);
     }
 
     /// Run `keep` unless the reader turned the history off.
@@ -35,32 +50,47 @@ impl Shelf {
         &self,
         keep: impl FnOnce(&History, &Rules) -> io::Result<Kept>,
     ) -> io::Result<Option<Kept>> {
-        let (history, rules) = match &*self.0.lock().unwrap_or_else(PoisonError::into_inner) {
+        let (store, mut settings) = match &*lock(&self.0.state) {
             State::Unused => return Ok(None),
             State::Missing => return Err(io::Error::other("no folder for former versions")),
-            State::Ready(_, settings) if !settings.history => return Ok(None),
-            State::Ready(history, settings) => {
-                let exclude = settings.exclude.clone();
-                (history.clone(), Rules { exclude })
-            }
+            State::Ready(store, settings) => (store.clone(), settings.clone()),
         };
-        keep(&history, &rules).map(Some)
+        // Another window may have changed them since.
+        if let (saved, None) = store.settings() {
+            settings = settings.stricter(saved);
+        }
+        if !settings.history {
+            return Ok(None);
+        }
+        let rules = {
+            let mut known = lock(&self.0.rules);
+            if known.0 != settings.exclude {
+                let rules = Rules::new(settings.exclude.clone());
+                *known = (settings.exclude, Arc::new(rules));
+            }
+            known.1.clone()
+        };
+        keep(&store.history(), &rules).map(Some)
     }
 
     /// Keep the file as it is on disk. None means that nothing should be kept.
-    pub fn keep(&self, path: &Path) -> io::Result<Option<Kept>> {
-        self.with(|history, rules| history.keep(path, rules))
+    pub fn keep(&self, path: &Path, encoding: &str) -> io::Result<Option<Kept>> {
+        self.with(|history, rules| history.keep(path, rules, Some(encoding)))
     }
 
-    pub fn keep_text(&self, path: &Path, text: &Snapshot) -> io::Result<Option<Kept>> {
-        self.with(|history, rules| history.keep_text(path, text, rules))
+    pub fn keep_text(
+        &self,
+        path: &Path,
+        text: &Snapshot,
+        encoding: &str,
+    ) -> io::Result<Option<Kept>> {
+        self.with(|history, rules| history.keep_text(path, text, rules, Some(encoding)))
     }
 
     /// Apply the limits without making anyone wait.
     pub fn tidy(&self) {
-        let state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if let State::Ready(history, _) = &*state {
-            let history = history.clone();
+        if let State::Ready(store, _) = &*lock(&self.0.state) {
+            let history = store.history();
             std::thread::spawn(move || {
                 if let Err(e) = history.tidy(SystemTime::now()) {
                     tracing::warn!("cannot remove old versions: {e}");

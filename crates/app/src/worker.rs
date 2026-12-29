@@ -31,6 +31,8 @@ pub struct Origin {
     pub path: PathBuf,
     pub version: PathBuf,
     pub when: String,
+    /// The encoding of the file now.
+    pub encoding: Option<String>,
 }
 
 #[derive(Clone)]
@@ -69,6 +71,13 @@ pub struct Request {
     pub total: Option<u64>,
     pub extent: usize,
     pub revision: u64,
+    /// The last revision that the reader caused. A new layout asks for a page
+    /// too, but answers no message.
+    pub input: u64,
+    /// The input whose page or error has reached the screen.
+    pub answered: u64,
+    /// The last edit, to notice whether there are any after an answer.
+    pub typed: u64,
     pub cancel: Arc<AtomicBool>,
     /// Typing and caret moves that no worker has taken yet, in order.
     pub commands: Vec<Command>,
@@ -119,6 +128,9 @@ impl Request {
             total: None,
             extent: 0,
             revision: 0,
+            input: 0,
+            answered: 0,
+            typed: 0,
             cancel: Arc::default(),
             commands: Vec::new(),
             reveal: false,
@@ -198,6 +210,7 @@ impl Request {
         self.fresh = true;
         self.unseen = true;
         self.revision = self.revision.wrapping_add(1);
+        self.input = self.revision;
         self.entered = Instant::now();
         self.sent = self.entered;
     }
@@ -324,9 +337,9 @@ fn ready(
 
 /// Whether the reader has seen this message already. A dismissed one returns
 /// only for a new input, another message or after a page.
-fn repeated(told: &mut Option<&'static str>, now: Option<&'static str>, manual: bool) -> bool {
+fn repeated(told: &mut Option<&'static str>, now: Option<&'static str>, asked: bool) -> bool {
     let before = std::mem::replace(told, now);
-    !manual && now.is_some() && now == before
+    !asked && now.is_some() && now == before
 }
 
 /// A page or an error on its way to the window, and whether it answers an input.
@@ -379,6 +392,7 @@ pub fn worker(
     let mut document: Option<Document> = None;
     let mut generation = 0;
     let mut revision = 0;
+    let mut input = 0;
     let mut follow = false;
     let mut told = None;
     let mut saving = false;
@@ -435,6 +449,7 @@ pub fn worker(
         let to_restore = commands.iter().any(|c| matches!(c, Command::Restore(_)));
         let manual = revision != req.revision;
         revision = req.revision;
+        let asked = std::mem::replace(&mut input, req.input) != req.input;
         follow = req.follow && !req.hidden;
         listing = (req.listing && !req.hidden).then(|| req.cancel.clone());
         if listing.is_none() {
@@ -457,7 +472,11 @@ pub fn worker(
                 return Ok(None);
             }
             if document.is_none() {
+                let hint = req.origin.as_ref().and_then(|o| o.encoding.as_deref());
                 let mut doc = match &req.path {
+                    Some(path) if let Some(hint) = hint.filter(|_| req.encoding.is_none()) => {
+                        Document::open_like(path, hint, wake.clone())?
+                    }
                     Some(path) => Document::open(path, req.encoding.as_deref(), wake.clone())?,
                     None => Document::blank(wake.clone())?,
                 };
@@ -528,7 +547,7 @@ pub fn worker(
             }
         }
         if let Some((ended, why)) = ended {
-            let (latest, revision) = (requests.clone(), req.revision);
+            let (latest, revision, name) = (requests.clone(), req.revision, req.name());
             let tell = move |ui: Pad| {
                 let dirty = {
                     let req = latest.lock().expect("request mutex");
@@ -539,6 +558,12 @@ pub fn worker(
                 // that came with it is already there.
                 if let Some(notice) = notice {
                     let mut latest = latest.lock().expect("request mutex");
+                    if latest.closed {
+                        // Only another tab can still show it.
+                        drop(latest);
+                        ui.invoke_trouble(format!("「{name}」{notice}").into());
+                        return;
+                    }
                     if !latest.hidden {
                         ui.set_read_error(notice.as_str().into());
                     }
@@ -562,14 +587,14 @@ pub fn worker(
             Err(e) if follow && outdated(&e) => {
                 document = None;
                 if manual {
-                    revision = 0; // The input is still unanswered.
+                    (revision, input) = (0, 0); // The input is still unanswered.
                 }
                 continue;
             }
             Err(e) => Err(e),
         };
         let error = result.as_ref().err().map(platform::read_error);
-        if repeated(&mut told, error, manual) {
+        if repeated(&mut told, error, asked) {
             continue;
         }
         let finished = Instant::now();
@@ -593,7 +618,10 @@ pub fn worker(
             if pending.closed || pending.hidden || pending.revision != req.revision {
                 return;
             }
-            pending.edited = None;
+            // The tab counted the edit as a change until now.
+            let undone = pending.edited.take().is_some() && !req.dirty;
+            let asked = pending.answered != pending.input;
+            pending.answered = pending.input;
             // Only the message about its end ends a save.
             ui.set_dirty(req.dirty);
             match result {
@@ -609,8 +637,8 @@ pub fn worker(
                     pending.reveal = false;
                     pending.settle();
                     show_mode(&ui, &pending);
-                    // Index progress must not wipe a message about the input.
-                    if std::mem::take(&mut pending.failed) || manual {
+                    // Nothing but the next input wipes a message about the last one.
+                    if std::mem::take(&mut pending.failed) || asked {
                         ui.set_read_error(SharedString::default());
                     }
                     if let Some(notice) = pending.notice.take() {
@@ -660,6 +688,9 @@ pub fn worker(
                     ui.set_progress(if req.fresh { "" } else { "畫面未更新" }.into());
                     ui.set_indexing(false);
                 }
+            }
+            if undone {
+                ui.invoke_tabs_changed();
             }
         };
         if window.upgrade_in_event_loop(deliver).is_err() {
@@ -733,6 +764,7 @@ mod tests {
             path: "dir/a.log".into(),
             version: "history/1".into(),
             when: "12-29 22:00".into(),
+            encoding: None,
         });
         assert!(req.entry().is_none());
         assert_eq!(req.name(), "a.log（12-29 22:00 的版本）");

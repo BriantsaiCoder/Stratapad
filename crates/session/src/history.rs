@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
     io::{Read, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
+    sync::OnceLock,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use stratapad_core::{FileSource, Snapshot};
@@ -44,14 +45,51 @@ const SECRET_FOLDERS: [&str; 4] = [".ssh", ".aws", ".gnupg", ".azure"];
 /// How the first line of a private key ends. The longest one is the last.
 const KEYS: [&[u8]; 2] = [b"PRIVATE KEY-----", b"PRIVATE KEY BLOCK-----"];
 
+/// One spelling for each place, however the path is written.
+fn plain(path: &Path) -> String {
+    let mut plain = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                plain.pop();
+            }
+            part => plain.push(part),
+        }
+    }
+    fold(&plain)
+}
+
+/// Where the part of a rule before the first `*` really is.
+fn resolved(rule: &Path) -> Option<PathBuf> {
+    let star = |p: &&Path| !p.to_string_lossy().contains('*');
+    let fixed = rule.ancestors().find(star)?;
+    let real = fixed.canonicalize().ok()?;
+    Some(real.join(rule.strip_prefix(fixed).ok()?))
+}
+
 /// Which files never get a former version.
 #[derive(Clone, Debug, Default)]
 pub struct Rules {
-    /// Whole paths of files or folders, and name patterns with `*`.
-    pub exclude: Vec<String>,
+    names: Vec<String>,
+    places: Vec<PathBuf>,
+    /// The places, and where links or mapped drives among them lead. This asks
+    /// the disk, which can be slow, so it happens once.
+    patterns: OnceLock<Vec<String>>,
 }
 
 impl Rules {
+    /// Whole paths of files or folders, and names. Both can have a `*`.
+    pub fn new(exclude: Vec<String>) -> Self {
+        let place = |rule: &String| Path::new(rule).is_absolute();
+        let (places, names): (Vec<_>, _) = exclude.into_iter().partition(place);
+        Self {
+            names: names.iter().map(|name| name.to_lowercase()).collect(),
+            places: places.into_iter().map(PathBuf::from).collect(),
+            patterns: OnceLock::new(),
+        }
+    }
+
     pub fn excluded(&self, path: &Path) -> bool {
         let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
         let own = name(path).unwrap_or_default();
@@ -62,17 +100,17 @@ impl Rules {
         if folders.any(|name| SECRET_FOLDERS.contains(&name.as_str())) {
             return true;
         }
-        let path = fold(path);
-        self.exclude.iter().any(|rule| {
-            if Path::new(rule).is_absolute() {
-                let rule = fold(Path::new(rule));
-                let rule = rule.trim_end_matches(['/', '\\']);
-                let rest = path.strip_prefix(rule);
-                rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '\\']))
-            } else {
-                matches(&rule.to_lowercase(), &own)
-            }
-        })
+        if self.names.iter().any(|rule| matches(rule, &own)) {
+            return true;
+        }
+        let patterns = self.patterns.get_or_init(|| {
+            let real = self.places.iter().filter_map(|place| resolved(place));
+            let all = self.places.iter().cloned().chain(real);
+            all.map(|place| plain(&place)).collect()
+        });
+        let path = PathBuf::from(plain(path));
+        let mut places = path.ancestors().map(Path::to_string_lossy);
+        places.any(|place| patterns.iter().any(|rule| matches(rule, &place)))
     }
 }
 
@@ -154,8 +192,9 @@ impl History {
         (self.root.join(format!("{hash:016x}")), path)
     }
 
-    /// Copy the file as it is on disk now.
-    pub fn keep(&self, path: &Path, rules: &Rules) -> io::Result<Kept> {
+    /// Copy the file as it is on disk now. Only with the right encoding does
+    /// UTF-16 without a mark not look binary.
+    pub fn keep(&self, path: &Path, rules: &Rules, encoding: Option<&str>) -> io::Result<Kept> {
         let whole = whole(path);
         if rules.excluded(path) || rules.excluded(&whole) {
             return Ok(Kept::Excluded);
@@ -174,11 +213,17 @@ impl History {
         if let Ok(modified) = meta.modified() {
             draft.as_file().set_modified(modified)?;
         }
-        publish(draft)
+        publish(draft, encoding)
     }
 
     /// Keep unsaved text as a version of the file at `path`.
-    pub fn keep_text(&self, path: &Path, text: &Snapshot, rules: &Rules) -> io::Result<Kept> {
+    pub fn keep_text(
+        &self,
+        path: &Path,
+        text: &Snapshot,
+        rules: &Rules,
+        encoding: Option<&str>,
+    ) -> io::Result<Kept> {
         let whole = whole(path);
         if rules.excluded(path) || rules.excluded(&whole) {
             return Ok(Kept::Excluded);
@@ -188,7 +233,7 @@ impl History {
         }
         let mut draft = self.draft(&whole)?;
         text.copy(&mut draft).map_err(io::Error::other)?;
-        publish(draft)
+        publish(draft, encoding)
     }
 
     fn draft(&self, path: &Path) -> io::Result<tempfile::NamedTempFile> {
@@ -268,11 +313,12 @@ impl History {
 
 /// Keep a finished copy, unless its content has to stay out. It counts as a
 /// version once it has its final name.
-fn publish(mut draft: tempfile::NamedTempFile) -> io::Result<Kept> {
+fn publish(mut draft: tempfile::NamedTempFile, encoding: Option<&str>) -> io::Result<Kept> {
     if secret(fs::File::open(draft.path())?)? {
         return Ok(Kept::Excluded);
     }
-    if FileSource::open(draft.path())?.binary() {
+    let known = |label| FileSource::open_as(draft.path(), label).is_ok_and(|text| !text.binary());
+    if FileSource::open(draft.path())?.binary() && !encoding.is_some_and(known) {
         return Ok(Kept::Binary);
     }
     draft.as_file().sync_all()?;
@@ -356,7 +402,7 @@ mod tests {
 
     fn keep(history: &History, file: &Path, text: &str) -> PathBuf {
         fs::write(file, text).unwrap();
-        match history.keep(file, &Rules::default()).unwrap() {
+        match history.keep(file, &Rules::default(), None).unwrap() {
             Kept::Yes(version) => version,
             other => panic!("{other:?}"),
         }
@@ -378,7 +424,7 @@ mod tests {
         // The file can be gone by now.
         fs::remove_file(&file).unwrap();
         assert_eq!(history.versions(&file).unwrap(), versions);
-        assert!(history.keep(&file, &Rules::default()).is_err());
+        assert!(history.keep(&file, &Rules::default(), None).is_err());
         let other = file.with_file_name("other.txt");
         assert!(history.versions(&other).unwrap().is_empty());
     }
@@ -388,14 +434,14 @@ mod tests {
         let (_dir, history, file) = history();
         let none = Rules::default();
         fs::write(&file, b"a\0b").unwrap();
-        assert_eq!(history.keep(&file, &none).unwrap(), Kept::Binary);
+        assert_eq!(history.keep(&file, &none, None).unwrap(), Kept::Binary);
         let large = fs::File::create(&file).unwrap();
         large.set_len(FILE_LIMIT + 1).unwrap();
         drop(large);
-        assert_eq!(history.keep(&file, &none).unwrap(), Kept::TooLarge);
+        assert_eq!(history.keep(&file, &none, None).unwrap(), Kept::TooLarge);
         let secret = file.with_file_name(".env");
         fs::write(&secret, "KEY=1").unwrap();
-        assert_eq!(history.keep(&secret, &none).unwrap(), Kept::Excluded);
+        assert_eq!(history.keep(&secret, &none, None).unwrap(), Kept::Excluded);
         assert!(history.versions(&file).unwrap().is_empty());
     }
 
@@ -415,9 +461,9 @@ mod tests {
                 let utf16 = [b"\xff\xfe".to_vec(), wide(&text)].concat();
                 for bytes in [text.into_bytes(), utf16] {
                     fs::write(&file, bytes).unwrap();
-                    assert_eq!(history.keep(&file, &none).unwrap(), Kept::Excluded);
+                    assert_eq!(history.keep(&file, &none, None).unwrap(), Kept::Excluded);
                     let text = Snapshot::of(&FileSource::open(&file).unwrap());
-                    let kept = history.keep_text(&file, &text, &none).unwrap();
+                    let kept = history.keep_text(&file, &text, &none, None).unwrap();
                     assert_eq!(kept, Kept::Excluded, "{key} after {before}");
                 }
             }
@@ -425,7 +471,7 @@ mod tests {
         fs::write(&file, b"a\0b").unwrap();
         let text = Snapshot::of(&FileSource::open(&file).unwrap());
         assert_eq!(
-            history.keep_text(&file, &text, &none).unwrap(),
+            history.keep_text(&file, &text, &none, None).unwrap(),
             Kept::Binary
         );
         let (dir, _) = history.folder(&whole(&file));
@@ -438,9 +484,7 @@ mod tests {
     fn rules_name_files_folders_and_patterns() {
         let root = std::env::temp_dir().join("work");
         let folder = root.join("private").to_string_lossy().into_owned();
-        let rules = Rules {
-            exclude: vec![folder, "*.TMP".into(), "draft*.md".into()],
-        };
+        let rules = Rules::new(vec![folder, "*.TMP".into(), "draft*.md".into()]);
         for (path, excluded) in [
             ("private/a.txt", true),
             ("private", true),
@@ -457,8 +501,77 @@ mod tests {
         ] {
             assert_eq!(rules.excluded(&root.join(path)), excluded, "{path}");
         }
+        // However a rule is spelled, it means the same place.
+        let sep = std::path::MAIN_SEPARATOR;
+        let root = root.to_string_lossy();
+        for (rule, path, excluded) in [
+            ("a/../b", "b/x.txt", true),
+            ("./b/", "b/x.txt", true),
+            ("b", "a/../b/x.txt", true),
+            ("logs/*.log", "logs/a.log", true),
+            ("logs/*.log", "logs/a.txt", false),
+            ("cust*", "customer/deep/x.txt", true),
+            ("cust*", "other/customer.txt", false),
+        ] {
+            let rules = Rules::new(vec![format!("{root}{sep}{rule}")]);
+            let path = Path::new(&*root).join(path);
+            assert_eq!(rules.excluded(&path), excluded, "{rule} {path:?}");
+        }
         assert!(matches("a*b*c", "a1b2c") && matches("*", "") && matches("a*", "a"));
         assert!(!matches("a*bc*c", "abc") && !matches("*b", "a"));
+    }
+
+    /// Make a second way to a folder, without the rights that links need on
+    /// Windows.
+    fn link(link: &Path, folder: &Path) {
+        let run = |name: &str, args: &[&str], paths: [&Path; 2]| {
+            let mut command = std::process::Command::new(name);
+            command.args(args).args(paths).status()
+        };
+        let made = run("cmd", &["/c", "mklink", "/J"], [link, folder]);
+        let made = made.or_else(|_| run("ln", &["-s"], [folder, link]));
+        assert!(made.unwrap().success());
+    }
+
+    #[test]
+    fn a_rule_holds_whichever_way_leads_to_the_file() {
+        let (dir, history, _) = history();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let other = dir.path().join("link");
+        link(&other, &real);
+        fs::write(real.join("a.txt"), "secret").unwrap();
+        for (rule, path) in [
+            (other.clone(), &real),
+            (real.clone(), &other),
+            (other.join("*.txt"), &real),
+        ] {
+            let rules = Rules::new(vec![rule.to_string_lossy().into()]);
+            let kept = history.keep(&path.join("a.txt"), &rules, None).unwrap();
+            assert_eq!(kept, Kept::Excluded, "{rule:?}");
+        }
+    }
+
+    #[test]
+    fn utf_16_without_a_mark_is_text_for_who_knows_it() {
+        let (_dir, history, file) = history();
+        let rules = Rules::default();
+        let bytes: Vec<u8> = "one\n".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        fs::write(&file, &bytes).unwrap();
+        assert_eq!(history.keep(&file, &rules, None).unwrap(), Kept::Binary);
+        let wide = Some("UTF-16LE");
+        assert!(matches!(
+            history.keep(&file, &rules, wide).unwrap(),
+            Kept::Yes(_)
+        ));
+        let text = Snapshot::of(&FileSource::open_as(&file, "UTF-16LE").unwrap());
+        let kept = history.keep_text(&file, &text, &rules, wide).unwrap();
+        assert!(matches!(kept, Kept::Yes(_)));
+        for version in history.versions(&file).unwrap() {
+            assert_eq!(fs::read(version.file).unwrap(), bytes);
+        }
+        fs::write(&file, b"\0\0\0\0").unwrap();
+        assert_eq!(history.keep(&file, &rules, wide).unwrap(), Kept::Binary);
     }
 
     #[test]
@@ -491,14 +604,14 @@ mod tests {
         let text = Snapshot::of(&FileSource::open(&file).unwrap());
         let none = Rules::default();
         assert!(matches!(
-            history.keep_text(&file, &text, &none).unwrap(),
+            history.keep_text(&file, &text, &none, None).unwrap(),
             Kept::Yes(_)
         ));
         let versions = history.versions(&file).unwrap();
         assert_eq!(fs::read(&versions[0].file).unwrap(), b"on disk");
         // Without a folder to write to, nothing is lost silently.
         let blocked = History::new(file.join("history"));
-        assert!(blocked.keep(&file, &none).is_err());
-        assert!(blocked.keep_text(&file, &text, &none).is_err());
+        assert!(blocked.keep(&file, &none, None).is_err());
+        assert!(blocked.keep_text(&file, &text, &none, None).is_err());
     }
 }
