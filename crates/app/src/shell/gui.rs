@@ -420,8 +420,9 @@ fn a_file_from_the_command_line_opens_where_it_was(desk: &Desk) {
 }
 
 fn a_change_behind_the_reader_is_not_written_over(desk: &Desk) {
+    let other = desk.open("b.txt");
     for save in [false, true] {
-        let (other, id) = (desk.open("b.txt"), desk.open("a.txt"));
+        let id = desk.open("a.txt");
         let path = desk.dir.join("a.txt");
         desk.rest();
         {
@@ -643,7 +644,8 @@ fn a_version_of_a_missing_file_opens_instead(desk: &Desk) {
     desk.shell.restore_version(-1);
     desk.until(|desk| desk.asks("還原為"));
     desk.shell.answer(0);
-    let there = || fs::read_to_string(&path).unwrap();
+    // Windows takes the old file away before the new one has its name.
+    let there = || fs::read_to_string(&path).unwrap_or_default();
     desk.until(|_| there().starts_with("a.txt"));
     desk.until(|desk| !desk.ui.get_saving());
 }
