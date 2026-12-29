@@ -74,14 +74,14 @@ struct Block {
 /// Decoded text and the position of its characters. Characters between two
 /// entries take as many bytes in the document as in the text.
 #[derive(Default)]
-struct Slice {
-    text: String,
+pub(super) struct Slice {
+    pub text: String,
     map: Vec<(usize, u64)>,
     end: u64,
 }
 
 impl Slice {
-    fn offset(&self, at: usize) -> u64 {
+    pub fn offset(&self, at: usize) -> u64 {
         if at == self.text.len() {
             return self.end;
         }
@@ -1088,6 +1088,14 @@ fn measure(text: &str, column: &mut usize) {
     }
 }
 
+/// The text that an edited document shows for `data`.
+pub(super) fn read(encoding: &'static Encoding, data: &[u8]) -> Slice {
+    let mut out = Slice::default();
+    decode(encoding, data, 0, &mut out);
+    out.end = data.len() as u64;
+    out
+}
+
 /// Append the characters of `data` and note where each one starts.
 fn decode(encoding: &'static Encoding, data: &[u8], base: u64, out: &mut Slice) {
     let mark = |out: &mut Slice, at: usize| out.map.push((out.text.len(), base + at as u64));
@@ -1150,11 +1158,19 @@ fn decode(encoding: &'static Encoding, data: &[u8], base: u64, out: &mut Slice) 
         if text.is_empty() {
             let _ = decoder.decode_to_string(&[], &mut text, true);
         }
-        // Damage gives back the bytes that can stand for themselves.
-        let extra = text.chars().count() - 1;
+        // Damage gives back the bytes that can stand for themselves. Read them
+        // again: all but the first one, or in this encoding only the last one.
+        if text.len() > 3 && text.starts_with('\u{fffd}') {
+            text.truncate(3);
+            at = if encoding == encoding_rs::EUC_JP {
+                at - 1
+            } else {
+                start + 1
+            };
+        }
+        // One character of the file can be two of the text.
         for (i, c) in text.chars().enumerate() {
-            let back = if i == 0 { at - start } else { extra + 1 - i };
-            mark(out, at - back);
+            mark(out, start + i);
             out.text.push(c);
         }
     }

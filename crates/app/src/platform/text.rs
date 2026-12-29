@@ -848,12 +848,13 @@ mod surface {
             });
             std::thread::sleep(Duration::from_millis(5));
             // Overlap for several time slices, so that both threads get a turn.
-            // Without a yield, the wait takes about half of the time.
+            // They last up to 0.2 s on a server, which also runs these tests.
+            // Without a yield, the wait takes a third of the time or more.
             let start = Instant::now();
-            let overlap = Duration::from_millis(150);
+            let overlap = Duration::from_millis(600);
             page.send(start + overlap).unwrap();
             let (mut last, mut lost) = (start, Duration::ZERO);
-            while start.elapsed() < overlap {
+            while last - start < overlap {
                 let now = Instant::now();
                 if now - last > Duration::from_micros(20) {
                     lost += now - last;
@@ -862,7 +863,7 @@ mod surface {
             }
             drop(wake);
             assert!(!text.join().unwrap());
-            lost.as_secs_f64() / overlap.as_secs_f64()
+            lost.as_secs_f64() / (last - start).as_secs_f64()
         };
         std::thread::spawn(move || {
             share();

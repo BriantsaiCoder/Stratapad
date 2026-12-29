@@ -141,6 +141,8 @@ pub struct Document {
     detached: bool,
     // The file changed while there are unsaved changes.
     conflict: bool,
+    /// There is no file under this name any more.
+    gone: bool,
     saving: Option<Saving>,
     ended: Option<(Ended, String)>,
     notice: Option<String>,
@@ -226,6 +228,7 @@ impl Document {
             allow: None,
             detached: false,
             conflict: false,
+            gone: false,
             saving: None,
             ended: None,
             notice: None,
@@ -258,24 +261,28 @@ impl Document {
         }
         let replaced = self.watch.changed();
         let check = self.watch.unsure.swap(false, Ordering::AcqRel) || check;
-        let differs = (check || replaced)
-            && !self
-                .path
-                .metadata()
-                .is_ok_and(|meta| Stamp::new(&meta) == self.stamp);
+        let (mut differs, mut gone) = (false, false);
+        if check || replaced {
+            let meta = self.path.metadata();
+            gone = matches!(&meta, Err(e) if e.kind() == io::ErrorKind::NotFound);
+            differs = !meta.is_ok_and(|meta| Stamp::new(&meta) == self.stamp);
+        }
         // The lock of an edited document keeps its text readable, whatever
         // happens to the file. It may be the only copy, or have a redo.
         if self.index.as_ref().is_some_and(Buffer::locks) {
-            if differs && !self.conflict {
+            if gone && !self.gone {
+                let kept = "檔案已不在原處，內容只剩這裡。請儲存並選擇覆寫，或另存新檔。";
+                self.notice = Some(kept.into());
+            } else if differs && !gone && (self.gone || !self.conflict) {
                 let kept = if self.dirty() {
                     "檔案已在外部變更。未存修改仍保留，儲存時會先詢問是否覆寫。"
                 } else {
-                    "檔案已在外部變更或移除，這裡仍是先前的內容。可重新載入，或儲存後選擇覆寫。"
+                    "檔案已在外部變更，這裡仍是先前的內容。可重新載入，或儲存後選擇覆寫。"
                 };
                 self.notice = Some(kept.into());
             }
             if check || replaced {
-                self.conflict = differs;
+                (self.conflict, self.gone) = (differs, gone);
             }
             return false;
         }
@@ -289,8 +296,9 @@ impl Document {
         self.stale
     }
 
+    /// Leaving would lose text: it was edited, or its file is gone.
     pub fn dirty(&self) -> bool {
-        self.index.as_ref().is_some_and(Buffer::dirty)
+        self.gone || self.index.as_ref().is_some_and(Buffer::dirty)
     }
 
     /// The text is not simply that of the file any more, or the file is locked
@@ -489,7 +497,7 @@ impl Document {
                 buffer.saved(&saving.snapshot);
                 self.stamp = stamp;
                 self.detached = true;
-                self.conflict = false;
+                (self.conflict, self.gone) = (false, false);
                 if saving.path != self.path {
                     self.watch = Watch::new(&saving.path, self.wake.clone());
                     self.path = saving.path;
@@ -1462,9 +1470,13 @@ mod tests {
             assert_eq!(save(doc, None), Ended::Saved);
             std::fs::remove_file(path).unwrap();
             assert!(!doc.dirty() && !doc.changed(true));
+            // This is the only copy now, so leaving has to ask.
+            assert!(doc.dirty());
+            assert!(page(doc, 1, false).notice.unwrap().contains("另存"));
             assert_eq!(save(doc, None), Ended::Changed);
             assert_eq!(save(doc, Some(path.into())), Ended::Saved);
             assert_eq!(std::fs::read(path).unwrap(), b"Aone");
+            assert!(!doc.dirty());
             assert!(!doc.changed(true) && !page(doc, 1, false).conflict);
         });
     }

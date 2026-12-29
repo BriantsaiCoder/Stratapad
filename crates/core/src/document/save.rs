@@ -1,6 +1,6 @@
 //! Write an edited document next to its file and swap both at the end.
 use super::{
-    buffer::{Piece, endings},
+    buffer::{Piece, endings, read},
     *,
 };
 use crate::file_source::{draft, replace, settle};
@@ -193,7 +193,16 @@ impl Snapshot {
         let mut block = vec![0; BLOCK];
         let mut line = 1;
         let mut cr = false;
-        let mut cut = Vec::new();
+        let mut seam: Option<Seam> = None;
+        let mut meet = |seam: &mut Option<Seam>, data: &[u8]| -> Result<(), SaveError> {
+            if let Some(open) = seam
+                && open.follow(to, data)?
+            {
+                *seam = None;
+            }
+            put(data)?;
+            Ok(())
+        };
         for piece in self.pieces.iter() {
             let from = if piece.added { UTF_8 } else { self.base };
             let (mut at, end) = (piece.start, piece.start + piece.len);
@@ -201,15 +210,17 @@ impl Snapshot {
                 while at < end {
                     let n = (end - at).min(BLOCK as u64) as usize;
                     self.source.read_block(at, &mut block[..n], cancel)?;
-                    if absorbs(to, &std::mem::take(&mut cut), &block[..n]) {
-                        return Err(SaveError::Joined { line });
-                    }
-                    put(&block[..n])?;
+                    meet(&mut seam, &block[..n])?;
                     at += n as u64;
                 }
                 line += piece.breaks - u64::from(cr && piece.lf);
                 cr = piece.cr;
-                cut = self.cut(piece, &mut block, cancel)?;
+                if let Some(open) = &mut seam {
+                    open.part(to);
+                } else {
+                    let cut = self.cut(piece, &mut block, cancel)?;
+                    seam = (!cut.is_empty()).then(|| Seam::new(to, cut, line));
+                }
                 continue;
             }
             while at < end {
@@ -241,13 +252,13 @@ impl Snapshot {
                     character,
                     encoding: to.name(),
                 })?;
-                if absorbs(to, &std::mem::take(&mut cut), &data) {
-                    return Err(SaveError::Joined { line });
-                }
-                put(&data)?;
+                meet(&mut seam, &data)?;
                 line += endings(text.as_bytes()).count() as u64;
                 cr = text.ends_with('\r');
             }
+        }
+        if let Some(mut open) = seam {
+            open.end(to)?;
         }
         Ok(size)
     }
@@ -288,15 +299,69 @@ impl Snapshot {
     }
 }
 
-/// Whether the unfinished character `cut` reads differently in front of `next`.
-fn absorbs(encoding: &'static Encoding, cut: &[u8], next: &[u8]) -> bool {
-    if cut.is_empty() {
-        return false;
+/// Compares how the bytes after an unfinished character will be read with how
+/// they are shown, until both agree on where a character starts.
+struct Seam {
+    line: u64,
+    /// The unfinished character that each reading ends with.
+    open: [Vec<u8>; 2],
+    /// What only one of the readings has seen so far.
+    text: [String; 2],
+}
+
+impl Seam {
+    /// `cut` is shown as a character of its own.
+    fn new(encoding: &'static Encoding, cut: Vec<u8>, line: u64) -> Self {
+        let open = [cut.clone(), cut];
+        let text = Default::default();
+        let mut seam = Self { line, open, text };
+        seam.part(encoding);
+        seam
     }
-    let next = &next[..next.len().min(8)];
-    let both = [cut, next].concat();
-    let read = |data| encoding.decode_without_bom_handling(data).0;
-    page::complete(encoding, &both) < cut.len() || read(&both) != read(cut) + read(next)
+
+    /// What is shown never continues over the end of a piece.
+    fn part(&mut self, encoding: &'static Encoding) {
+        let cut = std::mem::take(&mut self.open[1]);
+        self.text[1] += &read(encoding, &cut).text;
+    }
+
+    /// Whether this data settles the matter. Fails if the readings differ.
+    fn follow(&mut self, encoding: &'static Encoding, data: &[u8]) -> Result<bool, SaveError> {
+        for byte in data {
+            for (open, text) in self.open.iter_mut().zip(&mut self.text) {
+                open.push(*byte);
+                let whole = page::complete(encoding, open);
+                *text += &read(encoding, &open[..whole]).text;
+                open.drain(..whole);
+            }
+            let same = self.text[0].len().min(self.text[1].len());
+            let [real, shown] = &mut self.text;
+            if real.as_bytes()[..same] != shown.as_bytes()[..same] {
+                return Err(self.joined());
+            }
+            real.drain(..same);
+            shown.drain(..same);
+            if self.open.iter().all(Vec::is_empty) {
+                return self.end(encoding).map(|()| true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Nothing follows.
+    fn end(&mut self, encoding: &'static Encoding) -> Result<(), SaveError> {
+        self.part(encoding);
+        self.text[0] += &read(encoding, &self.open[0]).text;
+        if self.text[0] == self.text[1] {
+            Ok(())
+        } else {
+            Err(self.joined())
+        }
+    }
+
+    fn joined(&self) -> SaveError {
+        SaveError::Joined { line: self.line }
+    }
 }
 
 /// Encode without loss, or tell the first character that would not come back.
@@ -325,6 +390,11 @@ fn encode<'a>(
 mod tests {
     use super::*;
     use crate::document::{Buffer, Edit, tests::sample};
+    use proptest::{
+        collection::vec,
+        prelude::*,
+        sample::{Index, select},
+    };
 
     struct Full(usize);
     impl Write for Full {
@@ -506,6 +576,18 @@ mod tests {
             ),
             ("UTF-8", b"\xe4\xb8", 2..2, "ABC", true),
             ("UTF-8", b"\xe4\xb8A\xad", 2..3, "", false),
+            // Two damaged characters in a row.
+            ("UTF-8", b"\xe4\xf0\x9f\x91A\xa9B", 4..5, "", false),
+            (
+                "UTF-16LE",
+                b"\xff\xfea\0\x3d\xd8\x3d\xd8b\0\x69\xdcc\0",
+                6..8,
+                "",
+                false,
+            ),
+            // A digit could start a longer character, but nothing follows that does.
+            ("GB18030", b"\xd6\xd0\xd6 \xd6\xd0\n", 3..3, "1", true),
+            ("GB18030", b"\xd6\xd0\xd6 \xd6\xd0\n", 3..3, "12", true),
         ] {
             alone(data, |path| {
                 let (mut buffer, stamp) = open(path, label);
@@ -652,5 +734,52 @@ mod tests {
             buffer.undo();
             assert!(buffer.dirty());
         });
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::with_cases(192) })]
+
+        /// Whatever is damaged: a save either reads as it was shown or refuses,
+        /// and it refuses only what would read differently.
+        #[test]
+        fn a_save_reads_as_it_was_shown(
+            label in select(vec!["UTF-8", "UTF-16LE", "UTF-16BE", "Big5", "GB18030", "Shift_JIS", "EUC-JP", "EUC-KR"]),
+            data in vec(select(b"A0~ \n\x81\x84\x8f\x91\x9f\xa4\xa9\xb4\xd8\xdc\xe4\xf0\xfa".to_vec()), 0..16),
+            edits in vec((any::<Index>(), any::<Index>(), select(vec!["", "A", "1", "12", "~", "\n", "中"])), 1..4),
+        ) {
+            let encoding = Encoding::for_label(label.as_bytes()).unwrap();
+            alone(&data, |path| {
+                let (mut buffer, stamp) = open(path, label);
+                let (cancel, progress) = go();
+                let all = |b: &Buffer| b.text(0..b.len(), &cancel).unwrap();
+                for (from, to, text) in edits {
+                    let mut ends = vec![0];
+                    while let Some(at) = ends.last().copied().filter(|at| *at < buffer.len()) {
+                        ends.push(buffer.step(at, true).unwrap());
+                    }
+                    let (from, to) = (*from.get(&ends), *to.get(&ends));
+                    buffer.edit(from.min(to)..from.max(to), text, Edit::Other, 0..0).unwrap();
+                }
+                let shown = all(&buffer);
+                let snapshot = buffer.snapshot();
+                let mut plain = Vec::new();
+                for piece in snapshot.pieces.iter() {
+                    let range = piece.start as usize..(piece.start + piece.len) as usize;
+                    if piece.added {
+                        plain.extend_from_slice(&encode(&snapshot.added[range], encoding).unwrap());
+                    } else {
+                        plain.extend_from_slice(&data[range]);
+                    }
+                }
+                let copy = path.with_file_name("plain");
+                fs::write(&copy, &plain).unwrap();
+                let same = all(&open(&copy, label).0) == shown;
+                match snapshot.save(path, Some(&stamp), &cancel, &progress) {
+                    Ok(_) => assert!(same && fs::read(path).unwrap() == plain, "{plain:x?} {shown:?}"),
+                    Err(SaveError::Joined { .. }) => assert!(!same, "{plain:x?} {shown:?}"),
+                    Err(e) => panic!("{e:?}"),
+                }
+            });
+        }
     }
 }

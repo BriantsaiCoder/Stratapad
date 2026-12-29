@@ -479,6 +479,70 @@ fn a_long_row_is_measured_in_whole_characters() {
     }
 }
 
+proptest! {
+    #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::with_cases(4000) })]
+
+    /// Every character reads the same without the ones before it.
+    #[test]
+    fn damaged_text_reads_the_same_from_every_character(
+        label in proptest::sample::select(vec!["UTF-8", "UTF-16LE", "UTF-16BE", "Big5", "GB18030", "Shift_JIS", "EUC-JP", "EUC-KR"]),
+        data in vec(proptest::sample::select(b"A05~\n\x81\x84\x8f\xa1\xa6\xa8\xd8\xdc\xe4\xf0\xff".to_vec()), 0..12),
+    ) {
+        let encoding = Encoding::for_label(label.as_bytes()).unwrap();
+        let all = read(encoding, &data);
+        if !label.starts_with("UTF-16") {
+            assert_eq!(all.text, encoding.decode_without_bom_handling(&data).0);
+        }
+        for (i, _) in all.text.char_indices() {
+            let rest = &data[all.offset(i) as usize..];
+            assert_eq!(read(encoding, rest).text, all.text[i..], "{label} {data:x?}");
+        }
+        let whole = page::complete(encoding, &data);
+        let (a, b) = data.split_at(whole);
+        assert_eq!(read(encoding, a).text + &read(encoding, b).text, all.text);
+        assert!(b.len() <= 3 && all.map.iter().any(|m| m.1 == whole as u64) || b.is_empty());
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::with_cases(16) })]
+
+    /// The index and the edited parts measure in blocks of their own.
+    #[test]
+    fn a_long_row_has_the_columns_of_its_whole_text(label in proptest::sample::select(vec!["UTF-8", "UTF-16LE", "UTF-16BE", "Big5", "GB18030", "Shift_JIS"]),
+        parts in vec(prop_oneof![
+            "[a\t中é\u{301}👩\u{200d}💻]{1,5}".prop_map(|s| (s, vec![])),
+            vec(proptest::sample::select(b"A0\x81\x9f\xa4\xb4\xd8\xdc\xe4\xf0".to_vec()), 1..4).prop_map(|b| (String::new(), b)),
+        ], 1..12), edits in vec((any::<Index>(), "[x中👩\u{200d}\u{301}]{0,3}"), 1..4)) {
+        let encoding = Encoding::for_label(label.as_bytes()).unwrap();
+        let mut unit = Vec::new();
+        for (text, raw) in parts {
+            unit.extend_from_slice(&raw);
+            if text.is_empty() { continue; }
+            unit.extend(match label {
+                "UTF-16LE" => text.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>(),
+                "UTF-16BE" => text.encode_utf16().flat_map(u16::to_be_bytes).collect(),
+                _ => encoding.encode(&text).0.into_owned(),
+            });
+        }
+        let data = unit.repeat(3 * SAMPLE / unit.len());
+        sample(&data, |path| {
+            let mut buffer = open(path, label);
+            for (at, text) in edits {
+                let at = at.index(buffer.len() as usize) as u64;
+                let row = buffer.row(1).unwrap();
+                if row.end != buffer.len() { return; }
+                let at = buffer.stops(row, Goal::Offset(at)).unwrap()[0].0;
+                buffer.edit(at..at, &text, Edit::Other, 0..0).unwrap();
+            }
+            let text = all(&buffer);
+            let mut want = 0;
+            for g in text.graphemes(true) { want += page::cell_width(g, want); }
+            assert_eq!(buffer.place(buffer.len()).unwrap(), (1, want), "{label}");
+        });
+    }
+}
+
 #[test]
 fn words_are_steps_and_cross_rows() {
     sample("let a中 = foo(1);\r\n  end".as_bytes(), |path| {

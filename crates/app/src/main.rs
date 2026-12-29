@@ -664,6 +664,7 @@ fn show_name(ui: &Pad, req: &Request) {
 
 fn clear(ui: &Pad, req: &Request) {
     show_name(ui, req);
+    ui.set_conflict(false);
     ui.set_log(false);
     ui.set_fraction(0.);
     ui.set_horizontal(false);
