@@ -490,7 +490,63 @@ fn a_file_cut_inside_its_last_ending_is_edited() {
         buffer.edit(4..4, "b", Edit::Other, 4..4).unwrap();
         assert_eq!(buffer.place(5).unwrap(), (2, 1));
         assert_eq!(all(&buffer), "a\rb\u{fffd}");
+        // The byte that is left of the LF is none.
+        buffer.edit(4..5, "", Edit::Other, 4..4).unwrap();
+        assert_eq!((buffer.lines(), buffer.len()), (2, 5));
+        assert_eq!(buffer.beside(&(4..4)).unwrap(), (true, false));
+        assert_eq!(buffer.step(2, true).unwrap(), 4);
+        assert_eq!(buffer.step(4, true).unwrap(), 5);
+        assert_eq!(buffer.place(5).unwrap(), (2, 1));
+        assert_eq!(all(&buffer), "a\r\u{fffd}");
     });
+}
+
+/// A file of whole units with one byte more, edited everywhere.
+#[test]
+fn half_a_unit_at_the_end_is_no_line_ending() {
+    for label in ["UTF-16LE", "UTF-16BE"] {
+        let units = [
+            b"\0\n", b"\0\r", b"\n\0", b"\r\0", b"a\0", b"\0a", b"\x4e\0",
+        ];
+        for (a, b) in units.iter().flat_map(|a| units.iter().map(move |b| (a, b))) {
+            for last in [b'\n', b'\r', 0, b'a'] {
+                let data = [&a[..], &b[..], &[last]].concat();
+                sample(&data, |path| {
+                    for from in [0, 2, 4] {
+                        for (to, text) in [(from, "x"), (from, "\n"), (from, "\r"), (4, "")] {
+                            let mut buffer = open(path, label);
+                            let mut check = |buffer: &mut Buffer| {
+                                let text = all(buffer);
+                                let what = format!("{label} {data:x?} {from}..{to} {text:?}");
+                                let mut lines = 1;
+                                endings(text.as_bytes()).for_each(|_| lines += 1);
+                                assert_eq!(buffer.lines(), lines, "{what}");
+                                let (mut at, mut steps) = (0, 0);
+                                while at < buffer.len() {
+                                    let next = buffer.step(at, true).unwrap();
+                                    assert!(next > at && next <= buffer.len(), "{what}");
+                                    assert_eq!(buffer.step(next, false).unwrap(), at, "{what}");
+                                    (at, steps) = (next, steps + 1);
+                                }
+                                assert_eq!(steps, text.graphemes(true).count(), "{what}");
+                                buffer.beside(&(at..at)).unwrap();
+                            };
+                            check(&mut buffer);
+                            buffer.edit(from..to, text, Edit::Other, 0..0).unwrap();
+                            check(&mut buffer);
+                            let len = text.len() as u64;
+                            buffer
+                                .edit(from..from + len, "", Edit::Other, 0..0)
+                                .unwrap();
+                            check(&mut buffer);
+                            while buffer.undo().is_some() {}
+                            check(&mut buffer);
+                        }
+                    }
+                });
+            }
+        }
+    }
 }
 
 proptest! {

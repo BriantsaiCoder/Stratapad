@@ -181,10 +181,19 @@ impl FileSource {
     fn unit(&self) -> u64 {
         if self.wide() { 2 } else { 1 }
     }
+    /// The unit that ends `len` bytes after the start of another one. The file
+    /// may be cut inside its last unit, which is no character then.
+    fn unit_before(&self, len: u64) -> u64 {
+        match len % self.unit() {
+            0 => self.unit(),
+            cut => cut,
+        }
+    }
     fn code(&self, unit: &[u8]) -> u16 {
         match *unit {
             [a, b, ..] if self.encoding == encoding_rs::UTF_16LE => u16::from_le_bytes([a, b]),
             [a, b, ..] if self.wide() => u16::from_be_bytes([a, b]),
+            _ if self.wide() => 0,
             _ => unit[0].into(),
         }
     }
@@ -285,8 +294,10 @@ impl Buffer {
         let mut edge = [0; 2];
         source.read_at(start, &mut edge[..unit])?;
         let lf = source.code(&edge[..unit]) == LF;
-        source.read_at(end - unit as u64, &mut edge[..unit])?;
-        let cr = source.code(&edge[..unit]) == CR;
+        let unit = source.unit_before(end - start);
+        let edge = &mut edge[..unit as usize];
+        source.read_at(end - unit, edge)?;
+        let cr = source.code(edge) == CR;
         let (before, _) = self.index.rank(start)?;
         let (after, cut) = self.index.rank(end)?;
         Ok(Piece {
@@ -608,7 +619,11 @@ impl Buffer {
             return Ok((0, 0));
         };
         let (i, base) = self.find(last);
-        let start = at - self.unit(self.pieces[i].added).min(at - base);
+        let start = at
+            - match self.pieces[i].added {
+                true => 1,
+                false => self.index.source.unit_before(at - base),
+            };
         // A block that starts here would not hold what follows a caller's one.
         Ok((self.code(&mut Block::default(), start)?, start))
     }
@@ -1030,15 +1045,16 @@ impl Buffer {
     /// Whether the bytes of a piece before `at` end with a line ending.
     fn ends_row(&self, piece: Piece, at: u64, lf: bool) -> io::Result<bool> {
         let start = piece.start + at;
-        let unit = self.unit(piece.added).min(at) as usize;
         if piece.added {
             let last = self.added.as_bytes()[start as usize - 1];
             return Ok(last == b'\n' || last == b'\r' && !lf);
         }
         let mut last = [0; 2];
         let source = &self.index.source;
-        source.read_at(start - unit as u64, &mut last[..unit])?;
-        let last = source.code(&last[..unit]);
+        let unit = source.unit_before(at);
+        let last = &mut last[..unit as usize];
+        source.read_at(start - unit, last)?;
+        let last = source.code(last);
         Ok(last == LF || last == CR && !lf)
     }
 }
