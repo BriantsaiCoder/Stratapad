@@ -92,11 +92,20 @@ impl Store {
         })
     }
 
-    /// Return the defaults and why, if the file cannot be used.
+    /// Return the defaults and why, if the file cannot be used. No versions are
+    /// kept then, because the reader may have turned them off or excluded files.
+    /// This lasts until settings are saved again.
     pub fn settings(&self) -> (Settings, Option<io::Error>) {
-        load(&self.config.join("settings.json"))
+        let path = self.config.join("settings.json");
+        let (mut settings, mut error) = load::<Settings>(&path);
+        if error.is_none() && !path.exists() && path.with_extension("bad").exists() {
+            error = Some(io::Error::other("the settings are damaged"));
+        }
+        settings.history &= error.is_none();
+        (settings, error)
     }
 
+    /// Return an empty session and why, if the file cannot be used.
     pub fn session(&self) -> (Session, Option<io::Error>) {
         load(&self.data.join("session.json"))
     }
@@ -220,6 +229,21 @@ mod tests {
         let (session, error) = store.session();
         assert!(session.tabs.is_empty() && error.is_some());
         assert!(!path.exists() && path.with_extension("bad").exists());
+    }
+
+    #[test]
+    fn unreadable_settings_keep_no_versions_until_new_ones_are_saved() {
+        let (_dir, store) = store();
+        fs::create_dir_all(&store.config).unwrap();
+        fs::write(store.config.join("settings.json"), "{\"history\": fal").unwrap();
+        // The next start does not know the reader's choice either.
+        for _ in 0..2 {
+            let (settings, error) = store.settings();
+            assert!(!settings.history && error.is_some());
+        }
+        store.save_settings(&Settings::default()).unwrap();
+        let (settings, error) = store.settings();
+        assert!(settings.history && error.is_none());
     }
 
     #[test]

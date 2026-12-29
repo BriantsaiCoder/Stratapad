@@ -17,7 +17,7 @@ const ORIGIN: &str = "origin.json";
 const DRAFT: &str = ".draft-";
 
 /// Names and folders that usually hold secrets.
-const SECRET: [&str; 19] = [
+const SECRET: [&str; 20] = [
     ".env",
     ".env.*",
     "*.env",
@@ -27,6 +27,7 @@ const SECRET: [&str; 19] = [
     "*.p12",
     "*.kdbx",
     "*.jks",
+    "*.ppk",
     "id_rsa*",
     "id_dsa*",
     "id_ecdsa*",
@@ -39,6 +40,9 @@ const SECRET: [&str; 19] = [
     "secrets.*",
 ];
 const SECRET_FOLDERS: [&str; 4] = [".ssh", ".aws", ".gnupg", ".azure"];
+
+/// How the first line of a private key ends. The longest one is the last.
+const KEYS: [&[u8]; 2] = [b"PRIVATE KEY-----", b"PRIVATE KEY BLOCK-----"];
 
 /// Which files never get a former version.
 #[derive(Clone, Debug, Default)]
@@ -161,14 +165,6 @@ impl History {
         if meta.len() > FILE_LIMIT {
             return Ok(Kept::TooLarge);
         }
-        let source = FileSource::open(&whole)?;
-        if source.binary() {
-            return Ok(Kept::Binary);
-        }
-        if source.preview.contains("PRIVATE KEY-----") {
-            return Ok(Kept::Excluded);
-        }
-        drop(source);
         let mut draft = self.draft(&whole)?;
         // It may be growing.
         let size = io::copy(&mut (&mut file).take(FILE_LIMIT + 1), &mut draft)?;
@@ -178,7 +174,7 @@ impl History {
         if let Ok(modified) = meta.modified() {
             draft.as_file().set_modified(modified)?;
         }
-        self.publish(draft).map(Kept::Yes)
+        publish(draft)
     }
 
     /// Keep unsaved text as a version of the file at `path`.
@@ -192,7 +188,7 @@ impl History {
         }
         let mut draft = self.draft(&whole)?;
         text.copy(&mut draft).map_err(io::Error::other)?;
-        self.publish(draft).map(Kept::Yes)
+        publish(draft)
     }
 
     fn draft(&self, path: &Path) -> io::Result<tempfile::NamedTempFile> {
@@ -214,22 +210,6 @@ impl History {
             Err(e) => return Err(e),
         }
         tempfile::Builder::new().prefix(DRAFT).tempfile_in(dir)
-    }
-
-    /// The version counts once it has its final name.
-    fn publish(&self, draft: tempfile::NamedTempFile) -> io::Result<PathBuf> {
-        draft.as_file().sync_all()?;
-        let mut draft = draft;
-        let mut name = millis(SystemTime::now());
-        loop {
-            let path = draft.path().with_file_name(name.to_string());
-            match draft.persist_noclobber(&path) {
-                Ok(_) => return Ok(path),
-                Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => draft = e.file,
-                Err(e) => return Err(e.error),
-            }
-            name += 1;
-        }
     }
 
     /// The versions of a file, the newest one first.
@@ -283,6 +263,49 @@ impl History {
             }
         }
         result
+    }
+}
+
+/// Keep a finished copy, unless its content has to stay out. It counts as a
+/// version once it has its final name.
+fn publish(mut draft: tempfile::NamedTempFile) -> io::Result<Kept> {
+    if secret(fs::File::open(draft.path())?)? {
+        return Ok(Kept::Excluded);
+    }
+    if FileSource::open(draft.path())?.binary() {
+        return Ok(Kept::Binary);
+    }
+    draft.as_file().sync_all()?;
+    let mut name = millis(SystemTime::now());
+    loop {
+        let path = draft.path().with_file_name(name.to_string());
+        match draft.persist_noclobber(&path) {
+            Ok(_) => return Ok(Kept::Yes(path)),
+            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => draft = e.file,
+            Err(e) => return Err(e.error),
+        }
+        name += 1;
+    }
+}
+
+/// Whether a private key is anywhere in the text.
+fn secret(mut file: impl Read) -> io::Result<bool> {
+    let mut block = vec![0; 64 << 10];
+    let mut text: Vec<u8> = Vec::new();
+    loop {
+        let size = file.read(&mut block)?;
+        if size == 0 {
+            return Ok(false);
+        }
+        // Without its zero bytes, UTF-16 reads like ASCII here.
+        text.extend(block[..size].iter().filter(|byte| **byte != 0));
+        for key in KEYS {
+            if text.windows(key.len()).any(|part| part == key) {
+                return Ok(true);
+            }
+        }
+        // The next block can end what this one begins.
+        text.drain(..text.len().saturating_sub(KEYS[1].len()));
     }
 }
 
@@ -366,8 +389,6 @@ mod tests {
         let none = Rules::default();
         fs::write(&file, b"a\0b").unwrap();
         assert_eq!(history.keep(&file, &none).unwrap(), Kept::Binary);
-        fs::write(&file, "-----BEGIN PRIVATE KEY-----\n").unwrap();
-        assert_eq!(history.keep(&file, &none).unwrap(), Kept::Excluded);
         let large = fs::File::create(&file).unwrap();
         large.set_len(FILE_LIMIT + 1).unwrap();
         drop(large);
@@ -375,7 +396,42 @@ mod tests {
         let secret = file.with_file_name(".env");
         fs::write(&secret, "KEY=1").unwrap();
         assert_eq!(history.keep(&secret, &none).unwrap(), Kept::Excluded);
-        assert!(!history.root.exists(), "nothing was written");
+        assert!(history.versions(&file).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_private_key_anywhere_in_the_text_stays_out() {
+        let (_dir, history, file) = history();
+        let none = Rules::default();
+        let wide =
+            |text: &str| -> Vec<u8> { text.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+        for key in [
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----",
+        ] {
+            // Across the edges of the blocks that are copied, too.
+            for before in [0, 8180, 65_520, 200_000] {
+                let text = format!("{}\n{key}\n", "a".repeat(before));
+                let utf16 = [b"\xff\xfe".to_vec(), wide(&text)].concat();
+                for bytes in [text.into_bytes(), utf16] {
+                    fs::write(&file, bytes).unwrap();
+                    assert_eq!(history.keep(&file, &none).unwrap(), Kept::Excluded);
+                    let text = Snapshot::of(&FileSource::open(&file).unwrap());
+                    let kept = history.keep_text(&file, &text, &none).unwrap();
+                    assert_eq!(kept, Kept::Excluded, "{key} after {before}");
+                }
+            }
+        }
+        fs::write(&file, b"a\0b").unwrap();
+        let text = Snapshot::of(&FileSource::open(&file).unwrap());
+        assert_eq!(
+            history.keep_text(&file, &text, &none).unwrap(),
+            Kept::Binary
+        );
+        let (dir, _) = history.folder(&whole(&file));
+        let names = fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name());
+        assert_eq!(names.collect::<Vec<_>>(), [ORIGIN], "no part of it is left");
+        keep(&history, &file, "PRIVATE KEY is only a word here");
     }
 
     #[test]
