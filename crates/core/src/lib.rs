@@ -14,6 +14,15 @@ pub fn columns(text: &str) -> usize {
     })
 }
 
+/// The characters of a displayed row with their first column and byte range.
+pub fn cells(text: &str) -> impl Iterator<Item = (usize, std::ops::Range<usize>)> {
+    text.grapheme_indices(true).scan(0, |column, (at, g)| {
+        let start = *column;
+        *column += g.width();
+        Some((start, at..at + g.len()))
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunKind {
     Mono,
@@ -157,4 +166,7 @@ mod tests {
 }
 
 mod document;
-pub use document::{Drive, Eol, FileSource, IndexJob, LineIndex, Page, Viewport};
+pub use document::{
+    Buffer, Drive, Edit, Eol, Expected, FileSource, Format, IndexJob, LineIndex, Page, Row,
+    SaveError, Saved, Snapshot, Stamp, Viewport,
+};

@@ -5,15 +5,19 @@ use std::{
     io::{self, Read, Seek, SeekFrom},
     path::Path,
     sync::{
-        Arc, Mutex, MutexGuard, TryLockError,
+        Arc, Mutex, MutexGuard, OnceLock, TryLockError,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{Receiver, SyncSender, sync_channel},
     },
     thread,
 };
 
+mod buffer;
 mod page;
+mod save;
+pub use buffer::{Buffer, Edit, Row};
 pub use page::{Page, Viewport};
+pub use save::{Expected, Format, SaveError, Saved, Snapshot, Stamp};
 
 const SAMPLE: usize = 64 * 1024;
 
@@ -34,6 +38,8 @@ pub struct FileSource {
     // Second handle, so visible rows never queue behind an index read.
     spare: Mutex<File>,
     modified: Option<std::time::SystemTime>,
+    // The lock of an edited file, see `hold`.
+    held: OnceLock<File>,
     pub preview: String,
     encoding: &'static Encoding,
     bom: usize,
@@ -317,7 +323,10 @@ impl FileSource {
     fn validate(&self, file: &File) -> io::Result<()> {
         let meta = file.metadata()?;
         let grown = self.growing.load(Ordering::Relaxed) && meta.len() >= self.bytes;
-        if !grown && (meta.len() != self.bytes || meta.modified().ok() != self.modified) {
+        // The lock denies writing, but other programs can still set the time.
+        let locked = crate::file_source::DENIES_WRITING && self.held.get().is_some();
+        let same = locked || meta.modified().ok() == self.modified;
+        if !grown && !(meta.len() == self.bytes && same) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "file changed; reopen it",
@@ -542,6 +551,9 @@ impl FileSource {
                 &buf[..n]
             };
             let n = block(start, data)?;
+            if n == 0 {
+                break;
+            }
             let data = &data[..n];
             let mut hit = |at: u64, cr: bool| {
                 if let Some(prev) = pending.take() {
@@ -592,11 +604,29 @@ impl FileSource {
         }
         Ok(())
     }
+    /// Keep other programs from writing into this file from now on.
+    fn hold(&self) -> io::Result<()> {
+        if self.held.get().is_none() {
+            let held = crate::file_source::hold(&*self.reader()?)?;
+            // An edit needs the file to stay as it is, a page does not.
+            let grows = self.growing.swap(false, Ordering::Relaxed);
+            let same = self.check();
+            self.allow_growth(grows && same.is_err());
+            same?;
+            let _ = self.held.set(held);
+        }
+        Ok(())
+    }
     pub fn is_large(&self) -> bool {
         self.bytes >= 100 * 1024 * 1024
     }
-    pub fn read_only(&self) -> bool {
-        self.protected || self.binary() || self.bytes > 200 * 1024 * 1024
+    /// Editing needs an explicit choice first, because the file is so large.
+    pub fn guarded(&self) -> bool {
+        self.bytes > 200 * 1024 * 1024
+    }
+    /// The file system marks the file as read-only.
+    pub fn protected(&self) -> bool {
+        self.protected
     }
     pub fn is_log(&self) -> bool {
         self.log
@@ -698,6 +728,7 @@ impl FileSource {
             file: Mutex::new(file),
             spare: Mutex::new(spare),
             modified: metadata.modified().ok(),
+            held: OnceLock::new(),
             preview,
             encoding,
             bom,
@@ -718,7 +749,7 @@ impl FileSource {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::{
         fs,
@@ -726,14 +757,14 @@ mod tests {
         sync::atomic::{AtomicUsize, Ordering},
     };
 
-    fn sample(data: &[u8], check: impl FnOnce(&Path)) {
+    pub(super) fn sample<T>(data: &[u8], check: impl FnOnce(&Path) -> T) -> T {
         // Keep process-wide admission tests independent of the test runner's
         // thread count. Individual cases still run real concurrent jobs.
         static CASE: Mutex<()> = Mutex::new(());
         let _case = CASE.lock().unwrap_or_else(|e| e.into_inner());
-        with_file(data, "LOG", check);
+        with_file(data, "LOG", check)
     }
-    fn with_file(data: &[u8], ext: &str, check: impl FnOnce(&Path)) {
+    fn with_file<T>(data: &[u8], ext: &str, check: impl FnOnce(&Path) -> T) -> T {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(
             "stratapad-{}-{}-{}.{ext}",
@@ -750,9 +781,7 @@ mod tests {
             .unwrap();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(&path)));
         fs::remove_file(path).unwrap();
-        if let Err(error) = outcome {
-            std::panic::resume_unwind(error);
-        }
+        outcome.unwrap_or_else(|error| std::panic::resume_unwind(error))
     }
 
     #[test]
@@ -1273,6 +1302,27 @@ mod tests {
     }
 
     #[test]
+    fn an_unindexed_row_keeps_a_joined_emoji_across_chunks() {
+        for back in 0..=16 {
+            let mut data = vec![b'a'; SAMPLE - back];
+            data.extend("👩\u{200d}💻".as_bytes());
+            data.resize(3 * SAMPLE, b'b');
+            sample(&data, |p| {
+                let doc = FileSource::open(p).unwrap();
+                let view = Viewport {
+                    top: 1,
+                    left: SAMPLE - 20,
+                    rows: 1,
+                    width: 40,
+                };
+                let page = doc.page(None, view, &AtomicBool::new(false)).unwrap();
+                let (left, right) = ("a".repeat(20 - back), "b".repeat(18 + back));
+                assert_eq!(page.rows, [format!("{left}👩\u{200d}💻{right}")], "{back}");
+            });
+        }
+    }
+
+    #[test]
     fn a_character_across_blocks_is_not_damage() {
         let mut data = "中文測試資料".as_bytes().to_vec();
         data.push(0xff);
@@ -1511,13 +1561,13 @@ mod tests {
     fn conservative_modes_use_independent_size_and_content_hints() {
         sample(b"x\0y", |p| {
             let doc = FileSource::open(p).unwrap();
-            assert!(doc.binary() && doc.read_only() && !doc.is_large());
+            assert!(doc.binary() && !doc.is_large());
             assert_eq!(doc.preview, "x␀y");
         });
         sample(&[b'a'; 65536], |p| {
             let doc = FileSource::open(p).unwrap();
             assert!(doc.long_line() && doc.is_log());
-            assert!(!doc.binary() && !doc.read_only());
+            assert!(!doc.binary() && !doc.guarded());
         });
         sample(b"", |p| {
             let mut f = fs::File::options().write(true).open(p).unwrap();
@@ -1528,7 +1578,7 @@ mod tests {
                     f.set_len(size).unwrap();
                     let doc = FileSource::open(p).unwrap();
                     assert_eq!(doc.is_large(), mb == 200 || step >= 0);
-                    assert_eq!(doc.read_only(), mb == 200 && step > 0);
+                    assert_eq!(doc.guarded(), mb == 200 && step > 0);
                 }
             }
         });
@@ -1747,7 +1797,7 @@ mod tests {
                         .kind(),
                     io::ErrorKind::Unsupported
                 );
-                assert!(doc.binary() && doc.read_only() && doc.start_index().is_err());
+                assert!(doc.binary() && doc.start_index().is_err());
             });
         }
     }

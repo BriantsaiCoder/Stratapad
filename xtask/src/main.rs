@@ -133,17 +133,21 @@ fn output(dir: &Path, name: &str) -> io::Result<Output<BufWriter<File>>> {
 fn main() -> io::Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if let [cmd, path] = args.as_slice()
-        && cmd == "bench-open"
+        && (cmd == "bench-open" || cmd == "bench-save")
     {
         let path = Path::new(path);
-        return bench::run(path, io::stdout().lock());
+        return if cmd == "bench-open" {
+            bench::run(path, io::stdout().lock())
+        } else {
+            bench::save(path, io::stdout().lock())
+        };
     }
     if args.first().is_none_or(|s| s != "gen-testdata")
         || args.iter().skip(1).any(|s| s != "--ci" && s != "--crlf")
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "cargo xtask gen-testdata [--ci] [--crlf] | cargo xtask bench-open <path>",
+            "cargo xtask gen-testdata [--ci] [--crlf] | cargo xtask bench-open <path> | cargo xtask bench-save <path>",
         ));
     }
     let ci = args.iter().any(|s| s == "--ci");

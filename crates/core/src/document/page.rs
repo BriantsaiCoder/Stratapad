@@ -18,6 +18,8 @@ pub struct Page {
     pub cut: bool,
     /// How the rows were decoded, when no index has settled it.
     pub encoding: Option<&'static Encoding>,
+    /// Rows that differ from the file on disk. Empty if none does.
+    pub changed: Vec<bool>,
 }
 
 /// What the caller already knows about the rows it wants.
@@ -139,6 +141,24 @@ impl LineIndex {
             fill: None,
             look: Look::settled(self.encoding),
         }
+    }
+
+    /// Forget rows read ahead, because the next page does not come from here.
+    pub(super) fn idle(&mut self) {
+        self.window.ahead.clear();
+    }
+
+    /// The row longer than `SAMPLE` around a position: its line, end and next.
+    pub(super) fn long(&self, at: u64) -> Option<(u64, u64, u64)> {
+        let i = self.spans.partition_point(|s| s.cells[0].1 <= at);
+        let span = &self.spans[i.checked_sub(1)?];
+        Some((span.line, span.end, span.next))
+    }
+
+    /// Known columns of the long row that starts at `at`.
+    pub(super) fn cells(&self, at: u64) -> &[(usize, u64)] {
+        let found = self.spans.binary_search_by_key(&at, |s| s.cells[0].1);
+        found.map_or(&[], |i| &self.spans[i].cells)
     }
 
     /// The file worker already has these bytes. Never issue speculative disk I/O.
@@ -275,21 +295,19 @@ impl Span {
                 len
             };
             let mut text = enc.decode_without_bom_handling(&buf[..size]);
-            if more {
-                // Keep a complete grapheme for the next chunk, including any
-                // combining marks or joiners that haven't been read yet.
-                // The byte length of a damaged one is unknown.
-                if (enc == UTF_8 || file.wide())
-                    && let Some((split, last)) = text.0.grapheme_indices(true).next_back()
-                    && split > 0
-                    && !last.contains('\u{fffd}')
-                {
-                    size -= if file.wide() {
-                        last.encode_utf16().count() * 2
-                    } else {
-                        last.len()
-                    };
-                    text.0 = enc.decode_without_bom_handling(&buf[..size]).0;
+            // Keep a complete grapheme for the next chunk, including any
+            // combining marks or joiners that haven't been read yet.
+            if more
+                && let Some((split, last)) = text.0.grapheme_indices(true).next_back()
+                && split > 0
+            {
+                // No encoding takes more than twice the bytes of UTF-8.
+                let back = 256.max(2 * last.len() + 4);
+                let from = complete(enc, &buf[..size.saturating_sub(back)]);
+                let tail = super::buffer::read(enc, &buf[from..size]);
+                if let Some(at) = tail.text.len().checked_sub(last.len()) {
+                    size = from + tail.offset(at) as usize;
+                    text.0.to_mut().truncate(split);
                 }
             }
             if text.0.is_ascii() && !text.0.contains('\t') {
@@ -306,29 +324,44 @@ impl Span {
     }
 }
 
-/// Length of `data` without a character that is cut off at its end.
+/// Length of `data` without a character that is cut off at its end. The data
+/// starts with a whole character.
 pub(super) fn complete(enc: &'static Encoding, data: &[u8]) -> usize {
-    // Unicode encodings recover within one character, others need all bytes.
-    let short = enc == UTF_8 || enc == encoding_rs::UTF_16LE || enc == encoding_rs::UTF_16BE;
-    let from = if short {
-        data.len().saturating_sub(4)
-    } else {
-        0
-    };
+    let len = data.len();
+    let tail = len.saturating_sub(3);
+    if enc == encoding_rs::UTF_16LE || enc == encoding_rs::UTF_16BE {
+        let units = len / 2 * 2;
+        let high = usize::from(enc == encoding_rs::UTF_16LE);
+        let open = units > 0 && matches!(data[units - 2 + high], 0xd8..=0xdb);
+        return units - 2 * usize::from(open);
+    }
+    if enc == UTF_8 {
+        let first = (tail..len).rev().find(|&i| data[i] & 0xc0 != 0x80);
+        let open = |i: &usize| {
+            let read = std::str::from_utf8(&data[*i..]);
+            read.is_err_and(|e| e.error_len().is_none())
+        };
+        return first.filter(open).unwrap_or(len);
+    }
+    // Other encodings need all bytes to know where a character starts. None
+    // takes more than four, so an unfinished one is no longer than the tail.
+    let mut decoder = enc.new_decoder_without_bom_handling();
     let mut text = String::new();
-    let mut whole = |n: &usize| {
-        let mut decoder = enc.new_decoder_without_bom_handling();
-        text.reserve(decoder.max_utf8_buffer_length(n - from).unwrap());
-        let _ = decoder.decode_to_string(&data[from..*n], &mut text, false);
+    let mut read = |data: &[u8]| {
         text.clear();
-        // Only an unfinished character is left for the final call to report.
-        let _ = decoder.decode_to_string(&[], &mut text, true);
-        std::mem::take(&mut text).is_empty()
+        text.reserve(decoder.max_utf8_buffer_length(data.len()).unwrap());
+        let _ = decoder.decode_to_string(data, &mut text, false);
+        // This knows a position only between two characters.
+        decoder.latin1_byte_compatible_up_to(&[]).is_some()
     };
-    (from.max(data.len().saturating_sub(3))..=data.len())
-        .rev()
-        .find(&mut whole)
-        .unwrap_or(data.len())
+    let mut whole = tail;
+    read(&data[..tail]);
+    for i in tail..len {
+        if read(&data[i..=i]) {
+            whole = i + 1;
+        }
+    }
+    whole
 }
 
 /// The sign to show for a character that is invisible or breaks the row.
@@ -341,7 +374,7 @@ fn sign(g: &str) -> Option<char> {
     }
 }
 
-fn cell_width(g: &str, col: usize) -> usize {
+pub(super) fn cell_width(g: &str, col: usize) -> usize {
     if g == "\t" {
         4 - col % 4
     } else if sign(g).is_some() {
@@ -352,7 +385,7 @@ fn cell_width(g: &str, col: usize) -> usize {
 }
 
 impl Page {
-    fn append(&mut self, text: &str, col: &mut usize, view: Viewport) {
+    pub(super) fn append(&mut self, text: &str, col: &mut usize, view: Viewport) {
         let row = self.rows.last_mut().unwrap();
         let right = view.left.saturating_add(view.width);
         if text.is_ascii() && !text.as_bytes().iter().any(u8::is_ascii_control) {
@@ -675,8 +708,16 @@ impl FileSource {
                 if ending.is_none() && !eof && text.len() < SAMPLE {
                     continue;
                 }
-                page.append(&text, &mut col, view);
-                text.clear();
+                // The next chunk can continue the last grapheme.
+                let split = if ending.is_some() || eof {
+                    text.len()
+                } else {
+                    let last = text.grapheme_indices(true).next_back();
+                    last.map_or(0, |(i, _)| i)
+                };
+                let split = if split == 0 { text.len() } else { split };
+                page.append(&text[..split], &mut col, view);
+                text.drain(..split);
                 if ending.is_some() {
                     let pair = &data[n..data.len().min(n + 2 * unit)];
                     at += if encoding.decode_without_bom_handling(pair).0 == "\r\n" {

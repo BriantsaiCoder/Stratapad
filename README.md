@@ -2,7 +2,7 @@
 
 Stratapad 是使用 Rust 與 Slint 開發的桌面文字編輯器，目標是快速閱讀大型文字檔，並提供 Windows 免安裝版本。
 
-目前可以唯讀檢視大型文字檔（M2），正在 Windows 11 虛擬機進行驗收。一般編輯與安全存檔排在 M3。以下是開發路線，功能完成狀態以[驗收紀錄](docs/checklists/)為準。
+目前可以開啟、編輯及安全存檔大型文字檔（M3），在 Windows 11 虛擬機逐階段驗收。多分頁、Session 還原與 Local History 排在 M4。以下是開發路線，功能完成狀態以[驗收紀錄](docs/checklists/)為準。
 
 ## 開發路線
 

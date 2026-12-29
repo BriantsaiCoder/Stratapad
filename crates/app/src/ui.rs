@@ -6,7 +6,11 @@ slint::slint! {
     export struct Surface {
         scale: float, top: length, width: length, rows: int, cover: length,
         cell: length, control: length, visible: bool,
-        ink: brush, paper: brush, gutter: brush,
+        ink: brush, paper: brush, gutter: brush, select: brush, mark: brush,
+    }
+    // What Slint draws around a row when the native surface is not in use.
+    export struct Decor {
+        row: int, changed: bool, from: int, to: int, caret: int, line: int, line-end: int,
     }
     export struct Run { column: int, wide: bool, control: bool, content: string }
     component Rail inherits Rectangle {
@@ -40,7 +44,7 @@ slint::slint! {
     }
 
     export component Pad inherits Window {
-        title: root.label == "" ? "Stratapad" : root.label + "  —  Stratapad";
+        title: root.label == "" ? "Stratapad" : (root.dirty ? "● " : "") + root.label + "  —  Stratapad";
         background: Palette.background;
         preferred-width: 920px;
         preferred-height: 560px;
@@ -65,13 +69,43 @@ slint::slint! {
         in property <bool> following;
         in property <bool> mac;
         in-out property <bool> about;
-        in-out property <bool> typing;
+        // The text can be edited now, so the keyboard belongs to the input field.
+        in property <bool> editable;
+        // The caret can be placed, for selecting even while the text is read-only.
+        in property <bool> ready;
+        in-out property <bool> dirty;
+        // The file on disk is not the one that was read or saved.
+        in-out property <bool> conflict;
+        in property <bool> saving;
+        in property <[Decor]> decor;
+        private property <[Decor]> no-decor;
+        // An open question, with one button for each choice.
+        in property <string> question;
+        in property <[string]> choices;
+        in-out property <int> choice;
+        private property <bool> asking: root.choices.length > 0;
+        changed asking => { root.focus-document(); }
+        changed about => { root.focus-document(); }
+        changed editable => { if (nav.has-focus || proxy.has-focus) { root.focus-document(); } }
+        callback answer(int);
+        callback save();
+        callback save-as();
+        callback stop-saving();
+        callback allow(bool);
+        callback run(string);
+        callback edge(bool);
+        callback typed(string);
+        callback key(string, KeyboardModifiers) -> bool;
+        callback point(int, int, bool);
+        callback word(int, int);
+        callback save-done(int, string, bool);
         private property <bool> opened: root.label != "";
         private property <length> line-height-px: 24px;
         private property <length> cell: max(1px, measure.preferred-width / 10);
         forward-focus: nav;
-        private property <length> cx: 96px;
-        private property <length> cy: 0px;
+        // Where the caret is on the page, for the input method's window.
+        in property <int> caret-column;
+        in property <int> caret-row;
         out property <int> rows: max(1, floor((view.height - 18px) / root.line-height-px));
         out property <int> cols: max(1, floor((view.width - 118px) / root.cell));
         in property <float> fraction;
@@ -81,8 +115,9 @@ slint::slint! {
             scale: 1px / 1phx, top: view.absolute-position.y, width: view.width - 17px,
             rows: root.rows, cover: root.read-error == "" ? 0px : 62px,
             cell: root.cell, control: root.control-size,
-            visible: root.opened && !root.about && !root.typing,
+            visible: root.opened && !root.about && !root.asking,
             ink: Palette.foreground, paper: Palette.background, gutter: Palette.alternate-background,
+            select: #1a9c8f60, mark: #d98a00,
         };
         callback restyle();
         changed surface => { root.restyle(); }
@@ -100,30 +135,55 @@ slint::slint! {
         callback follow();
         callback pause();
         pure callback runs(string) -> [Run];
-        pure callback count-cells(string) -> int;
-        pure callback input-preview(string, int, string) -> {left: string, right: string};
-        public function focus-document() { nav.focus(); }
+        // Whatever covers the document gets the keys, so that none reach the text.
+        public function focus-document() {
+            if (root.asking) { answers.focus(); }
+            else if (root.about) { credits.focus(); }
+            else if (root.editable) { proxy.focus(); }
+            else { nav.focus(); }
+        }
         changed rows => { root.scroll(0); }
         changed cols => { root.scroll(0); }
         in property <bool> ime-control;
         // Line numbers are plain digits, which an input method would turn into phonetic symbols.
         out property <bool> digits: entry.has-focus;
+        out property <bool> writing: proxy.has-focus;
+        private property <bool> free: !root.composing && !root.asking && !root.about;
+        // These shortcuts belong to the line number field while it is in use.
+        private property <bool> text-keys: root.ready && root.free && !root.digits;
         callback bypass-ime();
         changed digits => { if (root.digits) { root.bypass-ime(); } }
         out property <bool> composing: proxy.preedit-text != "" || root.ime-control;
         MenuBar {
             Menu {
                 title: "檔案";
-                MenuItem { enabled: !root.composing; title: "開啟檔案…"; shortcut: @keys(Control + O); activated => { root.open-file(); } }
-                MenuItem { enabled: root.opened && !root.composing; title: "重新載入"; activated => { root.reload(""); } }
-                MenuItem { enabled: !root.composing; title: "關閉視窗"; shortcut: @keys(Control + W); activated => { root.close-window(); } }
+                MenuItem { enabled: root.free; title: "開啟檔案…"; shortcut: @keys(Control + O); activated => { root.open-file(); } }
+                MenuItem { enabled: root.opened && root.free; title: "儲存"; shortcut: @keys(Control + S); activated => { root.save(); } }
+                MenuItem { enabled: root.ready && root.free; title: "另存新檔…"; shortcut: @keys(Control + Shift + S); activated => { root.save-as(); } }
+                MenuItem { enabled: root.opened && root.free; title: "重新載入"; activated => { root.reload(""); } }
+                MenuItem { enabled: root.free; title: "關閉視窗"; shortcut: @keys(Control + W); activated => { root.close-window(); } }
+                // The system's own item would quit without asking about unsaved changes.
+                if root.mac: MenuItem { role: quit; title: "結束 Stratapad"; activated => { root.close-window(); } }
+            }
+            Menu {
+                title: "編輯";
+                MenuItem { enabled: root.text-keys && root.editable; title: "復原"; shortcut: @keys(Control + Z); activated => { root.run("undo"); } }
+                if !root.mac: MenuItem { enabled: root.text-keys && root.editable; title: "重做"; shortcut: @keys(Control + Y); activated => { root.run("redo"); } }
+                if root.mac: MenuItem { enabled: root.text-keys && root.editable; title: "重做"; shortcut: @keys(Control + Shift + Z); activated => { root.run("redo"); } }
+                MenuSeparator { }
+                MenuItem { enabled: root.text-keys && root.editable; title: "剪下"; shortcut: @keys(Control + X); activated => { root.run("cut"); } }
+                MenuItem { enabled: root.text-keys; title: "複製"; shortcut: @keys(Control + C); activated => { root.run("copy"); } }
+                MenuItem { enabled: root.text-keys && root.editable; title: "貼上"; shortcut: @keys(Control + V); activated => { root.run("paste"); } }
+                MenuItem { enabled: root.text-keys; title: "全選"; shortcut: @keys(Control + A); activated => { root.run("all"); } }
+                MenuSeparator { }
+                MenuItem { enabled: root.ready && root.free; title: root.editable ? "改為唯讀" : "允許編輯"; activated => { root.allow(!root.editable); } }
             }
             Menu {
                 title: "檢視";
-                MenuItem { enabled: root.opened && !root.composing; title: "跳至行號…"; shortcut: @keys(Control + G); activated => { entry.focus(); } }
-                MenuItem { enabled: root.opened && !root.composing; title: "文件開頭"; shortcut: @keys(Control + Home); activated => { root.seek(0); } }
-                MenuItem { enabled: root.opened && !root.composing; title: "文件結尾"; shortcut: @keys(Control + End); activated => { root.seek(1); } }
-                MenuItem { enabled: root.log && !root.composing; title: root.following ? "停止跟隨" : "跟隨檔尾"; activated => { root.follow(); } }
+                MenuItem { enabled: root.opened && root.free; title: "跳至行號…"; shortcut: @keys(Control + G); activated => { entry.focus(); } }
+                MenuItem { enabled: root.opened && root.free; title: "文件開頭"; shortcut: @keys(Control + Home); activated => { root.edge(false); } }
+                MenuItem { enabled: root.opened && root.free; title: "文件結尾"; shortcut: @keys(Control + End); activated => { root.edge(true); } }
+                MenuItem { enabled: root.log && root.free; title: root.following ? "停止跟隨" : "跟隨檔尾"; activated => { root.follow(); } }
                 Menu { title: "佈景主題";
                     MenuItem { title: "跟隨系統"; activated => { Palette.color-scheme = ColorScheme.unknown; } }
                     MenuItem { title: "淺色"; activated => { Palette.color-scheme = ColorScheme.light; } }
@@ -132,22 +192,18 @@ slint::slint! {
             }
             Menu {
                 title: "以其他編碼重新開啟";
-                MenuItem { enabled: root.opened; title: "自動偵測"; activated => { root.reload("auto"); } }
-                MenuItem { enabled: root.opened; title: "UTF-8"; activated => { root.reload("UTF-8"); } }
-                MenuItem { enabled: root.opened; title: "UTF-16LE"; activated => { root.reload("UTF-16LE"); } }
-                MenuItem { enabled: root.opened; title: "UTF-16BE"; activated => { root.reload("UTF-16BE"); } }
-                MenuItem { enabled: root.opened; title: "Big5"; activated => { root.reload("Big5"); } }
-                MenuItem { enabled: root.opened; title: "GB18030"; activated => { root.reload("GB18030"); } }
-                MenuItem { enabled: root.opened; title: "Shift_JIS"; activated => { root.reload("Shift_JIS"); } }
-                MenuItem { enabled: root.opened; title: "windows-1252"; activated => { root.reload("windows-1252"); } }
+                MenuItem { enabled: root.opened && root.free; title: "自動偵測"; activated => { root.reload("auto"); } }
+                MenuItem { enabled: root.opened && root.free; title: "UTF-8"; activated => { root.reload("UTF-8"); } }
+                MenuItem { enabled: root.opened && root.free; title: "UTF-16LE"; activated => { root.reload("UTF-16LE"); } }
+                MenuItem { enabled: root.opened && root.free; title: "UTF-16BE"; activated => { root.reload("UTF-16BE"); } }
+                MenuItem { enabled: root.opened && root.free; title: "Big5"; activated => { root.reload("Big5"); } }
+                MenuItem { enabled: root.opened && root.free; title: "GB18030"; activated => { root.reload("GB18030"); } }
+                MenuItem { enabled: root.opened && root.free; title: "Shift_JIS"; activated => { root.reload("Shift_JIS"); } }
+                MenuItem { enabled: root.opened && root.free; title: "windows-1252"; activated => { root.reload("windows-1252"); } }
             }
             Menu {
                 title: "說明";
-                MenuItem { enabled: !root.composing; title: "中文輸入測試（不寫入檔案）"; activated => {
-                    root.typing = !root.typing;
-                    if root.typing { proxy.text = ""; proxy.focus(); } else { nav.focus(); }
-                } }
-                MenuItem { enabled: !root.composing; title: "關於 Stratapad"; activated => { root.about = true; } }
+                MenuItem { enabled: root.free; title: "關於 Stratapad"; activated => { root.about = true; } }
             }
         }
         measure := Text { text: "0000000000"; font-family: root.mono; font-size: 16px; visible: false; }
@@ -163,20 +219,23 @@ slint::slint! {
                 background: Palette.alternate-background;
                 HorizontalLayout {
                     padding: 9px; spacing: 8px;
-                    Button { text: "開啟檔案"; enabled: !root.composing; clicked => { root.open-file(); } }
-                    Text { text: root.opened ? root.label : "Stratapad"; overflow: elide; min-width: 0px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
-                    if root.log : Button { text: root.following ? "停止跟隨" : "跟隨檔尾"; enabled: !root.composing; clicked => { root.follow(); } }
+                    Button { text: "開啟檔案"; clicked => { root.open-file(); } }
+                    if root.opened : Button { text: root.saving ? "儲存中…" : "儲存"; enabled: (root.dirty || root.conflict) && !root.saving; clicked => { root.save(); root.focus-document(); } }
+                    Text { text: root.opened ? (root.dirty ? "● " : "") + root.label : "Stratapad"; overflow: elide; min-width: 0px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
+                    if root.log : Button { text: root.following ? "停止跟隨" : "跟隨檔尾"; clicked => { root.follow(); } }
                     entry := LineEdit {
-                        enabled: root.opened && !root.composing; width: 112px;
+                        enabled: root.opened; width: 112px;
                         input-type: number; placeholder-text: "輸入行號";
-                        accepted => { if root.jump(self.text) { self.text = ""; nav.focus(); } }
+                        accepted => { if root.jump(self.text) { self.text = ""; root.focus-document(); } }
                     }
                     Button { text: "跳行"; enabled: entry.enabled; clicked => {
                         if (entry.text == "") { entry.focus(); }
-                        else if root.jump(entry.text) { entry.text = ""; nav.focus(); }
+                        else if root.jump(entry.text) { entry.text = ""; root.focus-document(); }
                     } }
-                    if root.typing : Button { text: "結束測試"; clicked => { root.typing = false; nav.focus(); } }
                 }
+                // A click must not take the focus from text that is being composed. Turning the
+                // buttons off instead would make them blink with every character.
+                if root.composing: TouchArea { }
             }
             view := Rectangle {
                 vertical-stretch: 1; clip: true;
@@ -199,48 +258,57 @@ slint::slint! {
                         vertical-alignment: center; color: Palette.foreground; text: run.content;
                     }
                 }
-                nav := FocusScope {
-                    key-pressed(ev) => {
-                        if root.measuring || root.composing || !root.opened { return reject; }
-                        if ev.text == Key.PageDown { root.scroll(max(1,root.rows - 1)); return accept; }
-                        if ev.text == Key.PageUp { root.scroll(min(-1,1 - root.rows)); return accept; }
-                        if ev.text == Key.DownArrow || ev.text == Key.UpArrow {
-                            if root.mac && ev.modifiers.control { root.seek(ev.text == Key.DownArrow ? 1 : 0); }
-                            else { root.scroll(ev.text == Key.DownArrow ? 1 : -1); }
-                            return accept;
-                        }
-                        if ev.text == Key.Home || ev.text == Key.End {
-                            if ev.modifiers.control { root.seek(ev.text == Key.Home ? 0 : 1); }
-                            else { root.seek-across(ev.text == Key.Home ? 0 : 1); }
-                            return accept;
-                        }
-                        if ev.text == Key.RightArrow || ev.text == Key.LeftArrow {
-                            if root.mac && ev.modifiers.control { root.seek-across(ev.text == Key.RightArrow ? 1 : 0); }
-                            else { root.pan(ev.text == Key.RightArrow ? 4 : -4); }
-                            return accept;
-                        }
-                        reject
+                for d in root.painted && root.surface.visible ? root.no-decor : root.decor: Rectangle {
+                    y: d.row * root.line-height-px; height: root.line-height-px;
+                    if d.changed: Rectangle { x: 79px; width: 4px; background: root.surface.mark; }
+                    if d.to > d.from: Rectangle {
+                        x: 96px + root.cell * d.from; width: root.cell * (d.to - d.from); background: root.surface.select;
+                    }
+                    if d.line-end > d.line: Rectangle {
+                        x: 96px + root.cell * d.line; width: root.cell * (d.line-end - d.line);
+                        y: parent.height - 3px; height: 1.5px; background: Palette.foreground;
+                    }
+                    if d.caret >= 0: Rectangle {
+                        x: 96px + root.cell * d.caret; width: 2px; y: 2px; height: parent.height - 4px; background: Palette.foreground;
                     }
                 }
+                nav := FocusScope {
+                    key-pressed(ev) => { root.key(ev.text, ev.modifiers) ? accept : reject }
+                }
+                // Invisible. It receives typed text and tells the input method where the caret is.
                 proxy := TextInput {
-                    x: min(root.cx, view.width - 140px); y: min(root.cy, view.height - root.line-height-px);
-                    width: view.width - self.x - (17px); height: root.line-height-px;
-                    enabled: root.typing;
+                    x: clamp(96px + root.cell * root.caret-column, 0px, max(0px, view.width - 140px));
+                    y: clamp(root.line-height-px * root.caret-row, 0px, max(0px, view.height - root.line-height-px));
+                    width: view.width - self.x - 17px; height: root.line-height-px;
+                    enabled: root.editable;
                     opacity: 0;
                     font-size: 16px; font-family: root.mono;
                     single-line: true;
                     horizontal-alignment: left;
                     vertical-alignment: center;
-                }
-                TouchArea {
-                    enabled: !root.measuring;
-                    clicked => {
-                        if (!root.opened || root.composing) { return; }
-                        nav.focus();
-                        root.cx = max(96px, min(view.width - 140px, 96px + floor((self.mouse-x - 96px)/root.cell) * root.cell));
-                        root.cy = min(view.height - root.line-height-px, floor(self.mouse-y / root.line-height-px) * root.line-height-px);
-                        if (root.typing) { proxy.focus(); }
+                    key-pressed(ev) => { root.key(ev.text, ev.modifiers) ? accept : reject }
+                    edited => {
+                        let text = self.text;
+                        self.text = "";
+                        root.typed(text);
                     }
+                }
+                touch := TouchArea {
+                    enabled: !root.measuring && !root.asking;
+                    mouse-cursor: root.ready && self.mouse-x > 84px ? text : default;
+                    property <int> at-row: clamp(floor(self.mouse-y / root.line-height-px), -3, root.rows + 2);
+                    property <int> at-column: round((self.mouse-x - 96px) / root.cell);
+                    pointer-event(e) => {
+                        if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left && root.opened && !root.composing) {
+                            root.focus-document();
+                            root.point(self.at-row, self.at-column, e.modifiers.shift);
+                        }
+                    }
+                    double-clicked => {
+                        if (root.opened && !root.composing) { root.word(self.at-row, floor((self.mouse-x - 96px) / root.cell)); }
+                    }
+                    changed at-row => { if (self.pressed && !root.composing) { root.point(self.at-row, self.at-column, true); } }
+                    changed at-column => { if (self.pressed && !root.composing) { root.point(self.at-row, self.at-column, true); } }
                     // A wheel notch arrives as 60px. Touchpads send fractions of it and
                     // a fast wheel sends several at once, so keep what is left over.
                     property <length> turned-x;
@@ -261,26 +329,12 @@ slint::slint! {
                         accept
                     }
                 }
-                if root.typing: Rectangle {
-                    x: proxy.x; y: proxy.y; width: proxy.width; height: proxy.height;
-                    background: #d9f1eb;
-                    clip: true;
-                    private property <{left: string, right: string}> preview: root.input-preview(proxy.text, proxy.cursor-position-byte-offset, proxy.preedit-text);
-                    prefix := Text {
-                        x: min(0px, parent.width - self.preferred-width - 2px);
-                        y: 0px; height: parent.height; horizontal-alignment: left;
-                        font-family: root.mono; font-size: 16px; vertical-alignment: center;
-                        color: #0c4c46; text: parent.preview.left;
-                    }
-                    Text {
-                        x: prefix.x + prefix.preferred-width; y: 0px; height: parent.height;
-                        font-family: root.mono; font-size: 16px; vertical-alignment: center;
-                        color: #0c4c46; text: parent.preview.right;
-                    }
-                    Rectangle {
-                        x: prefix.x + prefix.preferred-width;
-                        width: 2px; background: #11685f;
-                    }
+                // Keep selecting while the pointer is held outside the page.
+                Timer {
+                    interval: 50ms;
+                    running: touch.pressed && root.ready && !root.composing
+                        && (touch.at-row < 0 || touch.at-row >= root.rows || touch.mouse-x < 84px || touch.mouse-x > view.width - 17px);
+                    triggered => { root.point(touch.at-row, touch.at-column, true); }
                 }
                 if !root.opened && root.read-error == "": VerticalLayout {
                     alignment: center; spacing: 12px;
@@ -308,7 +362,7 @@ slint::slint! {
                         padding: 10px; spacing: 8px;
                         Text { text: root.read-error; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
                         Button { text: "重新載入"; clicked => { root.reload(""); } }
-                        Button { text: "關閉提示"; clicked => { root.read-error = ""; nav.focus(); } }
+                        Button { text: "關閉提示"; clicked => { root.read-error = ""; root.focus-document(); } }
                     }
                 }
             }
@@ -317,24 +371,62 @@ slint::slint! {
                 HorizontalLayout {
                     padding-left: 12px; padding-right: 12px; padding-top: 3px; padding-bottom: 3px; spacing: 12px;
                     Text { vertical-alignment: center; font-size: 13px; overflow: elide; min-width: 0px;
-                        text: root.typing ? "輸入測試   ·   已確定 " + root.count-cells(proxy.text) + " 欄   ·   不寫回檔案" : root.status;
+                        text: root.status;
                         horizontal-stretch: 1; }
                     Text { vertical-alignment: center; font-size: 13px; text: root.progress; }
-                    if root.indexing || root.paused: Button { text: root.paused ? "重建索引" : "取消"; clicked => { root.pause(); nav.focus(); } }
+                    if root.saving: Button { text: "停止儲存"; clicked => { root.stop-saving(); root.focus-document(); } }
+                    if root.indexing || root.paused: Button { text: root.paused ? "重建索引" : "取消"; clicked => { root.pause(); root.focus-document(); } }
                     Text { vertical-alignment: center; font-size: 13px; font-weight: 600; text: root.position; }
                 }
             }
         }
-        if root.about: Rectangle {
-            background: Palette.background;
-            TouchArea { }
-            VerticalLayout {
-                alignment: center; spacing: 12px;
-                Text { text: "Stratapad   ·   M2"; horizontal-alignment: center; font-size: 22px; }
-                AboutSlint { height: 112px; }
-                HorizontalLayout {
-                    alignment: center;
-                    Button { text: "關閉"; clicked => { root.about = false; nav.focus(); } }
+        credits := FocusScope {
+            visible: root.about;
+            enabled: root.about;
+            key-pressed(ev) => {
+                if (ev.text == Key.Escape || ev.text == Key.Return || ev.text == Key.Space) { root.about = false; }
+                accept
+            }
+            if root.about: Rectangle {
+                background: Palette.background;
+                TouchArea { }
+                VerticalLayout {
+                    alignment: center; spacing: 12px;
+                    Text { text: "Stratapad   ·   M3"; horizontal-alignment: center; font-size: 22px; }
+                    AboutSlint { height: 112px; }
+                    HorizontalLayout {
+                        alignment: center;
+                        Button { text: "關閉"; clicked => { root.about = false; } }
+                    }
+                }
+            }
+        }
+        answers := FocusScope {
+            visible: root.asking;
+            enabled: root.asking;
+            key-pressed(ev) => {
+                let last = root.choices.length - 1;
+                if (ev.text == Key.Escape) { root.answer(last); return accept; }
+                if (ev.text == Key.Return || ev.text == Key.Space) { root.answer(root.choice); return accept; }
+                if (ev.text == Key.RightArrow || ev.text == Key.Tab) { root.choice = root.choice >= last ? 0 : root.choice + 1; }
+                if (ev.text == Key.LeftArrow || ev.text == Key.Backtab) { root.choice = root.choice <= 0 ? last : root.choice - 1; }
+                accept
+            }
+            Rectangle { background: #00000066; TouchArea { } }
+            Rectangle {
+                x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                width: min(520px, parent.width - 40px); height: question.preferred-height;
+                background: Palette.background; border-radius: 8px;
+                border-width: 1px; border-color: Palette.border;
+                question := VerticalLayout {
+                    padding: 24px; spacing: 20px;
+                    Text { text: root.question; wrap: word-wrap; font-size: 15px; }
+                    HorizontalLayout {
+                        alignment: end; spacing: 8px;
+                        for label[i] in root.choices: Button {
+                            text: label; primary: i == root.choice; clicked => { root.answer(i); }
+                        }
+                    }
                 }
             }
         }

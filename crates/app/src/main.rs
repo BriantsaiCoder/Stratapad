@@ -1,5 +1,8 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+mod editor;
+mod keys;
+mod leave;
 mod measure;
 #[cfg(feature = "perf-trace")]
 mod perf;
@@ -10,25 +13,19 @@ mod viewer;
 use slint::{
     ComponentHandle, Model, ModelRc, SharedString, VecModel, winit_030::WinitWindowAccessor,
 };
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Instant;
-use stratapad_core::columns;
 use ui::Pad;
 
-fn input_preview(
-    text: SharedString,
-    cursor: i32,
-    preedit: SharedString,
-) -> (SharedString, SharedString) {
-    let at = text.floor_char_boundary(cursor.max(0) as usize);
-    let (left, right) = text.split_at(at);
-    (SharedString::from(left) + preedit.as_str(), right.into())
-}
-
+use editor::{Command, Go, Save};
+use keys::{Held, Press};
+use leave::{After, Ended, Leave, Step};
 use platform::text;
 use std::{
+    cell::RefCell,
     io,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::atomic::{AtomicBool, Ordering},
 };
 use stratapad_core::{RunKind, Viewport};
@@ -60,7 +57,22 @@ struct Request {
     extent: usize,
     revision: u64,
     cancel: Arc<AtomicBool>,
+    /// Typing and caret moves that no worker has taken yet, in order.
+    commands: Vec<Command>,
+    /// The page has to show the caret.
+    reveal: bool,
+    /// The last edit that no page has answered yet.
+    edited: Option<u64>,
+    /// Whether leaving the current document would lose text, as far as the
+    /// worker knows. The window can lag behind, for example while a file dialog
+    /// is open.
+    dirty: bool,
+    /// Something to tell the reader with the next page.
+    notice: Option<String>,
 }
+
+/// More waiting commands than anyone can type mean that the worker is stuck.
+const BACKLOG: usize = 10_000;
 
 impl Request {
     fn initial(start: Instant) -> Self {
@@ -89,6 +101,11 @@ impl Request {
             extent: 0,
             revision: 0,
             cancel: Arc::default(),
+            commands: Vec::new(),
+            reveal: false,
+            edited: None,
+            dirty: false,
+            notice: None,
         }
     }
     fn open(&mut self, path: PathBuf) {
@@ -96,8 +113,10 @@ impl Request {
         self.fresh = true;
         self.follow = false;
         self.encoding = None;
+        self.notice = None;
         self.spot = Spot::Line(1);
         self.view.left = 0;
+        self.extent = 0;
         self.settle();
         self.reopen();
     }
@@ -123,9 +142,25 @@ impl Request {
         self.unseen = true;
         self.paused = false;
         self.total = None;
-        self.extent = 0;
+        // They belong to the document that is given up.
+        self.commands.clear();
+        self.edited = None;
+        self.dirty = false;
+        self.reveal = false;
+    }
+    /// An edit counts as soon as it is typed.
+    fn unsaved(&self) -> bool {
+        self.dirty || self.edited.is_some()
+    }
+    /// Saving can give the document another name or encoding.
+    fn saved(&mut self, path: &Path, encoding: &str) {
+        self.path = Some(path.into());
+        let same = |label: &String| label.eq_ignore_ascii_case(encoding);
+        self.encoding = self.encoding.take().filter(same);
+        self.shown.2 = self.encoding.clone();
     }
     fn scroll(&mut self, delta: i32) {
+        self.reveal = false;
         self.delta = self.delta.saturating_add(delta);
         let delta = i64::from(delta);
         self.spot = match self.spot {
@@ -149,7 +184,11 @@ impl Request {
         if self.closed {
             return None;
         }
-        let req = self.clone();
+        let commands = std::mem::take(&mut self.commands);
+        let req = Self {
+            commands,
+            ..self.clone()
+        };
         self.delta = 0;
         Some(req)
     }
@@ -180,7 +219,6 @@ fn outdated(e: &io::Error) -> bool {
 /// reached the screen would be lost under the message.
 fn ready(
     document: &mut Option<Document>,
-    path: &Path,
     timed: bool,
     manual: bool,
     renew: bool,
@@ -188,7 +226,7 @@ fn ready(
     let Some(doc) = document else {
         return Ok(true);
     };
-    let changed = doc.changed(path, timed);
+    let changed = doc.changed(timed);
     let progress = if changed {
         Err(io::ErrorKind::InvalidData.into())
     } else {
@@ -240,6 +278,8 @@ fn worker(
     let mut revision = 0;
     let mut follow = false;
     let mut told = None;
+    let mut home = None;
+    let mut saving = false;
     let mailbox = Arc::new(Mutex::new(None));
     loop {
         let timed = if let Some(doc) = &document {
@@ -261,32 +301,95 @@ fn worker(
             }
         };
         let received = Instant::now();
-        let Some(req) = requests.lock().expect("request mutex").take_pending() else {
+        let Some(mut req) = requests.lock().expect("request mutex").take_pending() else {
             break;
         };
         let Some(path) = &req.path else { continue };
+        let commands = std::mem::take(&mut req.commands);
+        let to_save = commands.iter().any(|c| matches!(c, Command::Save(_)));
         let manual = revision != req.revision;
         revision = req.revision;
         follow = req.follow;
         if generation != req.generation {
             generation = req.generation;
-            document = None;
+            // The caret stays where it was if the same file is read again.
+            home = document
+                .take()
+                .filter(|d| d.path() == path)
+                .map(|d| d.home());
+        }
+        if follow && document.as_ref().is_some_and(Document::detached) {
+            document = None; // Follow the file that was saved, not the one before.
         }
         let started = received.max(req.sent);
-        let mut read = || -> io::Result<Option<Frame>> {
-            if !ready(&mut document, path, timed, manual, follow || req.unseen)?
+        let read = || -> io::Result<Option<Frame>> {
+            if !ready(&mut document, timed, manual, follow || req.unseen)?
                 || probe && document.is_some() && !manual
             {
                 return Ok(None);
             }
             if document.is_none() {
-                document = Some(Document::open(path, req.encoding.as_deref(), wake.clone())?);
+                let mut doc = Document::open(path, req.encoding.as_deref(), wake.clone())?;
+                if let Some(home) = home.take() {
+                    doc.set_home(home);
+                }
+                document = Some(doc);
             }
             let doc = document.as_mut().unwrap();
-            doc.frame(req.view, req.spot, follow, req.paused, &req.cancel)
+            doc.run(commands, follow)?;
+            let (view, spot, paused) = (req.view, req.spot, req.paused);
+            doc.frame(view, spot, follow, paused, req.reveal, &req.cancel)
                 .map(Some)
         };
-        let result = match read() {
+        let mut result = read();
+        let mut ended = document.as_mut().and_then(Document::take_ended);
+        let busy = document.as_ref().is_some_and(Document::saving);
+        if (saving || to_save) && !busy && ended.is_none() {
+            // Whoever waits for this save has to hear that it did not happen.
+            let changed = "儲存途中原檔已在外部變更。";
+            let why = result.as_ref().err().map_or(changed, platform::read_error);
+            ended = Some((Ended::Failed, why.into()));
+        }
+        saving = busy;
+        req.dirty = document.as_ref().is_some_and(Document::dirty);
+        // This page may never be shown, but the message has to be.
+        let mut notice = match &mut result {
+            Ok(Some(frame)) => frame.notice.take(),
+            _ => None,
+        };
+        let mut latest = requests.lock().expect("request mutex");
+        // Otherwise the reader has left this document in the meantime.
+        if latest.generation == generation {
+            latest.dirty = req.dirty;
+            if ended.is_none() && notice.is_some() {
+                latest.notice = notice.take();
+            }
+            if let (Some((Ended::Saved, _)), Some(doc)) = (&ended, &document) {
+                // Whatever comes next reads the file that was written.
+                latest.saved(doc.path(), doc.encoding());
+            }
+        }
+        drop(latest);
+        if let Some((ended, why)) = ended {
+            let (latest, revision) = (requests.clone(), req.revision);
+            let tell = move |ui: Pad| {
+                let dirty = {
+                    let req = latest.lock().expect("request mutex");
+                    req.dirty || req.edited.is_some_and(|r| r > revision)
+                };
+                ui.invoke_save_done(ended as i32, why.into(), dirty);
+                // The end of a save clears the message line, even if the page
+                // that came with it is already there.
+                if let Some(notice) = notice {
+                    ui.set_read_error(notice.as_str().into());
+                    latest.lock().expect("request mutex").notice = Some(notice);
+                }
+            };
+            if window.upgrade_in_event_loop(tell).is_err() {
+                break;
+            }
+        }
+        let result = match result {
             Ok(None) => continue,
             Ok(Some(frame)) => {
                 follow = frame.following;
@@ -320,7 +423,7 @@ fn worker(
         let painter = painter.clone();
         let deliver = move |ui: Pad| {
             let arrived = Instant::now();
-            let (req, started, finished, result, manual) = queued
+            let (mut req, started, finished, result, manual) = queued
                 .lock()
                 .expect("frame mutex")
                 .take()
@@ -329,6 +432,10 @@ fn worker(
             if pending.closed || pending.revision != req.revision {
                 return;
             }
+            pending.edited = None;
+            // Only the message about its end ends a save. Leaving before that
+            // would take the next document for the one that was saved.
+            ui.set_dirty(req.dirty);
             match result {
                 Ok(frame) => {
                     pending.fresh = false;
@@ -338,21 +445,26 @@ fn worker(
                     pending.view.left = frame.left;
                     pending.extent = frame.page.columns.saturating_sub(req.view.width);
                     pending.total = frame.total;
+                    // The caret is on this page, so later ones may stay as they are.
+                    pending.reveal = false;
+                    req.path = pending.path.clone();
                     pending.settle();
                     show_mode(&ui, &pending);
                     // Index progress must not wipe a message about the input.
                     if std::mem::take(&mut pending.failed) || manual {
                         ui.set_read_error(SharedString::default());
                     }
-                    drop(pending);
-                    let rows = display(&ui, &req, frame);
-                    if let Some(painter) = &painter {
-                        painter.submit(text::Job {
-                            rows: Some(rows),
-                            sent: manual.then_some(req.sent),
-                            ..text_job(&ui)
-                        });
+                    if let Some(notice) = pending.notice.take() {
+                        ui.set_read_error(notice.into());
                     }
+                    drop(pending);
+                    display(&ui, &req, frame);
+                    show_page(
+                        &ui,
+                        painter.as_deref(),
+                        req.delta,
+                        manual.then_some(req.sent),
+                    );
                     if manual {
                         measure::update([
                             req.entered,
@@ -368,6 +480,13 @@ fn worker(
                     pending.reject(e.kind());
                     show_mode(&ui, &pending);
                     drop(pending);
+                    if !req.dirty {
+                        // Nothing can be typed until the file is read again.
+                        ui.set_editable(false);
+                        ui.set_ready(false);
+                        ui.set_conflict(false);
+                        ui.set_status(SharedString::default());
+                    }
                     if probe {
                         measure::benchmark_line(format_args!("viewer failed: {e}"));
                         ui.invoke_close_window();
@@ -375,13 +494,8 @@ fn worker(
                     }
                     if req.fresh {
                         // Never leave another file's text under the new error.
-                        let rows = clear(&ui, &req);
-                        if let Some(painter) = &painter {
-                            painter.submit(text::Job {
-                                rows: Some(rows),
-                                ..text_job(&ui)
-                            });
-                        }
+                        clear(&ui, &req);
+                        show_page(&ui, painter.as_deref(), 0, None);
                     }
                     ui.set_read_error(platform::read_error(&e).into());
                     ui.set_progress(if req.fresh { "" } else { "畫面未更新" }.into());
@@ -422,6 +536,8 @@ fn text_job(ui: &Pad) -> text::Job {
             ink: argb(s.ink),
             paper: argb(s.paper),
             gutter: argb(s.gutter),
+            select: argb(s.select),
+            mark: argb(s.mark),
             visible: s.visible,
         },
         rows: None,
@@ -429,17 +545,95 @@ fn text_job(ui: &Pad) -> text::Job {
     }
 }
 
-fn display(ui: &Pad, req: &Request, frame: Frame) -> Vec<text::Row> {
+/// The rows on screen and the text that an input method is still composing.
+#[derive(Default)]
+struct Shown {
+    rows: Vec<text::Row>,
+    width: usize,
+    preedit: String,
+    cursor: usize,
+    /// The input method is done. Its text stays until the document has it too,
+    /// so that nothing flickers.
+    ending: bool,
+}
+
+thread_local! {
+    static SHOWN: RefCell<Shown> = RefCell::default();
+}
+
+impl Shown {
+    fn compose(&self) -> Vec<text::Row> {
+        let mut rows = self.rows.clone();
+        if !self.preedit.is_empty()
+            && let Some(row) = rows.iter_mut().find(|r| r.look.caret.is_some())
+        {
+            let (preedit, cursor) = (&self.preedit, self.cursor);
+            (row.text, row.look) =
+                editor::compose(&row.text, &row.look, preedit, cursor, self.width);
+        }
+        rows
+    }
+}
+
+/// Show what an input method is composing. The text is empty at the end.
+fn show_preedit(ui: &Pad, painter: Option<&text::Painter>, preedit: &str, cursor: usize) {
+    let ending = preedit.is_empty();
+    SHOWN.with_borrow_mut(|shown| {
+        shown.ending = ending;
+        if !ending {
+            (shown.preedit, shown.cursor) = (preedit.into(), cursor);
+        }
+    });
+    if !ending {
+        show_page(ui, painter, 0, None);
+    }
+}
+
+/// The input method committed nothing, so no page will replace its text.
+fn drop_preedit(ui: &Pad, painter: Option<&text::Painter>) {
+    let left = SHOWN.with_borrow_mut(|shown| {
+        let left = shown.ending && !shown.preedit.is_empty();
+        if left {
+            shown.preedit.clear();
+        }
+        left
+    });
+    if left {
+        show_page(ui, painter, 0, None);
+    }
+}
+
+fn show_page(ui: &Pad, painter: Option<&text::Painter>, delta: i32, sent: Option<Instant>) {
+    let rows = SHOWN.with_borrow(Shown::compose);
+    show_rows(ui, &rows, delta);
+    if let Some(painter) = painter {
+        painter.submit(text::Job {
+            rows: Some(rows),
+            sent,
+            ..text_job(ui)
+        });
+    }
+}
+
+fn display(ui: &Pad, req: &Request, frame: Frame) {
     show_name(ui, req);
     ui.set_indexing(frame.indexing);
     ui.set_log(frame.log);
     ui.set_fraction(frame.fraction);
+    ui.set_ready(frame.ready);
+    ui.set_editable(frame.locked.is_none());
+    ui.set_conflict(frame.conflict);
     let extent = frame.page.columns.saturating_sub(req.view.width);
     ui.set_horizontal(extent > 0);
     ui.set_across(frame.left as f32 / extent.max(1) as f32);
+    let state = match frame.locked {
+        Some(why) => format!("唯讀（{why}）"),
+        None if frame.conflict => "可編輯（檔案已在外部變更）".into(),
+        None => "可編輯".into(),
+    };
     ui.set_status(
         format!(
-            "唯讀   ·   {}     {}     {}     {}",
+            "{state}   ·   {}     {}     {}     {}",
             frame.mode, frame.size, frame.encoding, frame.eol
         )
         .into(),
@@ -450,11 +644,24 @@ fn display(ui: &Pad, req: &Request, frame: Frame) -> Vec<text::Row> {
         Spot::End(_) => None,
         spot => Some(spot.line(None, 0).unwrap_or(1)),
     };
-    let numbers: Vec<_> = (0..frame.page.rows.len())
-        .map(|i| top.map_or_else(String::new, |top| (top + i as u64).to_string()))
-        .collect();
-    show_rows(ui, &numbers, &frame.page.rows, req.delta);
-    numbers.into_iter().zip(frame.page.rows).collect()
+    let caret = frame.looks.iter().zip(0..);
+    if let Some((column, row)) = caret.filter_map(|(l, i)| Some((l.caret?, i))).next() {
+        ui.set_caret_row(row);
+        ui.set_caret_column(column as i32);
+    }
+    let rows = frame.page.rows.into_iter().zip(frame.looks).zip(0..);
+    let rows = rows.map(|((text, look), i)| text::Row {
+        number: top.map_or_else(String::new, |top| (top + i).to_string()),
+        text,
+        look,
+    });
+    SHOWN.with_borrow_mut(|shown| {
+        shown.rows = rows.collect();
+        shown.width = req.view.width;
+        if shown.ending {
+            shown.preedit.clear();
+        }
+    });
 }
 
 /// The buttons follow the request even when a read fails.
@@ -469,26 +676,30 @@ fn show_name(ui: &Pad, req: &Request) {
     ui.set_label(name.as_ref().into());
 }
 
-fn clear(ui: &Pad, req: &Request) -> Vec<text::Row> {
+fn clear(ui: &Pad, req: &Request) {
     show_name(ui, req);
+    ui.set_conflict(false);
     ui.set_log(false);
     ui.set_fraction(0.);
     ui.set_horizontal(false);
     ui.set_status(SharedString::default());
     ui.set_position(SharedString::default());
-    show_rows(ui, &[], &[], 0);
-    Vec::new()
+    SHOWN.with_borrow_mut(|shown| shown.rows.clear());
 }
 
-fn show_rows(ui: &Pad, numbers: &[String], lines: &[String], delta: i32) {
+fn show_rows(ui: &Pad, rows: &[text::Row], delta: i32) {
     let mut first = ui.get_first() as usize;
-    for (mut model, rows, number) in [
-        (ui.get_numbers(), numbers, true),
-        (ui.get_lines(), lines, false),
-    ] {
+    for (mut model, number) in [(ui.get_numbers(), true), (ui.get_lines(), false)] {
+        let text = |r| {
+            let text::Row {
+                number: n, text, ..
+            }: &text::Row = r;
+            if number { n.as_str() } else { text.as_str() }
+        };
+        let rows: Vec<&str> = rows.iter().map(text).collect();
         let replace = model.row_count() != rows.len();
         let mut start = first;
-        refresh(&mut model, &mut start, rows, delta);
+        refresh(&mut model, &mut start, &rows, delta);
         if replace {
             if number {
                 ui.set_numbers(model);
@@ -501,12 +712,35 @@ fn show_rows(ui: &Pad, numbers: &[String], lines: &[String], delta: i32) {
         }
     }
     ui.set_first(first as i32);
+    let mut decor = Vec::new();
+    for (row, i) in rows.iter().zip(0..) {
+        let look = &row.look;
+        if *look != editor::Look::default() {
+            let span = |span: Option<(usize, usize)>| {
+                let (from, to) = span.unwrap_or_default();
+                (from as i32, to as i32)
+            };
+            let ((from, to), (line, line_end)) = (span(look.select), span(look.underline));
+            decor.push(ui::Decor {
+                row: i,
+                changed: look.changed,
+                from,
+                to,
+                caret: look.caret.map_or(-1, |c| c as i32),
+                line,
+                line_end,
+            });
+        }
+    }
+    if !decor.is_empty() || ui.get_decor().row_count() > 0 {
+        ui.set_decor(ModelRc::new(VecModel::from(decor)));
+    }
     ui.window().with_winit_window(|win| win.request_redraw());
 }
 
 fn arm_exit_deadline(limit: std::time::Duration) {
     // A stalled device can outlive the event loop and block the worker join.
-    // The read-only viewer never owns unsaved changes.
+    // Unsaved changes were saved or given up before the event loop ended.
     std::thread::spawn(move || {
         std::thread::sleep(limit);
         // Even stderr may be blocked. The exit code is the timeout signal.
@@ -552,16 +786,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
     let mut ci = false;
     let mut probe = false;
+    let mut typing = false;
     let mut path = None;
     for arg in std::env::args_os().skip(1) {
         if arg == "--ci" {
             ci = true;
         } else if arg == "--bench" {
             probe = true;
+        } else if arg == "--bench-typing" {
+            (probe, typing) = (true, true);
         } else if path.is_none() && !arg.to_string_lossy().starts_with("--") {
             path = Some(PathBuf::from(arg));
         } else {
-            return Err("Usage: stratapad [file | --ci] [--bench]".into());
+            return Err("Usage: stratapad [file | --ci] [--bench | --bench-typing]".into());
         }
     }
     if path.is_none() && (ci || probe) {
@@ -620,8 +857,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     ui.set_mac(platform::is_mac());
     ui.set_cjk(platform::cjk().into());
     ui.set_mono(platform::mono().into());
-    ui.on_count_cells(|s| columns(s.as_str()) as i32);
-    ui.on_input_preview(input_preview);
     ui.on_runs(|s| {
         ModelRc::new(VecModel::from(
             stratapad_core::display_runs(&s)
@@ -635,7 +870,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .collect::<Vec<_>>(),
         ))
     });
-    measure::attach(&ui, start, probe, report.clone());
+    measure::attach(&ui, start, probe, typing, report.clone());
     let (tx, rx) = mpsc::sync_channel(1);
     let pending = Arc::new(Mutex::new(Request::initial(start)));
     let inbox = pending.clone();
@@ -651,11 +886,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             })
         }
     };
-    ui.on_close_window(close.clone());
-    ui.window().on_close_requested(move || {
-        close();
-        slint::CloseRequestResponse::HideWindow
-    });
     let handle = ui.as_weak();
     enum Action {
         Open(PathBuf),
@@ -667,6 +897,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Jump(u64),
         Follow,
         Pause,
+        Do(Command),
+        Page(i32, bool),
+        Point {
+            row: i32,
+            column: i32,
+            select: bool,
+            word: bool,
+        },
     }
     let send = tx.clone();
     let text = painter.clone();
@@ -683,6 +921,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         )
     });
     let weak = ui.as_weak();
+    let (files, edits) = (pending.clone(), pending.clone());
     let submit = move |action: Action| {
         let entered = Instant::now();
         let Some(ui) = weak.upgrade() else {
@@ -694,6 +933,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         req.view.rows = ui.get_rows().clamp(1, 512) as usize;
         req.view.width = ui.get_cols().clamp(1, 2048) as usize;
+        let mut command = None;
         match action {
             Action::Open(path) => {
                 req.open(std::path::absolute(&path).unwrap_or(path));
@@ -712,6 +952,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             Action::Move(_) => {}
             Action::Pan(delta) => {
+                req.reveal = false;
                 req.view.left = req
                     .view
                     .left
@@ -721,9 +962,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Action::Seek(p) => {
                 req.follow = false;
                 req.paused = false;
+                req.reveal = false;
                 req.seek(p);
             }
             Action::Across(p) => {
+                req.reveal = false;
                 req.view.left = (req.extent as f64 * f64::from(p.clamp(0., 1.))).round() as usize
             }
             Action::Jump(line) => {
@@ -733,9 +976,26 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     return false;
                 }
                 req.follow = false;
+                command = Some(Command::Point {
+                    line,
+                    column: 0,
+                    select: false,
+                });
+                req.reveal = false;
                 req.spot = Spot::Line(line);
             }
+            Action::Follow if !req.follow && req.unsaved() => {
+                drop(req);
+                ui.set_read_error("有未儲存的修改，無法跟隨檔尾。請先儲存。".into());
+                return false;
+            }
+            Action::Follow if !req.follow && ui.get_saving() => {
+                drop(req);
+                ui.set_read_error("正在儲存。完成後再跟隨檔尾。".into());
+                return false;
+            }
             Action::Follow => {
+                req.reveal = false;
                 req.follow = !req.follow;
                 req.paused = false;
                 req.seek(1.);
@@ -743,10 +1003,60 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             Action::Pause => {
                 req.paused = !req.paused;
-                if !req.paused {
+                // Reading the file again would drop what was typed meanwhile.
+                if !req.paused && !req.unsaved() && !ui.get_saving() {
                     req.generation += 1;
                 }
             }
+            Action::Do(next) => {
+                // Selecting everything must not lead away from what is being read.
+                req.reveal = next != Command::SelectAll && (req.reveal || next.reveals());
+                command = Some(next);
+            }
+            Action::Page(rows, select) => {
+                req.scroll(rows);
+                req.reveal = true;
+                let to = Go::Rows(rows.into());
+                command = Some(Command::Go { to, select });
+            }
+            Action::Point {
+                row,
+                column,
+                select,
+                word,
+            } => {
+                // The reader points at the page on screen, not at one on its way.
+                let Some(top) = req.shown.0.line(req.total, req.view.rows) else {
+                    return false;
+                };
+                let line = top.saturating_add_signed(row.into()).max(1);
+                let column = if select { column } else { column.max(0) };
+                let column = req.shown.1.saturating_add_signed(column as isize);
+                command = Some(if word {
+                    Command::Word { line, column }
+                } else {
+                    Command::Point {
+                        line,
+                        column,
+                        select,
+                    }
+                });
+                req.reveal = !word;
+            }
+        }
+        if let Some(command) = command {
+            if req.commands.len() >= BACKLOG {
+                drop(req);
+                ui.set_read_error("檔案沒有回應，最後的輸入沒有套用。請確認磁碟和連線。".into());
+                return false;
+            }
+            if command.edits() {
+                req.edited = Some(req.revision.wrapping_add(1));
+            }
+            if matches!(command, Command::Save(_)) {
+                ui.set_saving(true);
+            }
+            req.commands.push(command);
         }
         req.cancel.store(true, Ordering::Relaxed);
         req.cancel = Arc::default();
@@ -756,13 +1066,146 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         req.sent = Instant::now();
         drop(req);
         if let Err(mpsc::TrySendError::Disconnected(_)) = wake {
+            ui.set_saving(false);
             ui.set_read_error("讀取程序已結束，請重新開啟程式。".into());
             return false;
         }
         true
     };
-    let open = submit.clone();
-    let choose = ui.as_weak();
+    // Every way out of a document goes through here, so that nothing unsaved is
+    // lost without a question.
+    let leave = Rc::new(RefCell::new(Leave::default()));
+    let proceed: Rc<dyn Fn(Step)> = {
+        let (submit, leave, weak) = (submit.clone(), leave.clone(), ui.as_weak());
+        Rc::new(move |step| {
+            let Some(ui) = weak.upgrade() else { return };
+            if matches!(step, Step::Save(_) | Step::SaveAs { .. }) && ui.get_saving() {
+                // The answers after a failure belong to the save that is running.
+                ui.set_read_error("正在儲存，完成後再試一次。".into());
+                return;
+            }
+            let send = |save: Save| {
+                leave.borrow_mut().sending(&save);
+                if !submit(Action::Do(Command::Save(save))) {
+                    // No answer will come, so nothing may wait for one.
+                    leave.borrow_mut().abandon();
+                }
+            };
+            let state = leave.borrow();
+            if state.asking() {
+                ui.set_question(state.question.as_str().into());
+                ui.set_choice(state.first as i32);
+            }
+            let labels: Vec<SharedString> = state.labels().map(Into::into).collect();
+            if !labels.is_empty() || ui.get_choices().row_count() > 0 {
+                ui.set_choices(ModelRc::new(VecModel::from(labels)));
+            }
+            drop(state);
+            match step {
+                Step::Ask | Step::Done => {}
+                Step::Go(After::Close) => close(),
+                Step::Go(After::Open(path)) => {
+                    submit(Action::Open(path));
+                    ui.invoke_focus_document();
+                }
+                Step::Go(After::Reload(label)) => {
+                    submit(Action::Reload(label));
+                }
+                Step::Save(save) => send(save),
+                Step::StopSaving => {
+                    submit(Action::Do(Command::StopSaving));
+                }
+                Step::SaveAs { utf8 } => {
+                    let current = || {
+                        let req = files.lock().expect("request mutex");
+                        (req.path.clone(), req.generation)
+                    };
+                    let (path, generation) = current();
+                    // The dialog runs its own event loop, so hold nothing here.
+                    match platform::pick(ui.window(), Some(&path.unwrap_or_default())) {
+                        // The name was picked for the document of that time.
+                        Ok(Some(_)) if current().1 != generation => {
+                            leave.borrow_mut().abandon();
+                            ui.set_read_error("文件已經更換，沒有另存。請再試一次。".into());
+                        }
+                        // The dialog asked before it returned a name in use.
+                        Ok(Some(path)) => send(Save {
+                            overwrite: path.exists(),
+                            path: Some(std::path::absolute(&path).unwrap_or(path)),
+                            utf8,
+                        }),
+                        Ok(None) => leave.borrow_mut().abandon(),
+                        Err(()) => {
+                            leave.borrow_mut().abandon();
+                            ui.set_read_error("無法開啟另存新檔視窗，檔案尚未儲存。".into());
+                        }
+                    }
+                    ui.invoke_focus_document();
+                }
+            }
+        })
+    };
+    // Windows asks this at sign-out, where a panic would end the program.
+    let unsaved = move || {
+        let request = edits.lock().unwrap_or_else(PoisonError::into_inner);
+        request.unsaved()
+    };
+    // Return whether the document is out of the way already.
+    let request: Rc<dyn Fn(After) -> bool> = {
+        let (leave, proceed, weak) = (leave.clone(), proceed.clone(), ui.as_weak());
+        let unsaved = unsaved.clone();
+        Rc::new(move |after| {
+            let Some(ui) = weak.upgrade() else {
+                return true;
+            };
+            let (name, saving) = (ui.get_label(), ui.get_saving());
+            let step = leave.borrow_mut().request(after, &name, unsaved(), saving);
+            let done = matches!(step, Step::Go(_));
+            proceed(step);
+            done
+        })
+    };
+    let ask = request.clone();
+    ui.on_close_window(move || {
+        ask(After::Close);
+    });
+    let ask = request.clone();
+    ui.window().on_close_requested(move || {
+        if ask(After::Close) {
+            slint::CloseRequestResponse::HideWindow
+        } else {
+            slint::CloseRequestResponse::KeepWindowShown
+        }
+    });
+    let (next, state) = (proceed.clone(), leave.clone());
+    ui.on_answer(move |choice| {
+        let step = state.borrow_mut().answer(choice.max(0) as usize);
+        next(step);
+    });
+    let (next, state, weak) = (proceed.clone(), leave, ui.as_weak());
+    ui.on_save_done(move |code, why, dirty| {
+        let Some(ui) = weak.upgrade() else { return };
+        let ended = Ended::from_code(code);
+        ui.set_saving(false);
+        // It may still speak of a save that runs or a conflict that is settled.
+        ui.set_read_error(SharedString::default());
+        let step = state
+            .borrow_mut()
+            .saved(ended, &why, &ui.get_label(), dirty);
+        next(step);
+    });
+    let next = proceed.clone();
+    ui.on_save(move || {
+        if !probe {
+            next(Step::Save(Save::default()));
+        }
+    });
+    ui.on_save_as(move || {
+        if !probe {
+            proceed(Step::SaveAs { utf8: false });
+        }
+    });
+    let (choose, ask) = (ui.as_weak(), request.clone());
     ui.on_open_file(move || {
         let Some(ui) = choose.upgrade() else {
             return;
@@ -770,20 +1213,104 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         if probe || ui.get_composing() {
             return;
         }
-        match platform::pick(ui.window()) {
+        match platform::pick(ui.window(), None) {
             Ok(Some(path)) => {
-                open(Action::Open(path));
-                ui.invoke_focus_document();
+                ask(After::Open(path));
             }
             Ok(None) => {}
             Err(()) => ui.set_read_error("無法開啟選檔視窗，請將檔案拖到閱讀區。".into()),
         }
     });
-    let reload = submit.clone();
+    let ask = request.clone();
     ui.on_reload(move |s| {
         if !probe {
-            reload(Action::Reload(s.to_string()));
+            ask(After::Reload(s.to_string()));
         }
+    });
+    let stop = submit.clone();
+    ui.on_stop_saving(move || {
+        stop(Action::Do(Command::StopSaving));
+    });
+    let edit = submit.clone();
+    ui.on_allow(move |on| {
+        edit(Action::Do(Command::Allow(on)));
+    });
+    let (edit, weak) = (submit.clone(), ui.as_weak());
+    ui.on_run(move |name| {
+        let Some(ui) = weak.upgrade() else { return };
+        let owner = platform::window_id(ui.window());
+        edit(Action::Do(match name.as_str() {
+            "undo" => Command::Undo,
+            "redo" => Command::Redo,
+            "cut" => Command::Cut(owner),
+            "copy" => Command::Copy(owner),
+            "paste" => Command::Paste(owner),
+            _ => Command::SelectAll,
+        }));
+    });
+    let (edit, weak) = (submit.clone(), ui.as_weak());
+    ui.on_edge(move |end| {
+        if probe {
+            return;
+        }
+        edit(if weak.upgrade().is_some_and(|ui| ui.get_editable()) {
+            let to = if end { Go::Bottom } else { Go::Top };
+            Action::Do(Command::Go { to, select: false })
+        } else {
+            Action::Seek(if end { 1. } else { 0. })
+        });
+    });
+    let edit = submit.clone();
+    ui.on_typed(move |text| {
+        if !probe && !text.is_empty() {
+            edit(Action::Do(Command::Insert(text.into())));
+        }
+    });
+    let edit = submit.clone();
+    let point = move |row, column, select, word| {
+        if !probe {
+            edit(Action::Point {
+                row,
+                column,
+                select,
+                word,
+            });
+        }
+    };
+    let click = point.clone();
+    ui.on_point(move |row, column, select| click(row, column, select, false));
+    ui.on_word(move |row, column| point(row, column, false, true));
+    let (edit, weak) = (submit.clone(), ui.as_weak());
+    ui.on_key(move |text, held| {
+        let Some(ui) = weak.upgrade() else {
+            return false;
+        };
+        if probe || ui.get_label().is_empty() || ui.get_composing() {
+            return false;
+        }
+        let held = Held {
+            control: held.control,
+            shift: held.shift,
+            alt: held.alt,
+        };
+        let owner = platform::window_id(ui.window());
+        let (editable, rows) = (ui.get_editable(), ui.get_rows());
+        edit(
+            match keys::press(&text, held, ui.get_mac(), editable, rows) {
+                Press::Pass => return false,
+                Press::Swallow => return true,
+                Press::Run(command) => Action::Do(command),
+                Press::Page(rows, select) => Action::Page(rows, select),
+                Press::Scroll(rows) => Action::Move(rows),
+                Press::Pan(columns) => Action::Pan(columns),
+                Press::Seek(to) => Action::Seek(to),
+                Press::Across(to) => Action::Across(to),
+                Press::Copy => Action::Do(Command::Copy(owner)),
+                Press::Cut => Action::Do(Command::Cut(owner)),
+                Press::Paste => Action::Do(Command::Paste(owner)),
+            },
+        );
+        true
     });
     let jump = submit.clone();
     ui.on_jump(move |s| !probe && jump(Action::Jump(s.trim().parse().unwrap_or(0))));
@@ -795,7 +1322,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     });
     let scroll = submit.clone();
     ui.on_benchmark_step(move |d| {
-        scroll(Action::Move(d));
+        scroll(if typing {
+            Action::Do(measure::keystroke(d))
+        } else {
+            Action::Move(d)
+        });
     });
     let pan = submit.clone();
     ui.on_pan(move |d| {
@@ -828,10 +1359,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     ui.show()?;
-    let dropped = submit.clone();
-    platform::protect_ime_shortcuts(&ui, move |path| {
+    let dropped = move |path| {
         if !probe {
-            dropped(Action::Open(path));
+            request(After::Open(path));
+        }
+    };
+    let (weak, compose) = (ui.as_weak(), painter.clone());
+    platform::protect_ime_shortcuts(&ui, dropped, move |text, cursor| {
+        let Some(ui) = weak.upgrade() else { return };
+        // The end of a composition counts even after the focus has moved on.
+        if !text.is_empty() && !ui.get_writing() {
+            return;
+        }
+        show_preedit(&ui, compose.as_deref(), text, cursor);
+        if text.is_empty() {
+            let (weak, compose) = (weak.clone(), compose.clone());
+            // The committed text needs a moment to arrive with a new page.
+            slint::Timer::single_shot(std::time::Duration::from_millis(20), move || {
+                if let Some(ui) = weak.upgrade() {
+                    drop_preedit(&ui, compose.as_deref());
+                }
+            });
         }
     });
     let weak = ui.as_weak();
@@ -843,6 +1391,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             measure::select_monitor(&ui);
         }
         platform::fit_window(ui.window());
+        let saving = move || weak.upgrade().is_some_and(|ui| ui.get_saving());
+        platform::hold_sign_out(ui.window(), move || unsaved() || saving());
         if let Some(path) = path {
             submit(Action::Open(path));
         }
@@ -869,7 +1419,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 fn refresh(
     model: &mut ModelRc<SharedString>,
     first: &mut usize,
-    lines: &[String],
+    lines: &[impl AsRef<str>],
     delta: i32,
 ) -> usize {
     let n = lines.len();
@@ -878,7 +1428,7 @@ fn refresh(
         *model = ModelRc::new(VecModel::from(
             lines
                 .iter()
-                .map(|s| SharedString::from(s.as_str()))
+                .map(|s| SharedString::from(s.as_ref()))
                 .collect::<Vec<_>>(),
         ));
         return n;
@@ -887,8 +1437,8 @@ fn refresh(
     let mut writes = 0;
     for (i, line) in lines.iter().enumerate() {
         let slot = (*first + i) % n;
-        if model.row_data(slot).as_deref() != Some(line.as_str()) {
-            model.set_row_data(slot, line.as_str().into());
+        if model.row_data(slot).as_deref() != Some(line.as_ref()) {
+            model.set_row_data(slot, line.as_ref().into());
             writes += 1;
         }
     }
@@ -1034,12 +1584,20 @@ mod tests {
         let mut req = Request::initial(Instant::now());
         req.follow = true;
         req.spot = Spot::Line(501);
-        req.view.left = 42;
-        let state = |req: &Request| (req.follow, req.spot, req.view.left);
+        (req.view.left, req.extent) = (42, 90);
+        let state = |req: &Request| (req.follow, req.spot, req.view.left, req.extent);
         req.reopen();
-        assert_eq!(state(&req), (true, Spot::Line(501), 42), "reload stays put");
+        assert_eq!(
+            state(&req),
+            (true, Spot::Line(501), 42, 90),
+            "reload stays put"
+        );
+        req.notice = Some("the file before".into());
+        (req.dirty, req.edited) = (true, Some(1));
+        assert!(req.unsaved());
         req.open("next.log".into());
-        assert_eq!(state(&req), (false, Spot::Line(1), 0));
+        assert_eq!(state(&req), (false, Spot::Line(1), 0, 0));
+        assert!(req.notice.is_none() && !req.unsaved());
     }
 
     #[test]
@@ -1054,13 +1612,33 @@ mod tests {
         let mut document = Some(Document::open(&path, None, tx).unwrap());
         std::fs::write(&path, "one\ntwo\n").unwrap();
         // The page is on screen: keep it and tell the reader.
-        let e = ready(&mut document, &path, true, false, false).unwrap_err();
+        let e = ready(&mut document, true, false, false).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
         // Nothing is on screen: the message would replace the pending page.
-        assert!(ready(&mut document, &path, true, false, req.unseen).unwrap());
+        assert!(ready(&mut document, true, false, req.unseen).unwrap());
         assert!(document.is_none());
         std::fs::remove_file(path).unwrap();
     }
+    #[test]
+    fn a_reload_after_a_save_reads_the_file_that_was_written() {
+        let mut req = Request::initial(Instant::now());
+        req.open("a.txt".into());
+        for (label, written, kept) in [
+            (None, "UTF-8", None),
+            (Some("big5"), "Big5", Some("big5")),
+            (Some("Big5"), "UTF-8", None),
+        ] {
+            req.encoding = label.map(Into::into);
+            req.settle();
+            req.saved(Path::new("b.txt"), written);
+            assert_eq!(req.path.as_deref(), Some(Path::new("b.txt")));
+            assert_eq!(
+                (req.encoding.as_deref(), &req.shown.2),
+                (kept, &req.encoding)
+            );
+        }
+    }
+
     #[test]
     fn a_failed_read_returns_to_the_page_on_screen() {
         let mut req = Request::initial(Instant::now());
@@ -1152,7 +1730,7 @@ mod tests {
         let show = |req: &mut Request| {
             let mut doc = Document::open(&path, None, tx.clone()).unwrap();
             let frame = doc
-                .frame(req.view, req.spot, req.follow, true, &req.cancel)
+                .frame(req.view, req.spot, req.follow, true, false, &req.cancel)
                 .unwrap();
             req.spot = frame.spot;
             req.settle();
@@ -1186,15 +1764,6 @@ mod tests {
         req.view.rows = 10;
         req.scroll(-3);
         assert_eq!(req.spot, Spot::Line(88));
-    }
-
-    #[test]
-    fn preedit_follows_the_utf8_caret_and_cancels_without_changing_text() {
-        let text = SharedString::from("A中B");
-        let (left, right) = input_preview(text.clone(), 4, "ㄨ".into());
-        assert_eq!((left.as_str(), right.as_str()), ("A中ㄨ", "B"));
-        let (left, right) = input_preview(text, 4, "".into());
-        assert_eq!((left.as_str(), right.as_str()), ("A中", "B"));
     }
 
     fn rows(start: usize, len: usize) -> Vec<String> {

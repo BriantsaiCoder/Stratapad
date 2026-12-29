@@ -1,4 +1,45 @@
+mod clipboard;
 pub mod text;
+
+pub use clipboard::{copy, paste};
+
+/// The line ending for documents that have none yet.
+pub fn newline() -> &'static str {
+    if cfg!(windows) { "\r\n" } else { "\n" }
+}
+
+/// Windows codes for a file that another program has open or locked.
+fn in_use(e: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33))
+}
+
+pub fn edit_error(e: &std::io::Error) -> &'static str {
+    if in_use(e) {
+        return "其他程式正在寫入這個檔案，所以無法編輯。內容沒有變更，請關閉該程式後再試。";
+    }
+    read_error(e)
+}
+
+/// Why a save failed and what helps.
+pub fn save_error(e: &std::io::Error) -> &'static str {
+    use std::io::ErrorKind;
+    if in_use(e) {
+        return "檔案正由其他程式使用。請關閉該程式後重試，或另存新檔。";
+    }
+    match e.kind() {
+        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => {
+            "沒有寫入權限，或檔案為唯讀。請確認權限後重試，或另存到其他位置。"
+        }
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded | ErrorKind::FileTooLarge => {
+            "磁碟空間不足。請清出空間後重試，或另存到其他磁碟。"
+        }
+        ErrorKind::NotFound => "找不到存放位置。請確認磁碟或資料夾仍在，或另存新檔。",
+        ErrorKind::InvalidData | ErrorKind::UnexpectedEof => {
+            "原始檔案的內容已在外部改變，無法完整寫出。請另行備份你的修改。"
+        }
+        _ => "寫入失敗。請檢查磁碟和連線後重試，或另存新檔。",
+    }
+}
 
 pub fn read_error(e: &std::io::Error) -> &'static str {
     use std::io;
@@ -66,9 +107,18 @@ pub fn fit_window(window: &slint::Window) {
     }
 }
 
-pub fn protect_ime_shortcuts(ui: &crate::ui::Pad, dropped: impl Fn(std::path::PathBuf) + 'static) {
+/// `preedit` gets the text an input method is composing and the byte position of
+/// its caret, or no text once it is done.
+pub fn protect_ime_shortcuts(
+    ui: &crate::ui::Pad,
+    dropped: impl Fn(std::path::PathBuf) + 'static,
+    preedit: impl Fn(&str, usize) + 'static,
+) {
     use slint::ComponentHandle;
-    use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
+    use slint::winit_030::{
+        EventResult, WinitWindowAccessor,
+        winit::event::{Ime, WindowEvent},
+    };
 
     let handle = ui.as_weak();
     ui.on_bypass_ime(move || {
@@ -87,6 +137,13 @@ pub fn protect_ime_shortcuts(ui: &crate::ui::Pad, dropped: impl Fn(std::path::Pa
                 && handle.upgrade().is_some_and(|u| !u.get_composing())
             {
                 dropped(path.clone());
+            }
+            match event {
+                WindowEvent::Ime(Ime::Preedit(text, cursor)) => {
+                    preedit(text.as_str(), cursor.map_or(text.len(), |c| c.1));
+                }
+                WindowEvent::Ime(Ime::Disabled) => preedit("", 0),
+                _ => {}
             }
             if let WindowEvent::MouseInput { .. } = event
                 && let Some(ui) = handle.upgrade()
@@ -124,7 +181,8 @@ pub fn protect_ime_shortcuts(ui: &crate::ui::Pad, dropped: impl Fn(std::path::Pa
     }
 }
 
-// Hard timeout only, while the M0 process owns no writable user data.
+// Hard timeout only, after unsaved changes were saved or given up. A save that
+// is cut off leaves the file as it was, next to an unfinished scratch file.
 // ExitProcess can deadlock in DLL detach if a blocked worker holds a lock.
 #[cfg(windows)]
 #[allow(
@@ -167,6 +225,57 @@ pub fn window_id(window: &slint::Window) -> isize {
         .unwrap_or(0)
 }
 
+/// Make the system ask before it signs out or shuts down while `unsaved` holds.
+#[cfg(windows)]
+#[allow(unsafe_code, reason = "Win32 window subclass for WM_QUERYENDSESSION")]
+pub fn hold_sign_out<F: Fn() -> bool + 'static>(window: &slint::Window, unsaved: F) {
+    use std::ffi::c_void;
+    type Proc = unsafe extern "system" fn(isize, u32, usize, isize, usize, usize) -> isize;
+    #[link(name = "comctl32")]
+    unsafe extern "system" {
+        fn SetWindowSubclass(window: isize, run: Proc, id: usize, data: usize) -> i32;
+        fn DefSubclassProc(window: isize, message: u32, w: usize, l: isize) -> isize;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn ShutdownBlockReasonCreate(window: isize, reason: *const u16) -> i32;
+        fn ShutdownBlockReasonDestroy(window: isize) -> i32;
+    }
+    unsafe extern "system" fn run<F: Fn() -> bool>(
+        window: isize,
+        message: u32,
+        w: usize,
+        l: isize,
+        _: usize,
+        data: usize,
+    ) -> isize {
+        const QUERY_END_SESSION: u32 = 0x11;
+        const END_SESSION: u32 = 0x16;
+        // SAFETY: The closure was leaked below, so it outlives the window. The
+        // system calls this on the thread of the window with valid arguments.
+        unsafe {
+            if message == QUERY_END_SESSION && (*(data as *const F))() {
+                let reason = "有未儲存的修改。請先回到 Stratapad 儲存。\0";
+                let reason: Vec<u16> = reason.encode_utf16().collect();
+                ShutdownBlockReasonCreate(window, reason.as_ptr());
+                return 0;
+            }
+            if message == END_SESSION {
+                ShutdownBlockReasonDestroy(window);
+            }
+            DefSubclassProc(window, message, w, l)
+        }
+    }
+    let data = Box::into_raw(Box::new(unsaved)).cast::<c_void>() as usize;
+    // SAFETY: This runs on the thread of the window, which `run` belongs to.
+    if unsafe { SetWindowSubclass(window_id(window), run::<F>, 1, data) } == 0 {
+        tracing::error!("signing out will not ask about unsaved changes");
+    }
+}
+
+#[cfg(not(windows))]
+pub fn hold_sign_out(_: &slint::Window, _: impl Fn() -> bool + 'static) {}
+
 pub fn is_mac() -> bool {
     cfg!(target_os = "macos")
 }
@@ -183,8 +292,11 @@ pub fn cjk() -> &'static str {
     unsafe_code,
     reason = "System file picker with an owned UTF-16 result buffer"
 )]
-pub fn pick(window: &slint::Window) -> Result<Option<std::path::PathBuf>, ()> {
-    use std::os::windows::ffi::OsStringExt;
+pub fn pick(
+    window: &slint::Window,
+    save: Option<&std::path::Path>,
+) -> Result<Option<std::path::PathBuf>, ()> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
 
     // OPENFILENAMEW uses one-byte packing only on Win32 x86.
     #[cfg_attr(target_arch = "x86", repr(C, packed))]
@@ -217,6 +329,7 @@ pub fn pick(window: &slint::Window) -> Result<Option<std::path::PathBuf>, ()> {
     #[link(name = "comdlg32")]
     unsafe extern "system" {
         fn GetOpenFileNameW(dialog: *mut OpenFile) -> i32;
+        fn GetSaveFileNameW(dialog: *mut OpenFile) -> i32;
         fn CommDlgExtendedError() -> u32;
     }
     let owner = match window_id(window) {
@@ -224,6 +337,13 @@ pub fn pick(window: &slint::Window) -> Result<Option<std::path::PathBuf>, ()> {
         id => id,
     };
     let mut path = vec![0u16; 32768];
+    if let Some(old) = save {
+        // Keep the final NUL.
+        let last = path.len() - 1;
+        for (to, from) in path[..last].iter_mut().zip(old.as_os_str().encode_wide()) {
+            *to = from;
+        }
+    }
     let filter: Vec<_> = "所有檔案\0*.*\0文字與記錄檔\0*.txt;*.log;*.csv\0\0"
         .encode_utf16()
         .collect();
@@ -235,11 +355,20 @@ pub fn pick(window: &slint::Window) -> Result<Option<std::path::PathBuf>, ()> {
     dialog.index = 1;
     dialog.file = path.as_mut_ptr();
     dialog.capacity = path.len() as u32;
-    // Explorer, no recent list, existing path/file, don't change process directory.
-    dialog.flags = 0x80000 | 0x02000000 | 0x0800 | 0x1000 | 0x08;
+    // Explorer, no recent list, existing path, don't change process directory.
+    dialog.flags = 0x80000 | 0x02000000 | 0x0800 | 0x08;
+    // Ask before replacing a file and hide the read-only box, or require a file.
+    dialog.flags |= if save.is_some() { 0x02 | 0x04 } else { 0x1000 };
     // SAFETY: The owner is live, the filter is double-NUL terminated and the buffers
     // are retained until this synchronous modal call returns.
-    if unsafe { GetOpenFileNameW(&mut dialog) } == 0 {
+    let done = unsafe {
+        if save.is_some() {
+            GetSaveFileNameW(&mut dialog)
+        } else {
+            GetOpenFileNameW(&mut dialog)
+        }
+    };
+    if done == 0 {
         // SAFETY: Reads the error from the preceding common dialog on this thread.
         return if unsafe { CommDlgExtendedError() } == 0 {
             Ok(None)
@@ -251,13 +380,40 @@ pub fn pick(window: &slint::Window) -> Result<Option<std::path::PathBuf>, ()> {
     Ok(Some(std::ffi::OsString::from_wide(&path[..len]).into()))
 }
 
+/// The name is an argument after the options, so it cannot become one of them
+/// or a part of the script.
 #[cfg(target_os = "macos")]
-pub fn pick(_: &slint::Window) -> Result<Option<std::path::PathBuf>, ()> {
+fn script_with(run: &mut std::process::Command, line: &str, name: &std::ffi::OsStr) {
+    run.args(["-e", "on run argv", "-e", line, "-e", "end run", "--"]);
+    run.arg(name);
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn a_file_name_is_never_read_as_a_script() {
+    for name in ["-ereturn 1", "-e", "--", "a\" & 1"] {
+        let mut run = std::process::Command::new("/usr/bin/osascript");
+        script_with(&mut run, "return item 1 of argv", name.as_ref());
+        let out = run.output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(text.trim_end(), name, "{:?}", out.stderr);
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn pick(
+    _: &slint::Window,
+    save: Option<&std::path::Path>,
+) -> Result<Option<std::path::PathBuf>, ()> {
     use std::os::unix::ffi::OsStringExt;
-    let output = std::process::Command::new("/usr/bin/osascript")
-        .args(["-e", "POSIX path of (choose file)"])
-        .output()
-        .map_err(|_| ())?;
+    let mut run = std::process::Command::new("/usr/bin/osascript");
+    if let Some(old) = save {
+        let ask = "POSIX path of (choose file name default name (item 1 of argv))";
+        script_with(&mut run, ask, old.file_name().unwrap_or_default());
+    } else {
+        run.args(["-e", "POSIX path of (choose file)"]);
+    }
+    let output = run.output().map_err(|_| ())?;
     if !output.status.success() {
         // AppleScript reports a user cancellation as error -128.
         return if String::from_utf8_lossy(&output.stderr).contains("(-128)") {
@@ -274,6 +430,9 @@ pub fn pick(_: &slint::Window) -> Result<Option<std::path::PathBuf>, ()> {
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-pub fn pick(_: &slint::Window) -> Result<Option<std::path::PathBuf>, ()> {
+pub fn pick(
+    _: &slint::Window,
+    _: Option<&std::path::Path>,
+) -> Result<Option<std::path::PathBuf>, ()> {
     Err(())
 }
