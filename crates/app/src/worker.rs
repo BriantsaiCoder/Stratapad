@@ -80,6 +80,8 @@ pub struct Request {
     pub input: u64,
     /// The input whose page or error has reached the screen.
     pub answered: u64,
+    /// The error that reached the screen last, until a page does.
+    pub told: Option<&'static str>,
     /// The last edit, to notice whether there are any after an answer.
     pub typed: u64,
     pub cancel: Arc<AtomicBool>,
@@ -165,6 +167,7 @@ impl Request {
             revision: 0,
             input: 0,
             answered: 0,
+            told: None,
             typed: 0,
             cancel: Arc::default(),
             commands: Vec::new(),
@@ -284,6 +287,12 @@ impl Request {
     pub fn tell(&mut self, message: &str) {
         self.notice = Some(append(self.notice.as_deref().unwrap_or_default(), message));
     }
+    /// Whether the reader has seen this error already. A dismissed one returns
+    /// only for a new input, another message or after a page.
+    fn repeats(&self, error: Option<&'static str>) -> bool {
+        let answered = self.answered == self.input && self.notice.is_none();
+        answered && error.is_some() && error == self.told
+    }
     /// Drop messages that are not true any more.
     pub fn forget(&mut self, old: &[&str]) {
         let left = self.notice.take().map(|notice| without(&notice, old));
@@ -389,13 +398,6 @@ fn ready(
     }
 }
 
-/// Whether the reader has seen this message already. A dismissed one returns
-/// only for a new input, another message or after a page.
-fn repeated(told: &mut Option<&'static str>, now: Option<&'static str>, asked: bool) -> bool {
-    let before = std::mem::replace(told, now);
-    !asked && now.is_some() && now == before
-}
-
 /// A page or an error on its way to the window, and whether it answers an input.
 type Delivery = (Request, Instant, Instant, io::Result<Frame>, bool);
 
@@ -453,9 +455,7 @@ pub fn worker(
     let mut document: Option<Document> = None;
     let mut generation = 0;
     let mut revision = 0;
-    let mut input = 0;
     let mut follow = false;
-    let mut told = None;
     let mut saving = false;
     let mut unsaved = false;
     // The list of bookmarks on screen, and what stops reading a new one.
@@ -513,7 +513,6 @@ pub fn worker(
         let to_restore = commands.iter().any(|c| matches!(c, Command::Restore(_)));
         let manual = revision != req.revision;
         revision = req.revision;
-        let asked = std::mem::replace(&mut input, req.input) != req.input;
         // Typed into the text that was read before, not into what is there now.
         let typed = |c: &Command| c.edits() || matches!(c, Command::Save(_));
         let typed = document.is_some() && commands.iter().any(typed);
@@ -628,7 +627,8 @@ pub fn worker(
                 latest.forget(&SETTLED);
             }
         }
-        let untold = latest.notice.is_some();
+        let error = result.as_ref().err().map(platform::read_error);
+        let repeated = latest.repeats(error);
         drop(latest);
         if std::mem::replace(&mut unsaved, req.dirty) != req.dirty || settled {
             let tell = |ui: Pad| ui.invoke_tabs_changed();
@@ -663,14 +663,13 @@ pub fn worker(
             Err(e) if follow && outdated(&e) => {
                 document = None;
                 if manual {
-                    (revision, input) = (0, 0); // The input is still unanswered.
+                    revision = 0; // The request is still unanswered.
                 }
                 continue;
             }
             Err(e) => Err(e),
         };
-        let error = result.as_ref().err().map(platform::read_error);
-        if repeated(&mut told, error, asked) && !untold {
+        if repeated {
             continue;
         }
         let finished = Instant::now();
@@ -698,6 +697,7 @@ pub fn worker(
             let undone = pending.edited.take().is_some() && !req.dirty;
             let asked = pending.answered != pending.input;
             pending.answered = pending.input;
+            pending.told = result.as_ref().err().map(platform::read_error);
             // Nothing but the next input wipes a message about the last one.
             let failed = pending.failed.take();
             if asked {
@@ -967,19 +967,16 @@ mod tests {
 
     #[test]
     fn an_error_is_told_once_until_something_else_happens() {
-        let (gone, busy) = ("gone", "busy");
-        let mut told = None;
-        for (now, manual, silent) in [
-            (Some(gone), false, false),
-            (Some(gone), false, true),
-            (Some(gone), true, false),
-            (Some(gone), false, true),
-            (Some(busy), false, false),
-            (None, false, false),
-            (Some(busy), false, false),
-        ] {
-            assert_eq!(repeated(&mut told, now, manual), silent);
-        }
+        let (gone, busy) = (Some("gone"), Some("busy"));
+        let mut req = Request::initial(Instant::now());
+        assert!(!req.repeats(gone) && !req.repeats(None));
+        req.told = gone;
+        assert!(req.repeats(gone) && !req.repeats(busy) && !req.repeats(None));
+        req.input += 1;
+        assert!(!req.repeats(gone), "it answers the next input");
+        req.answered = req.input;
+        req.tell("another");
+        assert!(!req.repeats(gone), "it brings the message");
     }
 
     #[test]

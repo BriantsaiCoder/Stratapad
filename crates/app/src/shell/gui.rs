@@ -243,6 +243,16 @@ fn messages_stay_until_the_reader_goes_on(desk: &Desk) {
     desk.until(|desk| !desk.told().contains("seen"));
     desk.rest();
     assert!(!desk.told().contains("seen"), "{}", desk.told());
+    // What is wrong with a file is told even if the layout changes before.
+    desk.shell.open(desk.dir.join("missing too.txt"));
+    std::thread::sleep(Duration::from_millis(200));
+    desk.shell.submit(Action::Move(0));
+    desk.until(|desk| !desk.told().is_empty());
+    desk.open("b.txt");
+    fs::write(desk.dir.join("b.txt"), "from outside\n").unwrap();
+    std::thread::sleep(Duration::from_millis(2500));
+    desk.shell.submit(Action::Move(0));
+    desk.until(|desk| desk.told().contains("外部變更"));
     desk.shell.tell("seen");
     assert!(desk.shell.quit(), "{}", desk.ui.get_question());
 }
