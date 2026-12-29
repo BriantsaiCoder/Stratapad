@@ -1222,6 +1222,15 @@ impl Shell {
         let Some(origin) = self.version(row) else {
             return;
         };
+        let edited = |id| self.with(id, |tab| tab.request().unsaved());
+        let kept = self.find(&origin.path).and_then(edited) == Some(true);
+        if !kept && matches!(origin.path.try_exists(), Ok(false)) {
+            // There is nothing to replace, so the name is all that is needed.
+            let why = "找不到原檔。這是該版本的內容，按「另存新檔…」可以存回原處。";
+            self.view_version(row);
+            self.tell(why);
+            return;
+        }
         self.open(origin.path);
         let id = self.active();
         let step = self.with(id, |tab| {

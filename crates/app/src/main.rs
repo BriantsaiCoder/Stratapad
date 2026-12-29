@@ -45,7 +45,6 @@ fn text_job(ui: &Pad) -> text::Job {
             height: s.rows.max(0) as u32 * px(24.),
             left: px(s.left),
             top: px(s.top),
-            cover: px(s.cover),
             scale: s.scale,
             cell: s.cell,
             control: s.control,

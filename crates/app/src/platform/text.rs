@@ -12,8 +12,6 @@ pub struct Style {
     pub height: u32,
     pub left: u32,
     pub top: u32,
-    /// Physical pixels at the top left uncovered for the read-error banner.
-    pub cover: u32,
     pub scale: f32,
     pub cell: f32,
     pub control: f32,
@@ -542,7 +540,7 @@ mod surface {
                     self.root.SetOffsetY2(style.top as f32)?;
                     self.root.SetClip2(&D2D_RECT_F {
                         left: 0.,
-                        top: style.cover as f32,
+                        top: 0.,
                         right: style.width as f32,
                         bottom: style.height as f32,
                     })?;

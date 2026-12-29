@@ -672,7 +672,7 @@ pub fn worker(
             let before = Instant::now();
             if let Some(_status) = doc.prefetch(&cancel) {
                 #[cfg(feature = "perf-trace")]
-                perf::prefetch(start, _sent, before, _status);
+                crate::perf::prefetch(start, _sent, before, _status);
             }
         }
     }

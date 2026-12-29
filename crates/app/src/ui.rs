@@ -4,7 +4,7 @@ slint::slint! {
 
     // Geometry and colors of the document rows, for the native text surface.
     export struct Surface {
-        scale: float, left: length, top: length, width: length, rows: int, cover: length,
+        scale: float, left: length, top: length, width: length, rows: int,
         cell: length, control: length, visible: bool,
         ink: brush, paper: brush, gutter: brush, select: brush, mark: brush,
         teal: brush,
@@ -249,7 +249,7 @@ slint::slint! {
         in property <bool> painted;
         out property <Surface> surface: {
             scale: 1px / 1phx, left: view.absolute-position.x, top: view.absolute-position.y, width: view.width - 17px,
-            rows: root.rows, cover: root.read-error == "" ? 0px : 62px,
+            rows: root.rows,
             cell: root.cell, control: root.control-size,
             visible: root.opened && !root.covered,
             ink: Palette.foreground, paper: Palette.background, gutter: Palette.alternate-background,
@@ -453,6 +453,17 @@ slint::slint! {
                 if strip.from >= 0: Rectangle {
                     x: (strip.to > strip.from ? strip.to + 1 : strip.to) * strip.tab-width - strip.shown - 1px;
                     width: 3px; background: #1a9c8f;
+                }
+            }
+            if root.read-error != "": Rectangle {
+                height: 62px; background: Palette.background;
+                // Tinting the theme keeps the text and buttons readable in both.
+                Rectangle { background: #ff8c1a33; }
+                HorizontalLayout {
+                    padding: 10px; spacing: 8px;
+                    Text { text: root.read-error; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
+                    if root.opened: Button { text: "重新載入"; clicked => { root.reload(""); } }
+                    Button { text: "關閉提示"; clicked => { root.read-error = ""; root.focus-document(); } }
                 }
             }
             HorizontalLayout {
@@ -670,17 +681,6 @@ slint::slint! {
                     x: 0px; width: parent.width - 17px; height: 17px;
                     y: parent.height - self.height; across: true;
                     fraction: root.across; seek(f) => { root.seek-across(f); }
-                }
-                if root.read-error != "": Rectangle {
-                    y: 0px; height: 62px; background: Palette.background;
-                    // Tinting the theme keeps the text and buttons readable in both.
-                    Rectangle { background: #ff8c1a33; }
-                    HorizontalLayout {
-                        padding: 10px; spacing: 8px;
-                        Text { text: root.read-error; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
-                        if root.opened: Button { text: "重新載入"; clicked => { root.reload(""); } }
-                        Button { text: "關閉提示"; clicked => { root.read-error = ""; root.focus-document(); } }
-                    }
                 }
             }
             }
