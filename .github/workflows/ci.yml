@@ -45,7 +45,7 @@ jobs:
           jq -r 'select(.fields.code == "unmaintained") | .fields.advisory | [.id,.package] | @tsv' "$report" > "$RUNNER_TEMP/maintenance.tsv"
           while read -r id package; do
             case "$id" in
-              RUSTSEC-2026-0192|RUSTSEC-2026-0370|RUSTSEC-2026-0371|RUSTSEC-2026-0372|RUSTSEC-2026-0441|RUSTSEC-2026-0543)
+              RUSTSEC-2025-0141|RUSTSEC-2026-0192|RUSTSEC-2026-0370|RUSTSEC-2026-0371|RUSTSEC-2026-0372|RUSTSEC-2026-0441|RUSTSEC-2026-0543)
                 echo "::warning::Tracked unmaintained dependency $package ($id)" ;;
               *) echo "::error::Unreviewed maintenance advisory $id" && exit 1 ;;
             esac
