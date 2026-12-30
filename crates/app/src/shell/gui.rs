@@ -441,7 +441,7 @@ fn settings_damaged_from_the_start_are_told_with_every_save(desk: &Desk) {
     assert!(again.told().contains("是否保留舊版"), "{}", again.told());
     let id = again.open("a.txt");
     for _ in 0..2 {
-        // The page after a save brings its message once more.
+        // A page on its way brings its message once more.
         let shown = |desk: &Desk| desk.shell.with(id, |tab| tab.request().notice.is_none());
         again.until(|desk| shown(desk) == Some(true));
         again.edit(id);
@@ -626,6 +626,13 @@ fn messages_stay_until_the_reader_goes_on(desk: &Desk) {
     desk.until(|desk| !desk.told().contains("seen"));
     desk.rest();
     assert!(!desk.told().contains("seen"), "{}", desk.told());
+    // So is one about a save whose page came first.
+    let id = desk.shell.active();
+    desk.shell.with(id, |tab| tab.request().tell("written"));
+    desk.shell.saved(id, Ended::Saved as i32, "", false);
+    assert!(desk.told().contains("written"), "{}", desk.told());
+    desk.shell.submit(Action::Move(1));
+    desk.until(|desk| !desk.told().contains("written"));
     // What is wrong with a file is told even if the layout changes before.
     desk.shell.open(desk.dir.join("missing too.txt"));
     std::thread::sleep(Duration::from_millis(200));

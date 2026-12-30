@@ -968,16 +968,14 @@ impl Shell {
         }
         let step = self.with(id, |tab| {
             tab.saving = false;
-            let (name, notice) = {
+            let name = {
                 let mut req = tab.request();
                 req.forget(old);
-                (req.name(), req.notice.clone())
+                req.name()
             };
-            (tab.leave.saved(ended, why, &name, dirty), notice)
+            tab.leave.saved(ended, why, &name, dirty)
         });
-        let Some((step, notice)) = step else {
-            return;
-        };
+        let Some(step) = step else { return };
         if ended == Ended::Saved {
             let path = self.with(id, |tab| tab.request().entry()).flatten();
             if let Some(entry) = path {
@@ -991,11 +989,19 @@ impl Shell {
         }
         self.refresh();
         self.proceed(id, step);
-        if id == self.active()
-            && let Some(notice) = notice
-        {
-            // The page that brings it may be there already.
-            say(&ui, &notice);
+        if id == self.active() {
+            let notice = self.with(id, |tab| {
+                let mut req = tab.request();
+                // Only a page on its way would wipe it, and has to bring it again.
+                if req.answered == req.input {
+                    req.notice.take()
+                } else {
+                    req.notice.clone()
+                }
+            });
+            if let Some(notice) = notice.flatten() {
+                say(&ui, &notice);
+            }
         }
     }
 
