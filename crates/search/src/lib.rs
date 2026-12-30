@@ -18,6 +18,13 @@ pub use matches::Matches;
 /// This many matches are kept. Further ones only count.
 pub const KEPT: usize = 1_000_000;
 
+/// So many are handed over at once.
+const BATCH: usize = 4096;
+
+/// As much text can come in place of all matches. Without memory for it the
+/// program would end, and with it what is not saved.
+pub const MOST: usize = 256 << 20;
+
 /// A longer text could match more than is looked at behind a cut in a line.
 const SHORT: usize = 16_000;
 
@@ -54,6 +61,8 @@ pub enum QueryError {
 pub enum ReplaceError {
     #[error("more than {KEPT} matches")]
     TooMany,
+    #[error("more than {MOST} bytes of new text")]
+    TooLong,
     /// Nobody can tell how far a match reaches in there.
     #[error("the line at {0} is too long for this pattern")]
     LongLine(u64),
@@ -381,6 +390,13 @@ impl Query {
         // Whether the last match is on the line that goes on in this part.
         let mut same = false;
         let (mut batch, mut walk) = (Vec::new(), self.walk(cancel));
+        let keep = |batch: &mut Vec<_>, rough| {
+            let mut found = found.lock().expect("matches");
+            found.rough |= rough;
+            batch
+                .drain(..)
+                .for_each(|(start, len, joined)| found.push(start, len, joined));
+        };
         document.read(cancel, self.open, |chunk| {
             same &= chunk.inside;
             let mut before = chunk.range.start;
@@ -388,15 +404,14 @@ impl Query {
                 let joined = same && !line_ending(&chunk.text[before..m.start]);
                 (same, before) = (true, m.start);
                 batch.push((chunk.offset(m.start), length(chunk, &m), joined));
+                if batch.len() == BATCH {
+                    keep(&mut batch, false);
+                }
                 true
             });
             let rough = self.open && chunk.cut;
             if rough || !batch.is_empty() {
-                let mut found = found.lock().expect("matches");
-                found.rough |= rough;
-                batch
-                    .drain(..)
-                    .for_each(|(start, len, joined)| found.push(start, len, joined));
+                keep(&mut batch, rough);
             }
             tick(chunk.offset(chunk.range.end.min(chunk.text.len())));
             ControlFlow::Continue(done)
@@ -455,6 +470,8 @@ impl Query {
                     failed = Some(e);
                 } else if spots.len() == KEPT {
                     failed = Some(ReplaceError::TooMany);
+                } else if text.len() > MOST {
+                    failed = Some(ReplaceError::TooLong);
                 }
                 spots.push(Spot {
                     start: chunk.offset(m.start),

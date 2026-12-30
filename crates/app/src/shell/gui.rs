@@ -1223,6 +1223,10 @@ fn the_list_of_matches_leads_to_their_lines(desk: &Desk) {
     desk.until(|desk| at(desk, 153));
     press(desk, Key::End);
     desk.until(|desk| at(desk, 200) && desk.ui.get_list_first() as usize == 200 - shown);
+    // The next page leaves the list there.
+    desk.shell.submit(Action::Do(Command::Reveal));
+    desk.rest();
+    assert_eq!(desk.ui.get_list_first() as usize, 200 - shown);
     // Another tab has matches of its own, and this one finds them again.
     let b = desk.open("b.md");
     desk.until(|desk| desk.ui.get_find_note().contains("沒有符合"));

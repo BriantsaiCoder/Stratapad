@@ -602,8 +602,6 @@ impl Document {
         if self.job.is_none() {
             self.start_index()?;
         }
-        // `advance` does nothing while a message waits for its page.
-        let mut told = Vec::from_iter(self.notice.take());
         let mut done = Ok(true);
         let start = Instant::now();
         while done.is_ok()
@@ -612,11 +610,9 @@ impl Document {
         {
             if self.job.as_ref().is_none_or(IndexJob::is_finished) {
                 done = self.advance();
-                told.extend(self.notice.take());
             }
             std::thread::sleep(Duration::from_millis(1));
         }
-        told.iter().for_each(|told| self.tell(told));
         done.map(drop)
     }
 
@@ -1308,7 +1304,7 @@ impl Document {
             .or(page.encoding)
             .unwrap_or(src.encoding());
         let locked = self.locked(follow);
-        // A changed file is reported along with the text, not instead of it.
+        // The worker tells an error, and the page before it stays.
         let mut found = self
             .marked(&page, view, total.is_some() && !follow, cancel)?
             .into_iter();

@@ -196,9 +196,10 @@ pub fn replace(
     let bad = |e| io::Error::new(io::ErrorKind::InvalidInput, e);
     let query = Query::new(text, options).map_err(bad)?;
     let new = query.template(new).map_err(bad)?;
-    copied(path, |doc, mut buffer, copy| {
+    copied(path, |_, mut buffer, copy| {
         let clock = |start: Instant| start.elapsed().as_secs_f64() * 1000.;
         let (cancel, progress) = Default::default();
+        let size = buffer.len();
         let before = private_bytes()?;
         let start = Instant::now();
         let (pieces, count) = query
@@ -213,7 +214,7 @@ pub fn replace(
         let start = Instant::now();
         let undone = buffer.undo().is_some();
         let undo = clock(start);
-        if count > 0 && (!undone || buffer.len() != doc.bytes()) {
+        if count > 0 && (!undone || buffer.len() != size) {
             return Err(io::Error::other("the text did not come back"));
         }
         writeln!(
@@ -244,15 +245,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("stratapad-swap-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("sample.txt");
-        std::fs::write(&path, "one\ntwo one\n").unwrap();
+        std::fs::write(&path, "\u{feff}one\ntwo one\n").unwrap();
         let mut result = Vec::new();
         replace(&path, ("one", "three"), Options::default(), &mut result).unwrap();
         let report = String::from_utf8(result).unwrap();
         assert!(
-            report.starts_with("matches=2 ") && report.contains(" bytes=16 "),
+            report.starts_with("matches=2 ") && report.contains(" bytes=19 "),
             "{report}"
         );
-        assert_eq!(std::fs::read(&path).unwrap(), b"one\ntwo one\n");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            "\u{feff}one\ntwo one\n".as_bytes()
+        );
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(dir).unwrap();
     }

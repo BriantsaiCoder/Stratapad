@@ -2,7 +2,9 @@
 use super::*;
 use std::sync::Mutex;
 use stratapad_core::{Change, Replacement};
-use stratapad_search::{Hit, KEPT, Matches, Options, Query, QueryError, ReplaceError, Template};
+use stratapad_search::{
+    Hit, KEPT, MOST, Matches, Options, Query, QueryError, ReplaceError, Template,
+};
 
 /// How long the text has to rest before it is searched again.
 const REST: Duration = Duration::from_millis(500);
@@ -836,6 +838,10 @@ impl Document {
             ReplaceError::TooMany => format!(
                 "符合超過 {} 筆。請用更明確的文字縮小範圍。",
                 grouped(KEPT as u64)
+            ),
+            ReplaceError::TooLong => format!(
+                "新的文字合計超過 {} MB。請縮短取代文字，或用更明確的文字縮小範圍。",
+                MOST >> 20
             ),
             ReplaceError::Damaged(at) => {
                 format!("{}群組含有無法解讀的資料，不能放進取代文字。", line(at))

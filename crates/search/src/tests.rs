@@ -165,6 +165,25 @@ fn an_edit_moves_the_matches_that_it_does_not_touch() {
         found.shift(&(0..20), 1);
         assert_eq!((found.total(), found.rows(), found.last()), (0, 0, None));
     });
+    // The last one may not be kept.
+    let mut found = Matches::default();
+    (0..=KEPT as u64).for_each(|i| found.push(i * 2, 1, true));
+    let last = found.last();
+    found.shift(&(KEPT as u64 * 2 + 1..KEPT as u64 * 2 + 1), 1);
+    assert_eq!(found.last(), last);
+    found.shift(&(1..1), 1);
+    assert_eq!(found.last().unwrap().start, KEPT as u64 * 2 + 1);
+}
+
+#[test]
+fn too_much_new_text_is_refused() {
+    open("a".repeat(300).as_bytes(), "utf-8", |buffer| {
+        let query = query("a", PLAIN);
+        let new = query.template(&"b".repeat(1 << 20)).unwrap();
+        let (cancel, progress) = Default::default();
+        let result = query.replace(&buffer.now(), &new, &cancel, &progress);
+        assert!(matches!(result, Err(ReplaceError::TooLong)));
+    });
 }
 
 #[test]

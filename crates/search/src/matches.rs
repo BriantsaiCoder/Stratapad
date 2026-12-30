@@ -139,6 +139,12 @@ impl Matches {
                     ..last
                 })
             }
+            Some(last)
+                if self.total > self.starts.len() as u64
+                    && last.start + u64::from(last.len) <= old.start =>
+            {
+                Some(last)
+            }
             _ => self.starts.len().checked_sub(1).and_then(|i| self.hit(i)),
         };
     }

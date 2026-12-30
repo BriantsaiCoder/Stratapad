@@ -54,9 +54,7 @@ impl Desk {
         let start = Instant::now();
         loop {
             assert!(start.elapsed() < Duration::from_secs(10));
-            let told = self.doc.take_notice();
             self.doc.advance().unwrap();
-            told.iter().for_each(|told| self.doc.tell(told));
             let frame = self.frame();
             let finder = &self.doc.finder;
             if frame.ready && finder.due.is_none() && finder.going.is_none() && !frame.found.busy {
@@ -448,6 +446,11 @@ fn the_last_request_for_a_match_counts() {
         rows: ROWS,
     };
     desk.doc.run(vec![mark], false).unwrap();
+    desk.settle();
+    assert_eq!(desk.doc.caret.range(), 0..0);
+    // The caret stays where everything is replaced.
+    let all = Command::ReplaceAll(desk.swap("b "));
+    desk.doc.run(vec![find(true), all], false).unwrap();
     desk.settle();
     assert_eq!(desk.doc.caret.range(), 0..0);
 }
