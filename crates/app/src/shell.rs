@@ -1017,18 +1017,12 @@ impl Shell {
         self.refresh();
         self.proceed(id, step);
         if id == self.active() {
-            let notice = self.with(id, |tab| {
+            self.with(id, |tab| {
                 let mut req = tab.request();
-                // Only a page on its way would wipe it, and has to bring it again.
-                if req.answered == req.input {
-                    req.notice.take()
-                } else {
-                    req.notice.clone()
+                if let Some(notice) = req.notice.take() {
+                    req.say(&ui, &notice);
                 }
             });
-            if let Some(notice) = notice.flatten() {
-                say(&ui, &notice);
-            }
         }
     }
 

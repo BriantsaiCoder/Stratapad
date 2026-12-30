@@ -572,7 +572,14 @@ impl Document {
             Some("跟隨檔尾中")
         } else if self.index.is_none() {
             Some("索引未完成")
-        } else if self.allow == Some(true) {
+        } else {
+            self.guarded()
+        }
+    }
+
+    /// Why the reader has to allow changes first.
+    fn guarded(&self) -> Option<&'static str> {
+        if self.allow == Some(true) {
             None
         } else if self.allow == Some(false) {
             Some("已設為唯讀")
@@ -860,16 +867,17 @@ impl Document {
     /// unsaved, becomes a version first. Otherwise nothing changes.
     fn restore(&mut self, version: PathBuf, follow: bool) {
         let refused = if self.saving.is_some() {
-            Some(BUSY)
+            Some(BUSY.into())
         } else if follow {
-            Some("跟隨檔尾時無法還原。請先停止跟隨。")
+            Some("跟隨檔尾時無法還原。請先停止跟隨。".into())
         } else if self.finder.replacing() {
-            Some("全部取代還在進行，所以沒有還原。請等它完成或先停止。")
+            Some("全部取代還在進行，所以沒有還原。請等它完成或先停止。".into())
         } else {
-            None
+            let locked = self.guarded();
+            locked.map(|why| format!("沒有還原。{}", refusal(why)))
         };
         if let Some(why) = refused {
-            self.tell(why);
+            self.tell(&why);
             self.ended = Some((Ended::Cancelled, String::new()));
             return;
         }
@@ -1805,6 +1813,31 @@ mod tests {
         assert_eq!(wait(&mut doc).0, Ended::Saved);
         doc.run(vec![insert("typed ")], false).unwrap();
         assert_eq!(page_text(&mut doc), "typed old");
+    }
+
+    #[test]
+    fn a_read_only_document_is_not_replaced_by_a_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, old) = (dir.path().join("a.txt"), dir.path().join("old"));
+        fs::write(&path, "new\n").unwrap();
+        fs::write(&old, "old\n").unwrap();
+        let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+        let mut doc = Document::open(&path, None, tx).unwrap();
+        doc.resume(Before {
+            shelf: shelf(dir.path(), Default::default()).0,
+            ..Before::default()
+        });
+        let restore = Command::Restore(old);
+        doc.run(vec![Command::Allow(false), restore.clone()], false)
+            .unwrap();
+        let (ended, told) = wait(&mut doc);
+        let told = told.unwrap_or_default();
+        assert_eq!(ended, Ended::Cancelled, "{told}");
+        assert!(told.contains("沒有還原") && told.contains("允許編輯"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new\n");
+        doc.run(vec![Command::Allow(true), restore], false).unwrap();
+        assert_eq!(wait(&mut doc).0, Ended::Saved);
+        assert_eq!(page_text(&mut doc), "old");
     }
 
     fn page_text(doc: &mut Document) -> String {

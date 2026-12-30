@@ -195,6 +195,7 @@ impl Request {
         self.view.left = 0;
         self.extent = 0;
         self.settle();
+        self.commands.clear();
         self.reopen();
     }
     /// Go on where the last session ended.
@@ -285,8 +286,11 @@ impl Request {
         self.unseen = true;
         self.paused = false;
         self.total = None;
-        // They belong to the document that is given up.
-        self.commands.clear();
+        // The others belong to the text that is given up.
+        self.commands.retain(|command| {
+            use Command::{ClearMarks, Mark, Marks};
+            matches!(command, Mark(..) | Marks(_) | ClearMarks)
+        });
         self.edited = None;
         self.dirty = false;
         self.reveal = false;
@@ -318,6 +322,12 @@ impl Request {
     /// An edit counts as soon as it is typed.
     pub fn unsaved(&self) -> bool {
         self.dirty || self.edited.is_some()
+    }
+    /// Whether there is unsaved text after a save that ended at `revision`.
+    fn left(&self, ended: Ended, revision: u64) -> bool {
+        // Input that no one took yet may still be refused, so a failure cannot
+        // say that it was kept.
+        self.dirty || ended != Ended::Failed && self.edited.is_some_and(|r| r > revision)
     }
     /// Saving can give the document another name or encoding.
     pub fn saved(&mut self, path: &Path, encoding: &str) {
@@ -682,7 +692,7 @@ pub fn worker(
                 let dirty = {
                     let mut req = latest.lock().expect("request mutex");
                     notice.iter().for_each(|told| req.tell(told));
-                    req.dirty || req.edited.is_some_and(|r| r > revision)
+                    req.left(ended, revision)
                 };
                 ui.invoke_save_done(id, ended as i32, why.into(), dirty);
             };
@@ -924,6 +934,43 @@ mod tests {
         assert_eq!(state(&req), (false, Spot::Line(1), 0, 0));
         assert_eq!(req.notice.as_deref(), Some("still true"));
         assert!(!req.unsaved());
+    }
+
+    #[test]
+    fn a_reload_keeps_only_the_bookmarks_that_wait() {
+        let mut req = Request::initial(Instant::now());
+        let kept = [
+            Command::Mark(Some(3), None),
+            Command::ClearMarks,
+            Command::Marks(vec![5]),
+        ];
+        let fill = |req: &mut Request| {
+            req.commands = vec![Command::Insert("lost".into()), Command::Undo];
+            req.commands.extend(kept.clone());
+        };
+        fill(&mut req);
+        req.reopen();
+        assert_eq!(req.commands, kept);
+        // Those of another file mean nothing.
+        fill(&mut req);
+        req.open("next.log".into());
+        assert!(req.commands.is_empty());
+    }
+
+    #[test]
+    fn a_failed_save_does_not_vouch_for_input_that_nobody_took() {
+        let mut req = Request::initial(Instant::now());
+        for (typed, dirty, ended, left) in [
+            (Some(3), false, Ended::Failed, false),
+            (Some(3), true, Ended::Failed, true),
+            // Whoever goes on after the save would lose it.
+            (Some(3), false, Ended::Saved, true),
+            (Some(3), false, Ended::Cancelled, true),
+            (Some(2), false, Ended::Saved, false),
+        ] {
+            (req.edited, req.dirty) = (typed, dirty);
+            assert_eq!(req.left(ended, 2), left, "{ended:?} {typed:?} {dirty}");
+        }
     }
 
     #[test]
