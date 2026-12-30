@@ -25,7 +25,7 @@ Get-Content -Raw "$base\report.json" | ConvertFrom-Json | Select-Object -ExpandP
 - 驗收單頁上限時加上 `-Control`（Bench、Wheel、Drag 可用）。每輪前後各跑 10 秒對照：兩條執行緒每秒醒來 60 次，各做固定 2 ms 計算，期間不執行檢視器。計算量在開始前以同樣節奏校準一次，之後不變。report.json 的 Control 列出計算時間分布、樣本數、≥16 ms 次數（Over、SegmentOver）與檢視器超標頁數（Pages、PagesOver），逐筆原值另存 control.json。每輪的 OverPages 列出合計 ≥16 ms、任一 UI 工作 ≥8 ms 的首列，PagesOver 再加上頁面以外的 SlowUi。超標頁比例不高於對照時 PageLimitMet 為真，未配對預讀存在時為空值。它只判定單頁上限。≥50 ms 的停頓不適用對照：Control.DisplayStalls 為實際顯示停頓總數，每輪的 DisplayStalls 與 StallCandidates（完成間隔）列出位置，須逐筆查原因。驗收用 `-Rounds 20`，Control.DisplayLongPercent 與 Control.UiDraw 為全部輪次合計的顯示長間隔比例與 UI 繪製分布，分別須 ≤1%、P99 <2 ms。沒有顯示紀錄時長間隔與停頓數為空值，不得當成通過。其他門檻仍須另查。對照中位數超過 3 ms 時拒絕採計並列出中位數，各輪資料仍保留在沒有 Control 的 report.json。
 - Slint 以最近一次滑鼠移動的位置判定滾輪目標。取得焦點後先把指標移進文字區，停在標題列會讓整輪沒有捲動，工具會回報 Incomplete movement。
 - Wheel 使用 Windows 高解析度計時器，以同一起點排定 60 Hz。每輪 Wheel.SendTicks、ReturnTicks 記錄 PostMessageW 呼叫前與成功後的 Stopwatch 時戳，除以 Frequency 可換算為秒。每輪另存 <code>輪次.wheel.json</code>，中斷時未取得的時間為 0。Wheel.PostMessage 列出送出呼叫耗時（ms），Wheel.Gap 為 119 個輸入間隔的分布（ms）。Wheel.LongIntervals 計算 ≥25 ms，Wheel.Under5Ms 計算 <5 ms。保留延遲與追趕樣本，不能當成程式接收時間或從回呼間隔扣除。比較時須使用相同 Wheel.Schedule，舊報告需重新量測。
-- Blank 記錄程式內第一次繪製回呼。Idle 開啟檔案後等待 12 秒，再量十秒程序 CPU（單核心為 100%）與結束時私有記憶體。須另確認已完成索引及無工作，否則只作診斷。
+- Blank 記錄程式內第一次繪製回呼。程式會還原上次的分頁，所以量測前要先移開測試帳戶的 `%LOCALAPPDATA%\Stratapad\data\session.json`。沒移開時會開到舊檔案，工具回報 Invalid blank run。Idle 開啟檔案後等待 12 秒，再量十秒程序 CPU（單核心為 100%）與結束時私有記憶體。須另確認已完成索引及無工作，否則只作診斷。
 - trace1 標頭依序為首次回呼 ns、視窗寬高 px、更新率 mHz、縮放、失效旗標。frame 欄位為首列及相對啟動的請求、送出、開始讀取、讀完、送達、套用完成、繪製前後時間 ns。上限共 4,096 筆，超限整輪失效。報告採最近排名百分位數，單位 ms。Work 加總準備、讀取、套用、繪製。另列等待、回呼間隔與超支。CallbackBudgetMet 只涵蓋已量測的處理和 UI 預算。FullAcceptance 固定為 Not assessed。首屏可操作性、未插樁主測、背景送畫、逐幀實際呈現與像素一致性另驗。
 
 ## 獨立診斷

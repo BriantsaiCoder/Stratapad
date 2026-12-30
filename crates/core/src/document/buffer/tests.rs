@@ -117,6 +117,14 @@ fn compare(buffer: &mut Buffer, model: &Model, base: &Model, spot: Index, left: 
         }
         assert_eq!(buffer.at(line, usize::MAX).unwrap(), want.end);
     }
+    if let Some((line, at)) = buffer.landmark(first as u64 + 1) {
+        let at = at - buffer.source().bom as u64;
+        assert_eq!(
+            at,
+            model.offset(rows[line as usize - 1].0.start),
+            "{text:?}"
+        );
+    }
     let view = Viewport {
         top: first as u64 + 1,
         left,
@@ -654,4 +662,115 @@ fn words_are_steps_and_cross_rows() {
             assert_eq!(&text[range.start as usize..range.end as usize], want);
         }
     });
+}
+
+fn marked(buffer: &Buffer) -> Vec<u64> {
+    buffer.marks.iter().copied().collect()
+}
+
+#[test]
+fn bookmarks_follow_their_lines() {
+    sample(b"a\nb\nc\nd\ne\n", |path| {
+        let mut buffer = open(path, "UTF-8");
+        buffer.marks.extend([2, 4]);
+        for (range, text, marks) in [
+            (0..0, "new\n", vec![3, 5]), // a line before
+            (0..4, "", vec![2, 4]),      // and gone again
+            (2..2, "x\n", vec![3, 5]),   // above the marked line
+            (5..5, "\ny", vec![3, 6]),   // from its end
+            (4..8, "", vec![4]),         // the marked line and the one after
+            (3..5, "", vec![3]),         // a line joins the one before
+            (0..0, "same row", vec![3]),
+        ] {
+            buffer.edit(range.clone(), text, Edit::Other, 0..0).unwrap();
+            assert_eq!(marked(&buffer), marks, "{range:?} {text:?}");
+        }
+        while buffer.undo().is_some() {}
+        assert_eq!(marked(&buffer), [2, 4], "a removed mark comes back");
+        while buffer.redo().is_some() {}
+        assert_eq!(marked(&buffer), [3]);
+        // A mark set in between moves back with its line.
+        buffer.marks.insert(1);
+        while buffer.undo().is_some() {}
+        assert_eq!(marked(&buffer), [1, 2, 4]);
+        buffer.redo();
+        buffer.redo();
+        buffer.clear_marks();
+        while buffer.redo().is_some() || buffer.can_redo() {}
+        while buffer.undo().is_some() {}
+        assert!(buffer.marks.is_empty(), "cleared marks stay away");
+    });
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::with_cases(192) })]
+
+    /// A row that is still whole keeps its bookmark, wherever it is now.
+    #[test]
+    fn bookmarks_stay_on_untouched_rows(
+        marks in vec(1..9u64, 0..6),
+        ending in prop_oneof![Just("\n"), Just("\r\n"), Just("\r")],
+        actions in vec((any::<Index>(), any::<Index>(), "[x\n]{0,4}"), 1..8),
+        undone in any::<Index>(),
+    ) {
+        let rows: Vec<String> = (1..9).map(|n| format!("row{n}")).collect();
+        sample(rows.join(ending).as_bytes(), |path| {
+            let mut buffer = open(path, "UTF-8");
+            buffer.marks.extend(marks.iter().copied());
+            let first = marked(&buffer);
+            // The same edits, but the bookmarks come later.
+            let mut late = open(path, "UTF-8");
+            let mut text = rows.join(ending);
+            // The bookmark of each row, for as long as no edit reaches into the row.
+            let mut kept: Vec<bool> = (1..9).map(|n| first.contains(&n)).collect();
+            for (from, to, new) in actions {
+                let (a, b) = (from.index(text.len() + 1), to.index(text.len() + 1));
+                let range = a.min(b)..a.max(b).min(a.min(b) + 9);
+                // The caret never stops inside an ending.
+                let snap = |at: usize| at - usize::from(text[..at].ends_with('\r') && text[at..].starts_with('\n'));
+                let range = snap(range.start)..snap(range.end);
+                let new = new.replace('\n', ending);
+                let row = |at: usize| text[..at].matches(ending).count();
+                let starts = |at: usize| at == 0 || text[..at].ends_with(ending);
+                let ends = |at: usize| at == text.len() || text[at..].starts_with(ending);
+                let (top, last) = (row(range.start), row(range.end));
+                let mut rows = vec![false; new.matches(ending).count() + 1];
+                if ends(range.start) && (new.starts_with(ending) || new.is_empty() && ends(range.end)) {
+                    rows[0] = kept[top];
+                }
+                if starts(range.end) && (new.ends_with(ending) || new.is_empty() && starts(range.start)) {
+                    *rows.last_mut().unwrap() |= kept[last];
+                }
+                kept.splice(top..=last, rows);
+                for buffer in [&mut buffer, &mut late] {
+                    buffer.edit(range.start as u64..range.end as u64, &new, Edit::Other, 0..0).unwrap();
+                }
+                text.replace_range(range, &new);
+            }
+            for (_, line) in kept.iter().zip(1..).filter(|(kept, _)| **kept) {
+                prop_assert!(buffer.marks.contains(&line), "{} of {:?}", line, text);
+            }
+            prop_assert!(marked(&buffer).iter().all(|&line| line <= buffer.lines()));
+            let last = marked(&buffer);
+            // They end up where they would be by now, also in the text that was
+            // saved before some edits were undone.
+            late.saved = Some(late.undo.len());
+            for _ in 0..undone.index(late.undo.len() + 1) {
+                late.undo();
+                buffer.undo();
+            }
+            let [saved, _] = late.late_marks(BTreeSet::from_iter(first.clone()));
+            prop_assert_eq!(Vec::from_iter(saved), last.clone());
+            prop_assert_eq!(marked(&late), marked(&buffer));
+            while late.undo().is_some() {}
+            prop_assert_eq!(&marked(&late), &first);
+            while late.redo().is_some() {}
+            prop_assert_eq!(&marked(&late), &last);
+            while buffer.undo().is_some() {}
+            prop_assert_eq!(marked(&buffer), first);
+            while buffer.redo().is_some() {}
+            prop_assert_eq!(marked(&buffer), last);
+            Ok(())
+        })?;
+    }
 }

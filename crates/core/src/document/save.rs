@@ -114,6 +114,37 @@ fn retire(backup: &Path, expected: Option<&Stamp>) -> bool {
 }
 
 impl Snapshot {
+    /// The unchanged content of a whole file.
+    pub fn of(source: &Arc<FileSource>) -> Self {
+        let start = source.bom as u64;
+        let whole = Piece {
+            start,
+            len: source.bytes - start,
+            ..Piece::default()
+        };
+        Self {
+            source: source.clone(),
+            base: source.encoding,
+            added: Arc::default(),
+            pieces: Arc::new((whole.len > 0).then_some(whole).into_iter().collect()),
+            format: Format {
+                encoding: source.encoding,
+                bom: start > 0,
+            },
+        }
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.pieces.iter().map(|p| p.len).sum()
+    }
+
+    /// Write the document somewhere else than into its file.
+    pub fn copy(&self, to: &mut impl Write) -> Result<(), SaveError> {
+        let mut out = io::BufWriter::with_capacity(SAMPLE, to);
+        self.write(&mut out, &AtomicBool::new(false), &AtomicU64::new(0))?;
+        Ok(out.flush()?)
+    }
+
     /// On an error the file at `path` still has its former content, except
     /// for `SaveError::Moved`.
     pub fn save(
@@ -163,8 +194,7 @@ impl Snapshot {
         }
         let mut file = draft(parent, old)?;
         // Find out about a full disk before writing.
-        file.as_file()
-            .set_len(self.pieces.iter().map(|p| p.len).sum())?;
+        file.as_file().set_len(self.bytes())?;
         let mut out = io::BufWriter::with_capacity(SAMPLE, file.as_file_mut());
         let size = self.write(&mut out, cancel, progress)?;
         out.flush()?;
@@ -513,6 +543,45 @@ mod tests {
             assert_eq!(fs::read(&copy).unwrap(), b"text");
             assert_eq!(leftovers(&copy), 0);
         });
+    }
+
+    #[test]
+    fn a_new_document_is_written_and_saved_under_a_name() {
+        alone(b"", |path| {
+            let source = FileSource::blank().unwrap();
+            let index = source.start_index().unwrap().finish(&source).unwrap();
+            let mut buffer = Buffer::new(index).unwrap();
+            assert!(!buffer.dirty() && buffer.is_empty() && buffer.lines() == 1);
+            insert(&mut buffer, 0, "新\r\n");
+            assert!(buffer.dirty() && buffer.lines() == 2);
+            let (cancel, progress) = go();
+            let new = path.with_file_name("new.txt");
+            let saved = buffer.snapshot().save(&new, &Free, &cancel, &progress);
+            assert!(saved.is_ok(), "{:?}", saved.err());
+            assert_eq!(fs::read(&new).unwrap(), "新\r\n".as_bytes());
+        });
+    }
+
+    #[test]
+    fn a_whole_file_replaces_another_byte_by_byte() {
+        for data in [
+            b"\xef\xbb\xbfa\r\nb\xff\rc\n".as_slice(),
+            b"\xff\xfea\0\x00\xd8b",
+            b"\xa4\xa4\r\nb\xffc\xa4",
+            b"cut \xe4\xb8",
+            b"",
+        ] {
+            alone(b"newer", |path| {
+                let old = path.with_file_name("old");
+                fs::write(&old, data).unwrap();
+                let whole = Snapshot::of(&FileSource::open(&old).unwrap());
+                let same = Same(Stamp::of(path).unwrap());
+                let (cancel, progress) = go();
+                let saved = whole.save(path, &same, &cancel, &progress);
+                assert!(saved.is_ok(), "{:?}", saved.err());
+                assert_eq!(fs::read(path).unwrap(), data);
+            });
+        }
     }
 
     #[test]

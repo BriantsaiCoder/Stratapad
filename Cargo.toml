@@ -14,3 +14,5 @@ unsafe_code = "forbid"
 
 [profile.release]
 strip = true
+lto = true
+codegen-units = 1

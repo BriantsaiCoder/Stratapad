@@ -1,6 +1,8 @@
 mod clipboard;
 pub mod text;
 
+use crate::shelf::Halted;
+
 pub use clipboard::{copy, paste};
 
 /// The line ending for documents that have none yet.
@@ -23,6 +25,9 @@ pub fn edit_error(e: &std::io::Error) -> &'static str {
 /// Why a save failed and what helps.
 pub fn save_error(e: &std::io::Error) -> &'static str {
     use std::io::ErrorKind;
+    if let Some(halted) = e.get_ref().and_then(|e| e.downcast_ref::<Halted>()) {
+        return halted.told;
+    }
     if in_use(e) {
         return "檔案正由其他程式使用。請關閉該程式後重試，或另存新檔。";
     }
@@ -275,6 +280,100 @@ pub fn hold_sign_out<F: Fn() -> bool + 'static>(window: &slint::Window, unsaved:
 
 #[cfg(not(windows))]
 pub fn hold_sign_out(_: &slint::Window, _: impl Fn() -> bool + 'static) {}
+
+/// Show a folder in the file manager of the system.
+pub fn show_folder(path: &std::path::Path) -> std::io::Result<()> {
+    let program = if cfg!(windows) {
+        // Never pick up a program of this name from the current folder.
+        let root = std::env::var_os("SystemRoot").ok_or(std::io::ErrorKind::NotFound)?;
+        std::path::PathBuf::from(root).join("explorer.exe")
+    } else if is_mac() {
+        "/usr/bin/open".into()
+    } else {
+        "xdg-open".into()
+    };
+    let mut child = std::process::Command::new(program).arg(path).spawn()?;
+    // Explorer hands over to the running shell and ends. Its code tells nothing.
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
+/// Year, month, day, hour, minute and second in the reader's time zone.
+#[cfg(windows)]
+#[allow(unsafe_code, reason = "Win32 time zone conversion")]
+fn local_parts(seconds: i64) -> Option<[i32; 6]> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn FileTimeToSystemTime(file: *const u64, system: *mut [u16; 8]) -> i32;
+        fn SystemTimeToTzSpecificLocalTime(
+            zone: *const u8,
+            utc: *const [u16; 8],
+            local: *mut [u16; 8],
+        ) -> i32;
+    }
+    // FILETIME counts 100 ns from 1601.
+    let ticks = u64::try_from(seconds.checked_add(11_644_473_600)?).ok()?;
+    // FILETIME wants the alignment of a u32 only, so a u64 is fine.
+    let ticks = ticks.checked_mul(10_000_000)?;
+    let (mut utc, mut local) = ([0; 8], [0; 8]);
+    // SAFETY: SYSTEMTIME is eight u16. Every pointer is a live stack value, and
+    // no zone means the current one.
+    let done = unsafe {
+        FileTimeToSystemTime(&ticks, &mut utc) != 0
+            && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) != 0
+    };
+    let [year, month, _, day, hour, minute, second, _] = local.map(i32::from);
+    done.then_some([year, month, day, hour, minute, second])
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code, reason = "POSIX time zone conversion")]
+fn local_parts(seconds: i64) -> Option<[i32; 6]> {
+    /// `struct tm` of macOS and Linux.
+    #[repr(C)]
+    struct Parts {
+        fields: [i32; 9],
+        offset: std::ffi::c_long,
+        zone: *const std::ffi::c_char,
+    }
+    unsafe extern "C" {
+        fn localtime_r(time: *const i64, parts: *mut Parts) -> *mut Parts;
+    }
+    let mut parts = Parts {
+        fields: [0; 9],
+        offset: 0,
+        zone: std::ptr::null(),
+    };
+    // SAFETY: Both pointers are live stack values. The zone is never read.
+    if unsafe { localtime_r(&seconds, &mut parts) }.is_null() {
+        return None;
+    }
+    let [second, minute, hour, day, month, year, ..] = parts.fields;
+    Some([year + 1900, month + 1, day, hour, minute, second])
+}
+
+pub fn local_time(time: std::time::SystemTime) -> String {
+    let since = time.duration_since(std::time::UNIX_EPOCH);
+    let seconds = since.ok().and_then(|s| i64::try_from(s.as_secs()).ok());
+    match seconds.and_then(local_parts) {
+        Some([year, month, day, hour, minute, second]) => {
+            format!("{year}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
+        }
+        None => "時間不明".into(),
+    }
+}
+
+#[test]
+fn local_times_differ_from_utc_by_the_zone_only() {
+    use std::time::{Duration, UNIX_EPOCH};
+    // 2026-12-29 12:34:56 UTC. No zone is further away than 14 hours.
+    let text = local_time(UNIX_EPOCH + Duration::from_secs(1_798_547_696));
+    assert!(text.starts_with("2026-12-"), "{text}");
+    assert!(text.ends_with(":56") && text.len() == 19, "{text}");
+    let [year, month, day, hour, ..] = local_parts(1_798_547_696).unwrap();
+    assert_eq!((year, month), (2026, 12));
+    assert!((-12..=14).contains(&((day - 29) * 24 + hour - 12)));
+}
 
 pub fn is_mac() -> bool {
     cfg!(target_os = "macos")

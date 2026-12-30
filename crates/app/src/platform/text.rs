@@ -10,9 +10,8 @@ use std::{
 pub struct Style {
     pub width: u32,
     pub height: u32,
+    pub left: u32,
     pub top: u32,
-    /// Physical pixels at the top left uncovered for the read-error banner.
-    pub cover: u32,
     pub scale: f32,
     pub cell: f32,
     pub control: f32,
@@ -22,6 +21,8 @@ pub struct Style {
     pub gutter: u32,
     pub select: u32,
     pub mark: u32,
+    /// Bookmarks.
+    pub teal: u32,
     pub visible: bool,
 }
 
@@ -205,6 +206,7 @@ mod surface {
     const TEXT_LEFT: f32 = 96.;
     const GUTTER: f32 = 84.;
     const NUMBER_RIGHT: f32 = 74.;
+    const DOT: f32 = 4.;
 
     /// Wait for a job, or return false once the painter is dropped. A parked
     /// core takes milliseconds to wake while scrolling, so stay awake for two
@@ -534,11 +536,11 @@ mod surface {
                 }
                 swap.Present(0, DXGI_PRESENT(0)).ok()?;
                 if place {
-                    self.root.SetOffsetX2(0.)?;
+                    self.root.SetOffsetX2(style.left as f32)?;
                     self.root.SetOffsetY2(style.top as f32)?;
                     self.root.SetClip2(&D2D_RECT_F {
                         left: 0.,
-                        top: style.cover as f32,
+                        top: 0.,
                         right: style.width as f32,
                         bottom: style.height as f32,
                     })?;
@@ -566,7 +568,7 @@ mod surface {
                 (old.width, old.height, old.scale) != (style.width, style.height, style.scale);
             let look = |s: &Style| {
                 (
-                    s.ink, s.paper, s.gutter, s.cell, s.control, s.select, s.mark,
+                    s.ink, s.paper, s.gutter, s.cell, s.control, s.select, s.mark, s.teal,
                 )
             };
             if resized || look(&old) != look(style) {
@@ -690,6 +692,7 @@ mod surface {
                 let (ink, faint) = (brush(style.ink, 1.)?, brush(style.ink, 0.7)?);
                 let (paper, gutter) = (brush(style.paper, 1.)?, brush(style.gutter, 1.)?);
                 let (select, mark) = (brush(style.select, 1.)?, brush(style.mark, 1.)?);
+                let teal = brush(style.teal, 1.)?;
                 let area = |left, right, slot: usize| D2D_RECT_F {
                     left,
                     right,
@@ -713,6 +716,15 @@ mod surface {
                         bar.top += top;
                         d2d.FillRectangle(&bar, brush);
                     };
+                    if look.marked {
+                        let mut dot = D2D1_ELLIPSE {
+                            radiusX: DOT,
+                            radiusY: DOT,
+                            ..Default::default()
+                        };
+                        (dot.point.X, dot.point.Y) = (2. + DOT, (slot as f32 + 0.5) * row);
+                        d2d.FillEllipse(&dot, &teal);
+                    }
                     if look.changed {
                         bar(GUTTER - 5., GUTTER - 1., 0., row, &mark);
                     }
@@ -833,46 +845,46 @@ mod surface {
 
     #[test]
     fn a_wait_after_a_page_lets_the_ui_thread_run() {
-        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadAffinityMask};
+        use windows::Win32::{
+            Foundation::FILETIME,
+            System::Threading::{GetCurrentThread, GetThreadTimes, SetThreadAffinityMask},
+        };
         // Both threads share a processor, as they can while the others are parked.
         fn share() {
             // SAFETY: The pseudo handle always means the calling thread.
             assert_ne!(unsafe { SetThreadAffinityMask(GetCurrentThread(), 1) }, 0);
         }
-        let lost = || {
-            let (page, pages) = mpsc::channel();
-            let (wake, rx) = mpsc::channel();
-            let text = std::thread::spawn(move || {
-                share();
-                next(&rx, pages.recv().ok(), || idle(&None))
-            });
-            std::thread::sleep(Duration::from_millis(5));
-            // Overlap for several time slices, so that both threads get a turn.
-            // They last up to 0.2 s on a server, which also runs these tests.
-            // Without a yield, the wait takes a third of the time or more.
-            let start = Instant::now();
-            let overlap = Duration::from_millis(600);
-            page.send(start + overlap).unwrap();
-            let (mut last, mut lost) = (start, Duration::ZERO);
-            while last - start < overlap {
-                let now = Instant::now();
-                if now - last > Duration::from_micros(20) {
-                    lost += now - last;
-                }
-                last = now;
-            }
-            drop(wake);
-            assert!(!text.join().unwrap());
-            lost.as_secs_f64() / (last - start).as_secs_f64()
-        };
-        std::thread::spawn(move || {
+        // What this thread itself used, whatever other programs do meanwhile.
+        fn used() -> u64 {
+            let mut t = [FILETIME::default(); 4];
+            let [born, gone, kernel, user] = &mut t;
+            // SAFETY: Every pointer is a live stack slot.
+            unsafe { GetThreadTimes(GetCurrentThread(), born, gone, kernel, user) }.unwrap();
+            let [_, _, kernel, user] =
+                t.map(|t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime));
+            kernel + user
+        }
+        let (page, pages) = mpsc::channel();
+        let (wake, rx) = mpsc::channel();
+        let text = std::thread::spawn(move || {
             share();
-            // Other programs can interrupt one attempt, hardly all of them.
-            let lost = [lost(), lost(), lost()];
-            assert!(lost.iter().any(|share| *share < 0.2), "{lost:?}");
-        })
-        .join()
-        .unwrap();
+            assert!(!next(&rx, pages.recv().ok(), || idle(&None)));
+            used()
+        });
+        let ui = std::thread::spawn(move || {
+            share();
+            std::thread::sleep(Duration::from_millis(5));
+            // Overlap for many time slices, so that both threads get a turn. They
+            // last up to 0.2 s on a server, which also runs these tests.
+            let (end, before) = (Instant::now() + Duration::from_millis(1800), used());
+            page.send(end).unwrap();
+            while Instant::now() < end {}
+            drop(wake);
+            used() - before
+        });
+        let (ui, text) = (ui.join().unwrap(), text.join().unwrap());
+        // Without a yield, the wait takes a third of the time or more.
+        assert!(text * 4 < ui, "wait {text}, ui {ui}");
     }
 
     #[test]

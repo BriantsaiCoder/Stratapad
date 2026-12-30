@@ -2,12 +2,27 @@ use memmap2::Mmap;
 mod publish;
 mod replace;
 pub use publish::publish_fixture_dir;
-pub(crate) use replace::{DENIES_WRITING, draft, examine, hold, replace, settle};
+pub(crate) use replace::{DENIES_WRITING, NOTHING, draft, examine, hold, replace, settle};
 use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
+
+/// One name for each file as far as the system tells names apart. It ignores
+/// the letter case and has two ways to write an absolute path.
+pub fn fold(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if !cfg!(windows) {
+        return text.into_owned();
+    }
+    let text = match (text.strip_prefix(r"\\?\UNC\"), text.strip_prefix(r"\\?\")) {
+        (Some(share), _) => format!(r"\\{share}"),
+        (_, Some(local)) => local.into(),
+        _ => text.into_owned(),
+    };
+    text.to_lowercase()
+}
 
 const SAMPLE: usize = 64 * 1024;
 const ROW_BYTES: usize = 1024;
@@ -349,6 +364,18 @@ fn view(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_ways_to_write_an_absolute_path_are_one_name() {
+        if cfg!(windows) {
+            for path in [r"\\?\UNC\Srv\A", r"\\SRV\a"] {
+                assert_eq!(fold(Path::new(path)), r"\\srv\a");
+            }
+            assert_eq!(fold(Path::new(r"\\?\C:\A")), r"c:\a");
+        } else {
+            assert_eq!(fold(Path::new("/A/b")), "/A/b");
+        }
+    }
 
     #[test]
     fn conflicting_lock_reports_would_block_and_allows_retry() {

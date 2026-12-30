@@ -3,7 +3,7 @@
 
 #[allow(unsafe_code)]
 mod file_source;
-pub use file_source::{Fixture, FixtureError, FixtureSource, publish_fixture_dir};
+pub use file_source::{Fixture, FixtureError, FixtureSource, fold, publish_fixture_dir};
 
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
