@@ -178,7 +178,13 @@ slint::slint! {
         callback restore-version(int);
         callback original-found();
         in-out property <bool> privacy;
-        changed privacy => { root.refusal = ""; root.focus-document(); }
+        changed privacy => {
+            root.refusal = "";
+            root.focus-document();
+            if (root.privacy) { root.read-settings(); }
+        }
+        callback read-settings();
+        callback settings-read(bool, bool, [string]);
         // Why the last rule was not taken.
         property <string> refusal;
         in property <string> settings-folder;
@@ -290,6 +296,8 @@ slint::slint! {
         out property <bool> digits: entry.has-focus;
         out property <bool> writing: proxy.has-focus;
         private property <bool> free: !root.composing && !root.covered;
+        // The saved settings would replace what is changed before they are there.
+        out property <bool> adjustable: root.free && !root.starting;
         // These shortcuts belong to the line number field while it is in use.
         private property <bool> text-keys: root.ready && root.free && !root.digits;
         callback bypass-ime();
@@ -368,7 +376,7 @@ slint::slint! {
             }
             Menu {
                 title: "設定";
-                MenuItem { enabled: root.free; title: "資料與隱私…"; activated => { root.privacy = true; } }
+                MenuItem { enabled: root.adjustable; title: "資料與隱私…"; activated => { root.privacy = true; } }
             }
             Menu {
                 title: "說明";

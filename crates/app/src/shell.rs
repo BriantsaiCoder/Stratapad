@@ -92,6 +92,8 @@ enum Note {
     Session,
     /// A change, and the settings that this window had before.
     Settings(Change, Settings),
+    /// Tell the window what is saved.
+    Look,
     Flush(mpsc::Sender<()>),
 }
 
@@ -118,6 +120,8 @@ struct State {
     closed: Vec<Entry>,
     recent: Vec<PathBuf>,
     settings: Settings,
+    /// Whether the page for the settings waits for the saved ones.
+    looking: bool,
     store: Option<Store>,
     notes: Option<mpsc::Sender<Note>>,
     /// Only the newest one counts, however long the disk takes.
@@ -265,11 +269,12 @@ fn read(store: Store) -> Loaded {
 }
 
 const STUCK: &str = "設定檔無法讀取，所以這次的變更沒有儲存，也暫停保留舊版。請確認 settings.json 的權限，再變更一次。";
+const UNSAVED: &str = "無法寫入設定的資料夾，所以這次的變更沒有儲存。閱讀和編輯不受影響。";
 const FORGETS: &str = "這個視窗的分頁、書籤和最近開啟清單不會保留。";
 
 fn unwritable(e: &io::Error) -> String {
     format!(
-        "無法寫入資料位置，開啟的檔案、書籤和設定不會保留。閱讀和編輯不受影響。{}",
+        "無法寫入資料位置，開啟的檔案、書籤和最近開啟清單不會保留，也可能無法保留舊版。閱讀和編輯不受影響。{}",
         platform::save_error(e)
     )
 }
@@ -291,7 +296,7 @@ fn keeper(
         // Changes that are not on disk yet, because an earlier save failed.
         let mut changes: Vec<Change> = Vec::new();
         for note in rx {
-            let result = match note {
+            match note {
                 Note::Session => {
                     let session = newest.lock().expect("session slot").take();
                     if session.is_none() || session == last {
@@ -299,29 +304,36 @@ fn keeper(
                     }
                     let result = store.save_session(session.as_ref().expect("checked"));
                     last = session.filter(|_| result.is_ok());
-                    result
+                    if let Err(e) = result
+                        && !std::mem::replace(&mut told, true)
+                    {
+                        tell(unwritable(&e));
+                    }
                 }
                 Note::Settings(change, before) => {
                     changes.push(change);
                     let all = |now: &mut Settings| changes.iter().for_each(|change| change(now));
-                    let result = store.change_settings(before, all);
-                    if result.is_ok() {
-                        changes.clear();
-                    } else if store.settings_stuck() {
-                        tell(STUCK.into());
+                    match store.change_settings(before, all) {
+                        Ok(()) => changes.clear(),
+                        Err(_) if store.settings_stuck() => tell(STUCK.into()),
+                        Err(e) => tell(format!("{UNSAVED}{}", platform::save_error(&e))),
+                    }
+                }
+                Note::Look => {
+                    let (mut now, error) = store.settings();
+                    if error.is_some() {
                         continue;
                     }
-                    result
+                    changes.iter().for_each(|change| change(&mut now));
+                    let _ = window.upgrade_in_event_loop(move |ui| {
+                        let rules: Vec<_> = now.exclude.into_iter().map(Into::into).collect();
+                        let rules = ModelRc::new(VecModel::from(rules));
+                        ui.invoke_settings_read(now.restore, now.history, rules);
+                    });
                 }
                 Note::Flush(done) => {
                     let _ = done.send(());
-                    Ok(())
                 }
-            };
-            if let Err(e) = result
-                && !std::mem::replace(&mut told, true)
-            {
-                tell(unwritable(&e));
             }
         }
     });
@@ -1331,10 +1343,16 @@ impl Shell {
             return;
         }
         let store = self.state.borrow().store.clone();
-        let (Some(store), Some(path)) = (store, self.current()) else {
+        let path = self.current();
+        let known = Some(self.versions.lock().expect("versions").0.clone());
+        if store.is_none() || path != known {
+            // Those of another file must not stay in reach until the new ones come.
             self.versions.lock().expect("versions").1.clear();
             ui.set_picked(-1);
             ui.set_versions(ModelRc::default());
+            ui.set_versions_note(SharedString::default());
+        }
+        let (Some(store), Some(path)) = (store, path) else {
             ui.set_versions_note("文件儲存成檔案後，才會保留舊版。".into());
             return;
         };
@@ -1482,7 +1500,7 @@ impl Shell {
         let Some(ui) = self.ui() else { return };
         ui.set_starting(false);
         let Some(loaded) = loaded else {
-            self.tell("找不到帳戶的資料位置，開啟的檔案、書籤和舊版不會保留。");
+            self.tell("找不到帳戶的資料位置，開啟的檔案、書籤、最近開啟清單、設定和舊版不會保留。");
             return;
         };
         self.shelf
@@ -1579,6 +1597,28 @@ impl Shell {
         }
     }
 
+    /// Another window may have changed them.
+    pub fn read_settings(&self) {
+        let mut state = self.state.borrow_mut();
+        state.looking = true;
+        self.note(&state, Note::Look);
+    }
+
+    pub fn settings_read(&self, now: Settings) {
+        {
+            let mut state = self.state.borrow_mut();
+            if !std::mem::take(&mut state.looking) {
+                // This window has changed them since.
+                return;
+            }
+            if let Some(store) = &state.store {
+                self.shelf.set(store.clone(), now.clone());
+            }
+            state.settings = now;
+        }
+        self.show_settings();
+    }
+
     fn show_settings(&self) {
         let Some(ui) = self.ui() else { return };
         let settings = self.state.borrow().settings.clone();
@@ -1592,6 +1632,7 @@ impl Shell {
         {
             let mut state = self.state.borrow_mut();
             let before = state.settings.clone();
+            state.looking = false;
             change(&mut state.settings);
             let settings = state.settings.clone();
             if let Some(store) = &state.store {

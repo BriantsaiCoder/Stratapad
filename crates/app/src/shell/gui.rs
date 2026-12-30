@@ -163,6 +163,77 @@ fn what_goes_wrong_in_the_settings_is_told_there(desk: &Desk) {
     assert!(desk.told().contains("settings.json"), "{}", desk.told());
 }
 
+fn a_blocked_folder_is_blamed_only_for_what_it_holds(desk: &Desk) {
+    // The settings are fine, but nothing else can be kept.
+    fs::write(desk.dir.join("blocked"), "in the way").unwrap();
+    let other = Desk::new(desk.events, &desk.dir, "blocked");
+    let told = other.told();
+    for part in ["開啟的檔案", "書籤", "最近開啟", "舊版"] {
+        assert!(told.contains(part), "{told}");
+    }
+    assert!(!told.contains("設定"), "{told}");
+    assert_eq!(other.shell.exclude("*.sql"), "");
+    other.shell.flush();
+    let store = other.shell.state.borrow().store.clone().unwrap();
+    assert_eq!(store.settings().0.exclude, ["*.sql"]);
+    // The other way round only the settings are lost, every time.
+    fs::remove_dir_all(&store.config).unwrap();
+    fs::write(&store.config, "in the way").unwrap();
+    for rule in ["*.one", "*.two"] {
+        desk.ui.set_read_error(SharedString::default());
+        assert_eq!(desk.shell.exclude(rule), "");
+        desk.until(|desk| desk.told().contains("設定"));
+        let told = desk.told();
+        assert!(!told.contains("書籤") && !told.contains("舊版"), "{told}");
+    }
+}
+
+fn settings_wait_until_the_saved_ones_are_there(desk: &Desk) {
+    desk.ui.set_starting(true);
+    assert!(!desk.ui.get_adjustable());
+    desk.ui.set_starting(false);
+    assert!(desk.ui.get_adjustable());
+}
+
+fn versions_of_another_file_are_out_of_reach(desk: &Desk) {
+    let id = desk.open("a.txt");
+    desk.edit(id);
+    desk.shell.save();
+    desk.until(|desk| !desk.ui.get_saving() && !desk.dirty(id));
+    let other = desk.open("b.txt");
+    desk.shell.select(id);
+    desk.ui.set_panel(HISTORY);
+    desk.shell.panel_changed();
+    desk.until(|desk| desk.ui.get_versions().row_count() == 1);
+    // The next list may take long, and until then there is nothing to restore.
+    desk.shell.select(other);
+    assert_eq!(desk.ui.get_versions().row_count(), 0);
+    assert!(desk.shell.version(0).is_none());
+    desk.until(|desk| desk.ui.get_versions_note().contains("還沒有舊版"));
+}
+
+fn settings_show_what_the_other_window_changed(desk: &Desk) {
+    let second = Desk::new(desk.events, &desk.dir, "data");
+    desk.shell.change(|now| now.history = false);
+    assert_eq!(desk.shell.exclude("*.one"), "");
+    desk.shell.flush();
+    assert!(second.ui.get_history());
+    second.ui.set_privacy(true);
+    second.until(|desk| !desk.ui.get_history());
+    assert_eq!(second.ui.get_exclude().row_count(), 1);
+    // The rows on the page are the ones that a button takes away.
+    second.shell.include(0);
+    second.shell.flush();
+    let store = desk.shell.state.borrow().store.clone().unwrap();
+    assert!(store.settings().0.exclude.is_empty());
+    // What was changed meanwhile is not taken back by an earlier look.
+    second.shell.read_settings();
+    second.shell.change(|now| now.history = true);
+    second.shell.flush();
+    second.rest();
+    assert!(second.ui.get_history() && store.settings().0.history);
+}
+
 const SAVE: usize = 0;
 const DISCARD: usize = 1;
 
@@ -171,7 +242,7 @@ const DISCARD: usize = 1;
 fn windows() {
     let (tx, events) = mpsc::channel();
     slint::platform::set_platform(Box::new(Screen(tx))).unwrap();
-    let scenes: [(&str, Scene); 30] = [
+    let scenes: [(&str, Scene); 34] = [
         ("messages stay", messages_stay_until_the_reader_goes_on),
         ("undo", undoing_everything_is_no_unsaved_change),
         ("quit", quitting_asks_about_what_was_typed_meanwhile),
@@ -214,6 +285,10 @@ fn windows() {
         ("again", opening_a_file_again_reads_it_again),
         ("written over", restoring_keeps_a_text_that_was_written_over),
         ("settings", what_goes_wrong_in_the_settings_is_told_there),
+        ("no data", a_blocked_folder_is_blamed_only_for_what_it_holds),
+        ("early", settings_wait_until_the_saved_ones_are_there),
+        ("other file", versions_of_another_file_are_out_of_reach),
+        ("other window", settings_show_what_the_other_window_changed),
     ];
     let mut failed = Vec::new();
     for (name, scene) in scenes {
