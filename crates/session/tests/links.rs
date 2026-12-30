@@ -31,3 +31,17 @@ fn a_rule_holds_whichever_way_leads_to_the_file() {
         assert_eq!(kept, Kept::Excluded, "{rule:?}");
     }
 }
+
+#[test]
+fn a_link_that_leads_nowhere_is_not_said_to_have_no_versions() {
+    let dir = tempfile::tempdir().unwrap();
+    let history = History::new(dir.path().join("history"));
+    let (real, other) = (dir.path().join("real"), dir.path().join("link"));
+    fs::create_dir(&real).unwrap();
+    link(&other, &real);
+    fs::remove_dir(&real).unwrap();
+    for path in [other.join("a.txt"), other] {
+        let error = history.versions(&path).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{path:?}");
+    }
+}

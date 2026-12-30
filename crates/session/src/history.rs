@@ -186,10 +186,11 @@ fn millis(time: SystemTime) -> u64 {
 }
 
 /// One name for a file, whichever way leads to it. The file can be gone, but not
-/// its folder.
+/// its folder or what a link leads to.
 fn real(path: &Path) -> Option<PathBuf> {
     let parent = || Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?));
-    path.canonicalize().ok().or_else(parent)
+    let found = path.canonicalize().ok();
+    found.or_else(|| (!path.is_symlink()).then(parent)?)
 }
 
 fn whole(path: &Path) -> PathBuf {

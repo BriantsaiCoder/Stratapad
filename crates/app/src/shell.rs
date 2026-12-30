@@ -264,6 +264,7 @@ fn read(store: Store) -> Loaded {
     }
 }
 
+const STUCK: &str = "設定檔無法讀取，所以這次的變更沒有儲存，也暫停保留舊版。請確認 settings.json 的權限，再變更一次。";
 const FORGETS: &str = "這個視窗的分頁、書籤和最近開啟清單不會保留。";
 
 fn unwritable(e: &io::Error) -> String {
@@ -283,6 +284,9 @@ fn keeper(
     let (notes, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let _lock = lock;
+        let tell = |why: String| {
+            let _ = window.upgrade_in_event_loop(move |ui| ui.invoke_trouble(why.into()));
+        };
         let (mut last, mut told) = (None, false);
         // Changes that are not on disk yet, because an earlier save failed.
         let mut changes: Vec<Change> = Vec::new();
@@ -303,6 +307,9 @@ fn keeper(
                     let result = store.change_settings(before, all);
                     if result.is_ok() {
                         changes.clear();
+                    } else if store.settings_stuck() {
+                        tell(STUCK.into());
+                        continue;
                     }
                     result
                 }
@@ -314,8 +321,7 @@ fn keeper(
             if let Err(e) = result
                 && !std::mem::replace(&mut told, true)
             {
-                let why = unwritable(&e);
-                let _ = window.upgrade_in_event_loop(move |ui| ui.invoke_trouble(why.into()));
+                tell(unwritable(&e));
             }
         }
     });

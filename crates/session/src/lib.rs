@@ -143,12 +143,17 @@ impl Store {
         lock.lock()?;
         let (saved, error) = self.settings();
         let mut settings = match error {
-            Some(e) if self.config.join("settings.json").exists() => return Err(e),
+            Some(e) if self.settings_stuck() => return Err(e),
             Some(_) => before,
             None => saved,
         };
         change(&mut settings);
         self.save_settings(&settings)
+    }
+
+    /// Whether there are settings that can neither be used nor set aside.
+    pub fn settings_stuck(&self) -> bool {
+        self.settings().1.is_some() && self.config.join("settings.json").exists()
     }
 
     pub fn save_session(&self, session: &Session) -> io::Result<()> {

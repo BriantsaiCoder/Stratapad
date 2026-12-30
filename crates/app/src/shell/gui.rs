@@ -153,6 +153,14 @@ fn what_goes_wrong_in_the_settings_is_told_there(desk: &Desk) {
     desk.rest();
     let after = window.take_snapshot().unwrap();
     assert!(before.as_bytes() != after.as_bytes());
+    // Damaged settings that cannot be set aside are not replaced, and it is not
+    // the folder that is to blame.
+    let config = desk.dir.join("config");
+    fs::create_dir_all(config.join("settings.bad/in the way")).unwrap();
+    fs::write(config.join("settings.json"), "{\"excl").unwrap();
+    desk.shell.change(|now| now.restore = false);
+    desk.until(|desk| desk.told().contains("沒有儲存"));
+    assert!(desk.told().contains("settings.json"), "{}", desk.told());
 }
 
 const SAVE: usize = 0;
