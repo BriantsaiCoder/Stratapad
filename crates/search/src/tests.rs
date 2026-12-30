@@ -1,0 +1,223 @@
+use super::*;
+use proptest::prelude::*;
+use std::path::Path;
+use stratapad_core::{Buffer, Edit, FileSource};
+
+const NEVER: AtomicBool = AtomicBool::new(false);
+
+fn open(text: &[u8], label: &str, check: impl FnOnce(&mut Buffer)) {
+    use std::sync::atomic::AtomicU32;
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let nth = NEXT.fetch_add(1, Ordering::Relaxed);
+    let name = format!("stratapad-search-{}-{nth}.txt", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    std::fs::write(&path, text).unwrap();
+    let read = |path: &Path| {
+        let source = FileSource::open_as(path, label).unwrap();
+        loop {
+            // Other tests may use every index slot.
+            if let Ok(job) = source.start_index() {
+                return Buffer::new(job.finish(&source).unwrap()).unwrap();
+            }
+            std::thread::yield_now();
+        }
+    };
+    check(&mut read(&path));
+    std::fs::remove_file(path).unwrap();
+}
+
+fn query(text: &str, options: Options) -> Query {
+    Query::new(text, options).unwrap()
+}
+
+fn search(query: &Query, buffer: &Buffer) -> Matches {
+    let found = Mutex::default();
+    query.search(&buffer.now(), &NEVER, &found, |_| {}).unwrap();
+    found.into_inner().unwrap()
+}
+
+fn all(found: &Matches) -> Vec<Range<u64>> {
+    (0..found.rows()).flat_map(|row| found.row(row)).collect()
+}
+
+const PLAIN: Options = Options {
+    case: true,
+    word: false,
+    regex: false,
+};
+const REGEX: Options = Options {
+    regex: true,
+    ..PLAIN
+};
+
+#[test]
+fn options_decide_what_matches() {
+    let text = "Err error 錯誤 (err) err_1\r\nerr\rERR";
+    let find = |text: &str, wanted: &str, options| {
+        let mut found = Vec::new();
+        open(text.as_bytes(), "utf-8", |buffer| {
+            found = all(&search(&query(wanted, options), buffer));
+        });
+        found
+    };
+    let starts = |wanted, options| -> Vec<u64> {
+        let found = find(text, wanted, options);
+        found.iter().map(|m| m.start).collect()
+    };
+    assert_eq!(starts("err", PLAIN), [4, 18, 23, 30]);
+    let any = Options::default();
+    assert_eq!(starts("err", any), [0, 4, 18, 23, 30, 34]);
+    let word = Options { word: true, ..any };
+    assert_eq!(starts("err", word), [0, 18, 30, 34]);
+    assert_eq!(starts("(err)", word), [17]);
+    // A lone CR ends a line as well.
+    let regex = Options { regex: true, ..any };
+    assert_eq!(starts("^err$", regex), [30, 34]);
+    assert_eq!(starts(".誤|rr\\w+1", regex), [10, 24]);
+    // Nothing goes beyond a line, not even what could take its ending.
+    assert_eq!(find("a\r\n b", "[^x]+", REGEX), [0..1, 3..5]);
+    // Empty matches are at every place where a caret can be.
+    assert_eq!(find("中a\r\n", "x*", REGEX), [0..0, 3..3, 4..4, 6..6]);
+}
+
+#[test]
+fn a_query_that_cannot_work_says_why() {
+    let error = |text: &str, options| Query::new(text, options).err();
+    assert_eq!(error("a\nb", PLAIN), Some(QueryError::LineEnding));
+    assert_eq!(error("a\\nb", REGEX), Some(QueryError::LineEnding));
+    assert_eq!(error("\\Aa", REGEX), Some(QueryError::WholeText));
+    assert!(matches!(error("(a", REGEX), Some(QueryError::Syntax(_))));
+    assert_eq!(error("(a", PLAIN), None);
+    let groups = query("(?<name>a)(b)", REGEX);
+    let error = |text: &str| groups.template(text).err();
+    assert_eq!(error("$name ${2}x $$3 $"), None);
+    assert_eq!(error("$2x"), Some(QueryError::NoGroup("2x".into())));
+    assert_eq!(error("$3"), Some(QueryError::NoGroup("3".into())));
+    assert_eq!(error("a\nb"), Some(QueryError::LineEnding));
+    assert_eq!(query("a", PLAIN).template("$9").err(), None);
+}
+
+#[test]
+fn rows_show_each_line_once_unless_it_is_long() {
+    let far = format!("x x\nx{}x x\n", " ".repeat(300));
+    open(far.as_bytes(), "utf-8", |buffer| {
+        let found = search(&query("x", PLAIN), buffer);
+        let rows: Vec<_> = (0..found.rows()).map(|row| found.row(row).len()).collect();
+        assert_eq!(rows, [2, 1, 2]);
+        assert_eq!(
+            [0, 1, 2, 3, 4].map(|nth| found.row_of(nth)),
+            [0, 0, 1, 2, 2]
+        );
+    });
+    // A line that is read in parts is still one line.
+    let long = format!("{}xx{}", "a".repeat((1 << 20) + 100), "b".repeat(3 << 20));
+    open(long.as_bytes(), "utf-8", |buffer| {
+        let found = search(&query("a?x", REGEX), buffer);
+        assert_eq!((found.total(), found.rows()), (2, 1));
+    });
+}
+
+#[test]
+fn a_neighbour_is_found_in_the_list_and_without_it() {
+    open("x1 x2\nx3 中x4".as_bytes(), "utf-8", |buffer| {
+        let query = query("x", PLAIN);
+        let found = search(&query, buffer);
+        for at in 0..=buffer.len() {
+            let now = buffer.now();
+            let seek = |forward| query.seek(&now, at, forward, &NEVER).unwrap();
+            assert_eq!(seek(true), found.after(at), "after {at}");
+            assert_eq!(seek(false), found.before(at), "before {at}");
+        }
+        assert_eq!(found.nth(&(6..7)), Some(2));
+        assert_eq!(found.nth(&(6..8)), None);
+        assert_eq!(found.last(), found.before(99));
+    });
+}
+
+#[test]
+fn an_edit_moves_the_matches_that_it_does_not_touch() {
+    open(b"ab ab ab\nab", "utf-8", |buffer| {
+        let mut found = search(&query("ab", PLAIN), buffer);
+        found.shift(&(4..4), 3);
+        assert_eq!(all(&found), [0..2, 9..11, 12..14]);
+        assert_eq!((found.total(), found.rows()), (3, 2));
+        found.shift(&(9..13), 0);
+        assert_eq!((all(&found), found.rows()), (vec![0..2], 1));
+        assert_eq!(found.last().unwrap().start, 0);
+        found.shift(&(0..20), 1);
+        assert_eq!((found.total(), found.rows(), found.last()), (0, 0, None));
+    });
+}
+
+#[test]
+fn groups_fill_the_new_text() {
+    open("2026-12-31 中-文\r\n1-2-3".as_bytes(), "utf-8", |buffer| {
+        let query = query(r"(\w+)-(?<b>\w+)", REGEX);
+        let new = query.template("${b}/$1$$").unwrap();
+        let text = "x 中-文";
+        assert_eq!(query.expand(text, 2..9, &new).unwrap(), "文/中$");
+        assert_eq!(query.expand(text, 2..5, &new), None);
+        let progress = AtomicU64::new(0);
+        let (all, count) = query
+            .replace(&buffer.now(), &new, &NEVER, &progress)
+            .unwrap();
+        buffer.replace(all, 0..0, 0).unwrap();
+        let text = buffer.text(0..buffer.len(), &NEVER).unwrap();
+        assert_eq!((count, text.as_str()), (3, "12/2026$-31 文/中$\r\n2/1$-3"));
+    });
+}
+
+#[test]
+fn a_group_with_damaged_text_replaces_nothing() {
+    open(b"ok\na\xffb", "utf-8", |buffer| {
+        let query = query(r"a(?-u:(.))", REGEX);
+        let new = query.template("$1").unwrap();
+        let progress = AtomicU64::new(0);
+        let failed = query.replace(&buffer.now(), &new, &NEVER, &progress);
+        assert!(matches!(failed.err(), Some(ReplaceError::Damaged(3))));
+    });
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(if cfg!(windows) { 64 } else { 256 }))]
+
+    /// Whatever the encoding and the edits, the matches are those that a plain
+    /// search of each line finds.
+    #[test]
+    fn matches_are_those_of_the_lines(
+        text in "[abé中\r\n ]{0,50}",
+        typed in "[ab中\r\n]{0,5}",
+        encoding in prop::sample::select(vec!["utf-8", "utf-16le", "gb18030"]),
+        pattern in prop::sample::select(vec!["a", "a|中b*", "^", "$", "\\bb", "é?", "[^a]+$"]),
+    ) {
+        let data = match encoding {
+            "utf-8" => text.clone().into_bytes(),
+            "utf-16le" => text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+            _ => {
+                let mut data = Vec::new();
+                for c in text.chars() {
+                    match c {
+                        '中' => data.extend(b"\xd6\xd0"),
+                        'é' => data.extend(b"\xa8\xa6"),
+                        c => data.push(c as u8),
+                    }
+                }
+                data
+            }
+        };
+        open(&data, encoding, |buffer| {
+            let middle = buffer.row(buffer.lines().div_ceil(2)).unwrap().end;
+            buffer.edit(middle..middle, &typed, Edit::Other, 0..0).unwrap();
+            let query = query(pattern, REGEX);
+            let found = search(&query, buffer);
+            let mut want = Vec::new();
+            for line in 1..=buffer.lines() {
+                let row = buffer.row(line).unwrap();
+                let part = buffer.excerpt(row, 0..usize::MAX).unwrap();
+                let found = query.find(part.text());
+                want.extend(found.iter().map(|m| part.offset(m.start)..part.offset(m.end)));
+            }
+            assert_eq!(all(&found), want, "{pattern} in {text:?} with {typed:?}");
+        });
+    }
+}

@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 
 /// What one edit did to the lines, and to the marks on the lines it touched.
 /// Undo needs both, because a removed line takes its mark along.
-pub(super) struct Move {
+pub(in crate::document) struct Move {
     /// The line of the edit, and whether text before the edit stays on it.
     pub line: u64,
     pub head: bool,

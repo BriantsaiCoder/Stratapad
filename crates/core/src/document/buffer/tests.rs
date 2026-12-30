@@ -309,11 +309,12 @@ fn typing_is_undone_by_words_and_erasing_as_a_whole() {
             enter(&mut buffer, at, c.encode_utf8(&mut [0; 4]));
         }
         assert_eq!(all(&buffer), "one 中文 abtwo");
-        assert_eq!(buffer.undo(), Some(11..11));
+        assert_eq!(buffer.undo().map(|u| u.0), Some(11..11));
         assert_eq!(all(&buffer), "one 中文 two");
-        assert_eq!(buffer.undo(), Some(4..4));
+        assert_eq!(buffer.undo().map(|u| u.0), Some(4..4));
         assert!(!buffer.dirty() && buffer.undo().is_none());
-        assert_eq!((buffer.redo(), buffer.redo()), (Some(11), Some(13)));
+        let mut redo = || buffer.redo().map(|r| r.0);
+        assert_eq!((redo(), redo()), (Some(11), Some(13)));
         // Erase backwards through typed text into the file.
         for at in (2..13).rev() {
             if [5, 6, 8, 9].contains(&at) {
@@ -323,7 +324,7 @@ fn typing_is_undone_by_words_and_erasing_as_a_whole() {
             buffer.edit(at..end, "", Edit::Erase, end..end).unwrap();
         }
         assert_eq!(all(&buffer), "ontwo");
-        assert_eq!(buffer.undo(), Some(13..13));
+        assert_eq!(buffer.undo().map(|u| u.0), Some(13..13));
         assert_eq!(all(&buffer), "one 中文 abtwo");
         // A save or a moved caret ends the group.
         buffer.redo();

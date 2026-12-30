@@ -2,6 +2,7 @@ mod bench;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use stratapad_search::Options;
 
 const WORDS: [&str; 11] = [
     "INFO",
@@ -142,12 +143,27 @@ fn main() -> io::Result<()> {
             bench::save(path, io::stdout().lock())
         };
     }
+    if let [cmd, path, text, flags @ ..] = args.as_slice()
+        && cmd == "bench-search"
+        && let Some(text) = text.to_str()
+        && flags
+            .iter()
+            .all(|s| s == "--case" || s == "--word" || s == "--regex")
+    {
+        let on = |name: &str| flags.iter().any(|s| s == name);
+        let options = Options {
+            case: on("--case"),
+            word: on("--word"),
+            regex: on("--regex"),
+        };
+        return bench::search(Path::new(path), text, options, io::stdout().lock());
+    }
     if args.first().is_none_or(|s| s != "gen-testdata")
         || args.iter().skip(1).any(|s| s != "--ci" && s != "--crlf")
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "cargo xtask gen-testdata [--ci] [--crlf] | cargo xtask bench-open <path> | cargo xtask bench-save <path>",
+            "cargo xtask gen-testdata [--ci] [--crlf] | cargo xtask bench-open <path> | cargo xtask bench-save <path> | cargo xtask bench-search <path> <text> [--case] [--word] [--regex]",
         ));
     }
     let ci = args.iter().any(|s| s == "--ci");

@@ -1,6 +1,12 @@
 use super::file_error;
-use std::{io, path::Path, time::Instant};
-use stratapad_core::{Buffer, Edit, Expected, FileSource};
+use std::{
+    io,
+    path::Path,
+    sync::{Mutex, atomic::AtomicBool},
+    time::Instant,
+};
+use stratapad_core::{Buffer, Edit, Expected, FileSource, Snapshot};
+use stratapad_search::{Matches, Options, Query};
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -80,6 +86,48 @@ pub fn run(path: &Path, mut out: impl io::Write) -> io::Result<()> {
     ).map_err(|e|file_error("write benchmark report for",path,e))
 }
 
+/// Find every match and tell how much memory they keep.
+pub fn search(
+    path: &Path,
+    text: &str,
+    options: Options,
+    mut out: impl io::Write,
+) -> io::Result<()> {
+    #[cfg(not(windows))]
+    let private_bytes = || io::Result::Ok(0);
+    let doc = FileSource::open(path).map_err(|e| file_error("open", path, e))?;
+    let bad = |e| io::Error::new(io::ErrorKind::InvalidInput, e);
+    let query = Query::new(text, options).map_err(bad)?;
+    let before = private_bytes()?;
+    let (found, mut first, mut peak) = (Mutex::new(Matches::default()), None, before);
+    let start = Instant::now();
+    query
+        .search(&Snapshot::of(&doc), &AtomicBool::new(false), &found, |_| {
+            if first.is_none() && found.lock().expect("matches").total() > 0 {
+                first = Some(start.elapsed().as_secs_f64() * 1000.);
+            }
+            peak = peak.max(private_bytes().unwrap_or(0));
+        })
+        .map_err(|e| file_error("search", path, e))?;
+    let elapsed = start.elapsed().as_secs_f64() * 1000.;
+    let kept = private_bytes()?;
+    let found = found.into_inner().expect("matches");
+    let memory = if cfg!(windows) {
+        let more = |bytes: usize| bytes.saturating_sub(before);
+        format!("kept_bytes={} peak_bytes={}", more(kept), more(peak))
+    } else {
+        "kept_bytes=unavailable peak_bytes=unavailable".into()
+    };
+    let first = first.map_or("none".into(), |ms| format!("{ms:.3}"));
+    writeln!(
+        out,
+        "bytes={} matches={} rows={} first_ms={first} search_ms={elapsed:.3} {memory}",
+        doc.bytes(),
+        found.total(),
+        found.rows(),
+    )
+}
+
 /// Save a copy with a few edits next to the file, then replace that copy.
 pub fn save(path: &Path, mut out: impl io::Write) -> io::Result<()> {
     let copy = path.with_extension("bench-save");
@@ -142,6 +190,18 @@ mod tests {
         assert!(report.contains("create bytes=40 ") && report.contains("replace bytes=61 "));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn a_search_reports_costs_but_no_contents() {
+        let path = std::env::temp_dir().join(format!("stratapad-find-{}.txt", std::process::id()));
+        std::fs::write(&path, "secret one\nSecret secret\n").unwrap();
+        let mut result = Vec::new();
+        search(&path, "secret", Options::default(), &mut result).unwrap();
+        let report = String::from_utf8(result).unwrap();
+        assert!(report.contains("matches=3 rows=2 first_ms="), "{report}");
+        assert!(!report.to_lowercase().contains("secret"));
+        assert!(search(&path, "a\nb", Options::default(), io::sink()).is_err());
+        std::fs::remove_file(path).unwrap();
     }
     #[test]
     fn missing_document_identifies_preview_failure() {

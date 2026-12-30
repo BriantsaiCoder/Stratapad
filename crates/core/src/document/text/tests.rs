@@ -1,0 +1,188 @@
+use super::*;
+use crate::document::{buffer::Buffer, tests::sample};
+use proptest::{collection::vec, prelude::*, sample::Index};
+
+fn open(path: &Path, encoding: &str) -> Buffer {
+    let source = FileSource::open_as(path, encoding).unwrap();
+    let index = source.start_index().unwrap().finish(&source).unwrap();
+    Buffer::new(index).unwrap()
+}
+
+fn all(buffer: &Buffer) -> String {
+    let never = AtomicBool::new(false);
+    buffer.text(0..buffer.len(), &never).unwrap()
+}
+
+/// The text again from its chunks, and the position of every character.
+fn joined(snapshot: &Snapshot) -> (String, Vec<u64>) {
+    let (mut text, mut offsets) = (String::new(), Vec::new());
+    let never = AtomicBool::new(false);
+    let read = snapshot.read(&never, |chunk| {
+        let end = chunk.range.end.min(chunk.text.len());
+        let part = std::str::from_utf8(&chunk.text[chunk.range.start..end]).unwrap();
+        assert_eq!(
+            chunk.inside,
+            !text.is_empty() && !text.ends_with(['\r', '\n'])
+        );
+        let offset = |(i, _)| chunk.offset(chunk.range.start + i);
+        offsets.extend(part.char_indices().map(offset));
+        text.push_str(part);
+        ControlFlow::Continue(chunk.range.end)
+    });
+    read.unwrap();
+    (text, offsets)
+}
+
+#[test]
+fn long_lines_are_cut_between_characters_and_keep_their_context() {
+    let line = "中文x".repeat(BLOCK / 2);
+    let text = format!("a\r\n{line}\r{line}\nend");
+    sample(text.as_bytes(), |path| {
+        let buffer = open(path, "utf-8");
+        let (read, offsets) = joined(&buffer.now());
+        assert!(read == text);
+        assert!(
+            offsets
+                .iter()
+                .copied()
+                .eq(text.char_indices().map(|c| c.0 as u64))
+        );
+        let mut cuts = 0;
+        let never = AtomicBool::new(false);
+        let read = buffer.now().read(&never, |chunk| {
+            if chunk.inside {
+                cuts += 1;
+                assert!(chunk.range.start >= 4, "text before the cut");
+            }
+            if chunk.range.end < chunk.text.len() {
+                assert!(chunk.text.len() - chunk.range.end >= OVERLAP);
+            }
+            ControlFlow::Continue(chunk.range.end)
+        });
+        read.unwrap();
+        assert!(cuts > 2);
+    });
+}
+
+#[test]
+fn replaced_ranges_are_one_step_and_an_empty_line_can_close() {
+    sample(b"x1\rx\nx2 x\r\nx", |path| {
+        let mut buffer = open(path, "utf-8");
+        buffer.marks.extend([2, 3, 4]);
+        let spot = |start, len, text| Spot { start, len, text };
+        let spots = [spot(0, 1, 2), spot(3, 1, 0), spot(8, 1, 1), spot(11, 1, 2)];
+        let never = AtomicBool::new(false);
+        let text = "中".repeat(5).replace('中', "y");
+        let plan = |buffer: &Buffer| {
+            let now = buffer.now();
+            now.replace(&spots, text.clone(), &never, &AtomicU64::new(0))
+        };
+        let late = plan(&buffer).unwrap();
+        let new = plan(&buffer).unwrap();
+        buffer.replace(new, 1..2, 3).unwrap();
+        assert_eq!(all(&buffer), "yy1\r\nx2 y\r\nyy");
+        assert_eq!((buffer.lines(), buffer.dirty()), (3, true));
+        assert!(buffer.marks.iter().eq(&[2, 3]));
+        assert!(
+            buffer.replace(late, 0..0, 0).is_err(),
+            "made for other text"
+        );
+        let (caret, change) = buffer.undo().unwrap();
+        assert_eq!((caret, all(&buffer).as_str()), (1..2, "x1\rx\nx2 x\r\nx"));
+        assert_eq!((change.added, buffer.dirty()), (12, false));
+        assert!(buffer.marks.iter().eq(&[2, 3, 4]));
+        assert_eq!(buffer.redo().unwrap().0, 3);
+        assert_eq!(all(&buffer), "yy1\r\nx2 y\r\nyy");
+    });
+}
+
+#[test]
+fn wanted_lines_come_whole_and_with_their_number() {
+    let long = "y".repeat(3 * BLOCK);
+    let text = format!("one\r\ntwo\rthree\n{long}\n\nlast");
+    sample(text.as_bytes(), |path| {
+        let snapshot = open(path, "utf-8").now();
+        let at = |line: &str| text.find(line).unwrap() as u64;
+        let spots = [
+            at("two") + 1,
+            at("two") + 3,
+            at(&long) + 5,
+            text.len() as u64,
+        ];
+        let mut found: Vec<(u64, String)> = Vec::new();
+        let never = AtomicBool::new(false);
+        let read = snapshot.lines(spots, &never, |line, part| {
+            let part = std::str::from_utf8(part).unwrap();
+            match line {
+                0 => found.last_mut().unwrap().1.push_str(part),
+                line => found.push((line, part.into())),
+            }
+            Ok(())
+        });
+        read.unwrap();
+        assert!(found == [(2, "two".into()), (4, long.clone()), (6, "last".into())]);
+    });
+}
+
+fn word() -> impl Strategy<Value = String> {
+    "[ab中é😀\r\n ]{0,12}"
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(if cfg!(windows) { 64 } else { 256 }))]
+
+    #[test]
+    fn replacing_all_equals_plain_text(
+        text in "[ab中é\r\n ]{0,60}",
+        encoding in prop::sample::select(vec!["utf-8", "utf-16le", "utf-16be", "gb18030"]),
+        edits in vec((any::<Index>(), any::<Index>(), word()), 0..5),
+        new in prop::sample::select(vec!["", "z", "zz中"]),
+    ) {
+        let label = Encoding::for_label(encoding.as_bytes()).unwrap();
+        let data = match encoding {
+            "utf-16le" => text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+            "utf-16be" => text.encode_utf16().flat_map(u16::to_be_bytes).collect(),
+            _ => label.encode(&text).0.into_owned(),
+        };
+        sample(&data, |path| {
+            let mut buffer = open(path, encoding);
+            for (from, to, typed) in &edits {
+                let (_, mut stops) = joined(&buffer.now());
+                stops.push(buffer.len());
+                let ends = [from, to].map(|i| stops[i.index(stops.len())]);
+                let range = ends[0].min(ends[1])..ends[0].max(ends[1]);
+                buffer.edit(range, typed, crate::Edit::Other, 0..0).unwrap();
+            }
+            let (before, stops) = joined(&buffer.now());
+            assert_eq!(before, all(&buffer));
+            let stop = |i: usize| stops.get(i).copied().unwrap_or(buffer.len());
+            let hits = before.chars().enumerate().filter(|(_, c)| "a中".contains(*c));
+            let spots: Vec<_> = hits
+                .map(|(i, _)| Spot {
+                    start: stop(i),
+                    len: (stop(i + 1) - stop(i)) as u32,
+                    text: new.len() as u32,
+                })
+                .collect();
+            let never = AtomicBool::new(false);
+            let plan = buffer.now().replace(
+                &spots,
+                new.repeat(spots.len()),
+                &never,
+                &AtomicU64::new(0),
+            );
+            buffer.replace(plan.unwrap(), 0..0, 0).unwrap();
+            let after = before.replace(['a', '中'], new);
+            assert_eq!(all(&buffer), after);
+            // A buffer that reads the text anew has to agree.
+            let rows = (1..=buffer.lines()).map(|line| {
+                let row = buffer.row(line).unwrap();
+                buffer.text(row.start..row.end, &never).unwrap()
+            });
+            let ends = after.replace("\r\n", "\n").replace('\r', "\n");
+            assert!(rows.eq(ends.split('\n')), "{after:?}");
+            buffer.undo();
+            assert_eq!(all(&buffer), before);
+        });
+    }
+}

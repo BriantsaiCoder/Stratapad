@@ -8,3 +8,14 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+stratapad-core = { path = "../core" }
+grep-regex = "0.1.15"
+# The interface of grep-regex, which it does not export again.
+grep-matcher = "0.1.10"
+memchr = "2.8.4"
+thiserror = "2.0.21"
+
+[dev-dependencies]
+proptest =  { version = "1.12.0", default-features = false, features = ["std"] }
