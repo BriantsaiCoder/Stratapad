@@ -21,8 +21,17 @@ slint::slint! {
     export struct Hit { line: string, content: string, spots: [Span] }
     export struct VersionRow { when: string, size: string }
 
+    // What a button without words does, and the key for it.
+    component Tip inherits Rectangle {
+        in property <string> text;
+        background: Palette.alternate-background;
+        border-width: 1px; border-color: Palette.border; border-radius: 4px;
+        HorizontalLayout { padding: 6px; padding-left: 8px; padding-right: 8px; Text { text: root.text; color: Palette.foreground; } }
+    }
+
     component TabItem inherits Rectangle {
         in property <Tab> tab;
+        in property <string> key;
         in property <bool> active;
         in property <bool> locked;
         out property <bool> hovered: touch.has-hover || cross.has-hover;
@@ -68,6 +77,7 @@ slint::slint! {
                 Rectangle { width: 20px; height: 20px; border-radius: 4px; background: cross.has-hover ? #78899755 : transparent; }
                 Text { text: "×"; font-size: 16px; horizontal-alignment: center; vertical-alignment: center; }
                 cross := TouchArea { enabled: !root.locked; clicked => { root.close(); } }
+                Tooltip { Tip { text: "關閉分頁（" + root.key + "）"; } }
             }
         }
         if root.active: Rectangle { y: parent.height - 2px; height: 2px; background: #1a9c8f; }
@@ -101,6 +111,7 @@ slint::slint! {
     component Chip inherits Rectangle {
         in property <string> text;
         in property <string> name;
+        in property <string> key;
         in property <bool> on;
         in property <bool> toggles;
         in property <bool> enabled: true;
@@ -127,6 +138,7 @@ slint::slint! {
             }
         }
         area := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
+        if root.name != root.text: Tooltip { Tip { text: root.key == "" ? root.name : root.name + "（" + root.key + "）"; } }
     }
 
     component Rail inherits Rectangle {
@@ -582,6 +594,7 @@ slint::slint! {
                     x: i * strip.tab-width - strip.shown;
                     height: parent.height;
                     tab: tab;
+                    key: root.mac ? "⌘W" : "Ctrl+W";
                     active: i == root.active-index;
                     locked: root.composing || root.covered;
                     choose => { root.select-tab(tab.id); }
@@ -616,7 +629,7 @@ slint::slint! {
                     height: self.preferred-height;
                     HorizontalLayout {
                         spacing: 4px;
-                        Chip { text: root.replacing ? "▲" : "▼"; name: "顯示取代"; toggles: true; on: root.replacing; clicked => { root.replacing = !root.replacing; } }
+                        Chip { text: root.replacing ? "▲" : "▼"; name: "顯示取代"; key: root.mac ? "⌥⌘F" : "Ctrl+H"; toggles: true; on: root.replacing; clicked => { root.replacing = !root.replacing; } }
                         query := LineEdit {
                             enabled: bar.open;
                             placeholder-text: "搜尋文字";
@@ -628,14 +641,14 @@ slint::slint! {
                             }
                         }
                         Chip { text: "Aa"; name: "區分大小寫"; toggles: true; on: root.match-case; clicked => { root.match-case = !root.match-case; } }
-                        Chip { text: "整字"; name: "整字"; toggles: true; on: root.whole-word; clicked => { root.whole-word = !root.whole-word; } }
+                        Chip { text: "整字"; name: "只找完整的字"; toggles: true; on: root.whole-word; clicked => { root.whole-word = !root.whole-word; } }
                         Chip { text: ".*"; name: "正規表示式"; toggles: true; on: root.regex; clicked => { root.regex = !root.regex; } }
-                        Chip { text: "↑"; name: "上一筆"; enabled: query.text != ""; clicked => { root.find-next(false); } }
-                        Chip { text: "↓"; name: "下一筆"; enabled: query.text != ""; clicked => { root.find-next(true); } }
+                        Chip { text: "↑"; name: "上一筆"; key: root.mac ? "⇧⌘G" : "Shift+F3"; enabled: query.text != ""; clicked => { root.find-next(false); } }
+                        Chip { text: "↓"; name: "下一筆"; key: root.mac ? "⌘G" : "F3"; enabled: query.text != ""; clicked => { root.find-next(true); } }
                         Chip { text: "列出全部"; name: "列出全部"; toggles: true; on: root.listing; clicked => { root.listing = !root.listing; } }
                         Text { text: root.find-wrong ? "" : root.find-note; vertical-alignment: center; overflow: elide; min-width: 0px; horizontal-stretch: 1; }
                         if root.find-busy: Chip { text: "停止"; name: "停止搜尋"; clicked => { root.stop-search(); } }
-                        Chip { text: "×"; name: "關閉搜尋"; clicked => { root.close-find(); } }
+                        Chip { text: "×"; name: "關閉搜尋"; key: "Esc"; clicked => { root.close-find(); } }
                     }
                     if root.find-wrong: Text { text: root.find-note; wrap: word-wrap; font-weight: 600; }
                     HorizontalLayout {
