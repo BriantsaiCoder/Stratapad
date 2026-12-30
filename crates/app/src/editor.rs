@@ -1,7 +1,7 @@
 //! Caret, selection and the editing commands of one document.
 use crate::platform;
 use std::{io, ops::Range, path::PathBuf, sync::atomic::AtomicBool};
-use stratapad_core::{Buffer, Edit, Eol, Viewport, columns};
+use stratapad_core::{Buffer, Change, Edit, Eol, Viewport, columns};
 
 /// The clipboard gets its own copy of the text, so keep it bounded.
 const COPY_LIMIT: u64 = 64 << 20;
@@ -63,6 +63,20 @@ pub enum Command {
     Marks(Vec<u64>),
     /// Only bring the caret on screen.
     Reveal,
+    /// Select the next match, or the one before.
+    FindNext {
+        forward: bool,
+        rows: Rows,
+    },
+    /// Replace the selected match and go to the next one.
+    ReplaceNext(String, Rows),
+    ReplaceAll(String),
+    /// Go to a row in the list of matches.
+    GoMatch(usize),
+    /// Stop searching, replacing or exporting.
+    StopSearch,
+    /// Write the lines with a match to a file.
+    Export(PathBuf),
 }
 
 /// The first line on screen and the number of rows, if the lines have numbers.
@@ -88,12 +102,15 @@ impl Command {
                 | Self::Erase { .. }
                 | Self::Undo
                 | Self::Redo
+                | Self::ReplaceNext(..)
+                | Self::ReplaceAll(_)
         )
     }
     /// Whether the caret has to be on screen afterwards.
     pub fn reveals(&self) -> bool {
         let moves = matches!(self, Self::Go { .. } | Self::Point { .. });
-        self.edits() || moves || matches!(self, Self::NextMark { .. } | Self::Reveal)
+        let edits = self.edits() && !matches!(self, Self::ReplaceAll(_));
+        edits || moves || matches!(self, Self::NextMark { .. } | Self::Reveal)
     }
 }
 
@@ -103,6 +120,8 @@ pub struct Look {
     pub changed: bool,
     pub marked: bool,
     pub select: Option<(usize, usize)>,
+    /// The matches of the search.
+    pub found: Vec<(usize, usize)>,
     pub caret: Option<usize>,
     pub underline: Option<(usize, usize)>,
 }
@@ -117,10 +136,12 @@ pub struct Caret {
     from: (u64, usize),
     to: (u64, usize),
     pub at: (u64, usize),
+    /// What the last command changed.
+    pub change: Option<Change>,
 }
 
 impl Caret {
-    fn range(&self) -> Range<u64> {
+    pub fn range(&self) -> Range<u64> {
         self.anchor.min(self.head)..self.anchor.max(self.head)
     }
 
@@ -135,8 +156,22 @@ impl Caret {
     fn replace(&mut self, buffer: &mut Buffer, text: &str, kind: Edit) -> io::Result<()> {
         let range = self.range();
         let end = range.start + text.len() as u64;
-        buffer.edit(range, text, kind, self.anchor..self.head)?;
+        self.edit(buffer, range, text, kind, self.anchor..self.head)?;
         self.jump(end, false);
+        Ok(())
+    }
+
+    fn edit(
+        &mut self,
+        buffer: &mut Buffer,
+        old: Range<u64>,
+        text: &str,
+        kind: Edit,
+        caret: Range<u64>,
+    ) -> io::Result<()> {
+        buffer.edit(old.clone(), text, kind, caret)?;
+        let added = text.len() as u64;
+        self.change = (!old.is_empty() || added > 0).then_some(Change { old, added });
         Ok(())
     }
 
@@ -153,6 +188,13 @@ impl Caret {
     pub fn place(&mut self, buffer: &mut Buffer, (line, column): (u64, usize)) -> io::Result<()> {
         let at = buffer.at(line.clamp(1, buffer.lines()), column)?;
         self.jump(at, false);
+        self.settle(buffer)
+    }
+
+    pub fn select(&mut self, buffer: &mut Buffer, range: Range<u64>) -> io::Result<()> {
+        self.jump(range.start, false);
+        self.jump(range.end, true);
+        buffer.seal();
         self.settle(buffer)
     }
 
@@ -211,18 +253,20 @@ impl Caret {
                 };
                 let range = other.min(self.head)..other.max(self.head);
                 let start = range.start;
-                buffer.edit(range, "", Edit::Erase, self.head..self.head)?;
+                self.edit(buffer, range, "", Edit::Erase, self.head..self.head)?;
                 self.jump(start, false);
             }
             Command::Undo => {
-                let Some(before) = buffer.undo() else {
+                let Some((before, change)) = buffer.undo() else {
                     return Ok(None);
                 };
+                self.change = Some(change);
                 self.jump(before.start, false);
                 self.jump(before.end, true);
             }
             Command::Redo => {
-                if let Some(after) = buffer.redo() {
+                if let Some((after, change)) = buffer.redo() {
+                    self.change = Some(change);
                     self.jump(after, false);
                 }
             }
@@ -304,8 +348,9 @@ impl Caret {
     }
 
     /// Move a page as little as possible to show the caret. After a long jump
-    /// put the caret in the middle.
-    pub fn reveal(&self, view: &mut Viewport) {
+    /// put the caret in the middle. `whole` also shows where the selection
+    /// starts, if it is on one line.
+    pub fn reveal(&self, view: &mut Viewport, whole: bool) {
         let (line, column) = self.at;
         let rows = view.rows as u64;
         let last = view.top + rows - 1;
@@ -320,6 +365,9 @@ impl Caret {
             view.left = column.saturating_sub(4);
         } else if column > view.left + view.width {
             view.left = column - view.width;
+        }
+        if whole && self.from.0 == line && self.from.1 < view.left {
+            view.left = self.from.1.saturating_sub(4);
         }
     }
 
@@ -407,6 +455,7 @@ pub fn compose(
         changed: look.changed,
         marked: look.marked,
         select: None,
+        found: Vec::new(),
         caret: Some(start + columns(&preedit[..head])),
         underline: Some((start, start + columns(preedit))),
     };
@@ -552,7 +601,7 @@ mod tests {
                 rows: 10,
                 width: 20,
             };
-            caret.reveal(&mut view);
+            caret.reveal(&mut view, false);
             (view.top, view.left)
         };
         assert_eq!(show((5, 0), 1, 0), (1, 0));

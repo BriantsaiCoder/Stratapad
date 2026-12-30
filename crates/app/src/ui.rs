@@ -7,15 +7,18 @@ slint::slint! {
         scale: float, left: length, top: length, width: length, rows: int,
         cell: length, control: length, visible: bool,
         ink: brush, paper: brush, gutter: brush, select: brush, mark: brush,
-        teal: brush,
+        found: brush, teal: brush,
     }
     // What Slint draws around a row when the native surface is not in use.
+    export struct Span { from: int, to: int }
     export struct Decor {
-        row: int, changed: bool, marked: bool, from: int, to: int, caret: int, line: int, line-end: int,
+        row: int, changed: bool, marked: bool, select: Span, found: [Span], caret: int, line: Span,
     }
     export struct Run { column: int, wide: bool, control: bool, content: string }
     export struct Tab { id: int, name: string, tip: string, dirty: bool, saving: bool }
     export struct MarkRow { line: string, text: string }
+    // A line with matches, and where they are in it.
+    export struct Hit { line: string, content: string, spots: [Span] }
     export struct VersionRow { when: string, size: string }
 
     component TabItem inherits Rectangle {
@@ -92,6 +95,38 @@ slint::slint! {
             Text { width: root.lead-width; text: root.lead; vertical-alignment: center; font-weight: 600; overflow: elide; }
             Text { text: root.content; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; min-width: 0px; }
         }
+    }
+
+    // A small button, also for a choice that stays on.
+    component Chip inherits Rectangle {
+        in property <string> text;
+        in property <string> name;
+        in property <bool> on;
+        in property <bool> toggles;
+        in property <bool> enabled: true;
+        callback clicked();
+        height: 30px;
+        width: max(30px, face.preferred-width + 14px);
+        border-radius: 4px;
+        border-width: keys.has-focus ? 2px : root.on ? 1px : 0px;
+        border-color: keys.has-focus ? Palette.foreground : #1a9c8f;
+        background: root.on ? #1a9c8f50 : area.has-hover && root.enabled ? #78899740 : transparent;
+        accessible-role: button;
+        accessible-label: root.name;
+        accessible-checkable: root.toggles;
+        accessible-checked: root.on;
+        accessible-enabled: root.enabled;
+        accessible-action-default => { root.clicked(); }
+        face := Text { text: root.text; horizontal-alignment: center; vertical-alignment: center; opacity: root.enabled ? 1 : 0.4; }
+        keys := FocusScope {
+            enabled: root.enabled;
+            focus-on-click: false;
+            key-pressed(ev) => {
+                if (ev.text == Key.Return || ev.text == Key.Space) { root.clicked(); return accept; }
+                reject
+            }
+        }
+        area := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
     }
 
     component Rail inherits Rectangle {
@@ -175,6 +210,78 @@ slint::slint! {
         callback mark(int);
         callback next-mark(bool);
         callback clear-marks();
+        // The search bar, its line for the replacement and the list of matches.
+        in-out property <bool> finding;
+        in-out property <bool> replacing;
+        in-out property <bool> listing;
+        out property <bool> listed: root.finding && root.listing && root.opened;
+        in-out property <string> query <=> query.text;
+        in-out property <bool> match-case;
+        in-out property <bool> whole-word;
+        in-out property <bool> regex;
+        in property <string> find-note;
+        in property <bool> find-wrong;
+        in property <bool> find-busy;
+        // A short text that is selected in the document.
+        in property <string> selection;
+        in property <[Hit]> hits;
+        in-out property <int> list-first;
+        in property <int> list-total;
+        in-out property <int> list-current;
+        private property <length> list-size: 200px;
+        out property <int> list-rows: max(1, floor((results.height - 38px) / root.line-height-px));
+        callback find-changed();
+        callback find-next(bool);
+        callback replace(string);
+        callback replace-all(string);
+        callback stop-search();
+        callback list-to(int);
+        callback go-match(int);
+        callback export();
+        pure callback escape(string) -> string;
+        changed query => { root.find-changed(); }
+        changed match-case => { root.find-changed(); }
+        changed whole-word => { root.find-changed(); }
+        changed regex => { root.find-changed(); }
+        changed finding => { root.find-changed(); }
+        changed listing => { root.find-changed(); }
+        changed list-rows => { if (root.listing) { root.find-changed(); } }
+        public function open-find(replace: bool) {
+            if (root.selection != "") { query.text = root.regex ? root.escape(root.selection) : root.selection; }
+            root.finding = true;
+            if (replace) { root.replacing = true; }
+            query.focus();
+            query.select-all();
+        }
+        public function close-find() {
+            root.finding = false;
+            root.listing = false;
+            root.focus-document();
+        }
+        function step-find(forward: bool) {
+            if (query.text == "") { root.open-find(false); return; }
+            root.finding = true;
+            root.find-next(forward);
+        }
+        function list-all() {
+            if (query.text == "") { root.open-find(false); return; }
+            root.finding = true;
+            root.listing = true;
+        }
+        // Leave room for the document.
+        function size-list(size: length) {
+            root.list-size = clamp(size, 110px, max(110px, root.height - 330px));
+        }
+        changed height => { root.size-list(root.list-size); }
+        function scroll-list(row: int) {
+            root.list-first = clamp(row, 0, max(0, root.list-total - root.list-rows));
+            root.list-to(root.list-first);
+        }
+        function go-row(row: int) {
+            if (root.list-total == 0) { return; }
+            root.list-current = clamp(row, 0, root.list-total - 1);
+            root.go-match(root.list-current);
+        }
         in property <[VersionRow]> versions;
         in property <string> versions-note;
         callback view-version(int);
@@ -266,7 +373,7 @@ slint::slint! {
             cell: root.cell, control: root.control-size,
             visible: root.opened && !root.covered,
             ink: Palette.foreground, paper: Palette.background, gutter: Palette.alternate-background,
-            select: #1a9c8f60, mark: #d98a00, teal: #1a9c8f,
+            select: #1a9c8f60, mark: #d98a00, found: #d98a0059, teal: #1a9c8f,
         };
         callback restyle();
         changed surface => { root.restyle(); }
@@ -302,10 +409,13 @@ slint::slint! {
         // The saved settings would replace what is changed before they are there.
         out property <bool> adjustable: root.free && !root.starting;
         // These shortcuts belong to the line number field while it is in use.
-        private property <bool> text-keys: root.ready && root.free && !root.digits;
+        private property <bool> text-keys: root.ready && root.free && !root.digits && !root.searching;
+        private property <bool> searching: query.has-focus || other.has-focus;
+        // An input method is at work in one of the fields.
+        in property <bool> drafting;
         callback bypass-ime();
         changed digits => { if (root.digits) { root.bypass-ime(); } }
-        out property <bool> composing: proxy.preedit-text != "" || root.ime-control;
+        out property <bool> composing: proxy.preedit-text != "" || (root.drafting && root.searching) || root.ime-control;
         MenuBar {
             Menu {
                 title: "檔案";
@@ -345,7 +455,9 @@ slint::slint! {
             }
             Menu {
                 title: "檢視";
-                MenuItem { enabled: root.opened && root.free; title: "跳至行號…"; shortcut: @keys(Control + G); activated => { entry.focus(); } }
+                if !root.mac: MenuItem { enabled: root.opened && root.free; title: "跳至行號…"; shortcut: @keys(Control + G); activated => { entry.focus(); } }
+                // There the other key finds the next match.
+                if root.mac: MenuItem { enabled: root.opened && root.free; title: "跳至行號…"; shortcut: @keys(Control + L); activated => { entry.focus(); } }
                 MenuItem { enabled: root.opened && root.free; title: "文件開頭"; shortcut: @keys(Control + Home); activated => { root.edge(false); } }
                 MenuItem { enabled: root.opened && root.free; title: "文件結尾"; shortcut: @keys(Control + End); activated => { root.edge(true); } }
                 MenuItem { enabled: root.tabs.length > 1 && root.free; title: "下一個分頁"; shortcut: @keys(Control + Tab); activated => { root.next-tab(true); } }
@@ -357,6 +469,19 @@ slint::slint! {
                     MenuItem { title: "淺色"; activated => { Palette.color-scheme = ColorScheme.light; } }
                     MenuItem { title: "深色"; activated => { Palette.color-scheme = ColorScheme.dark; } }
                 }
+            }
+            Menu {
+                title: "搜尋";
+                MenuItem { enabled: root.opened && root.free; title: "搜尋…"; shortcut: @keys(Control + F); activated => { root.open-find(false); } }
+                if !root.mac: MenuItem { enabled: root.opened && root.free; title: "下一筆"; shortcut: @keys(F3); activated => { root.step-find(true); } }
+                if !root.mac: MenuItem { enabled: root.opened && root.free; title: "上一筆"; shortcut: @keys(Shift + F3); activated => { root.step-find(false); } }
+                if root.mac: MenuItem { enabled: root.opened && root.free; title: "下一筆"; shortcut: @keys(Control + G); activated => { root.step-find(true); } }
+                if root.mac: MenuItem { enabled: root.opened && root.free; title: "上一筆"; shortcut: @keys(Control + Shift + G); activated => { root.step-find(false); } }
+                MenuItem { enabled: root.opened && root.free; title: "列出全部"; activated => { root.list-all(); } }
+                MenuItem { enabled: root.listed && root.list-total > 0 && root.free; title: "匯出搜尋結果…"; activated => { root.export(); } }
+                MenuSeparator { }
+                if !root.mac: MenuItem { enabled: root.opened && root.free; title: "取代…"; shortcut: @keys(Control + H); activated => { root.open-find(true); } }
+                if root.mac: MenuItem { enabled: root.opened && root.free; title: "取代…"; shortcut: @keys(Control + Alt + F); activated => { root.open-find(true); } }
             }
             Menu {
                 title: "書籤";
@@ -404,6 +529,7 @@ slint::slint! {
                     if root.old : Button { text: "還原此版本…"; clicked => { root.restore-version(-1); } }
                     if root.opened && !root.old : Button { text: root.saving ? "儲存中…" : "儲存"; enabled: (root.dirty || root.conflict) && !root.saving; clicked => { root.save(); root.focus-document(); } }
                     Rectangle { horizontal-stretch: 1; }
+                    if root.opened : Button { text: "搜尋"; checkable: true; checked: root.finding; property <bool> open: root.finding; changed open => { self.checked = self.open; } clicked => { if (root.finding) { root.close-find(); } else { root.open-find(false); } } }
                     if root.opened : Button { text: "書籤"; checkable: true; checked: root.panel == 1; property <int> open: root.panel; changed open => { self.checked = self.open == 1; } clicked => { root.panel = root.panel == 1 ? 0 : 1; } }
                     if root.opened : Button { text: "歷史"; checkable: true; checked: root.panel == 2; property <int> open: root.panel; changed open => { self.checked = self.open == 2; } clicked => { root.panel = root.panel == 2 ? 0 : 2; } }
                     if root.log : Button { text: root.following ? "停止跟隨" : "跟隨檔尾"; clicked => { root.follow(); } }
@@ -472,6 +598,62 @@ slint::slint! {
                     x: (strip.to > strip.from ? strip.to + 1 : strip.to) * strip.tab-width - strip.shown - 1px;
                     width: 3px; background: #1a9c8f;
                 }
+            }
+            // It keeps its fields while it is closed, so that F3 goes on.
+            bar := Rectangle {
+                property <bool> open: root.finding && root.opened;
+                height: self.open ? fields.preferred-height : 0px;
+                visible: self.open;
+                clip: true;
+                background: Palette.alternate-background;
+                fields := VerticalLayout {
+                    padding: 6px; padding-left: 8px; padding-right: 8px; spacing: 6px;
+                    height: self.preferred-height;
+                    HorizontalLayout {
+                        spacing: 4px;
+                        Chip { text: root.replacing ? "▾" : "▸"; name: "顯示取代"; toggles: true; on: root.replacing; clicked => { root.replacing = !root.replacing; } }
+                        query := LineEdit {
+                            enabled: bar.open;
+                            placeholder-text: "搜尋文字";
+                            horizontal-stretch: 2;
+                            key-pressed(ev) => {
+                                if (ev.text == Key.Return) { root.find-next(!ev.modifiers.shift); return accept; }
+                                if (ev.text == Key.Escape) { root.close-find(); return accept; }
+                                reject
+                            }
+                        }
+                        Chip { text: "Aa"; name: "區分大小寫"; toggles: true; on: root.match-case; clicked => { root.match-case = !root.match-case; } }
+                        Chip { text: "整字"; name: "整字"; toggles: true; on: root.whole-word; clicked => { root.whole-word = !root.whole-word; } }
+                        Chip { text: ".*"; name: "正規表示式"; toggles: true; on: root.regex; clicked => { root.regex = !root.regex; } }
+                        Chip { text: "↑"; name: "上一筆"; enabled: query.text != ""; clicked => { root.find-next(false); } }
+                        Chip { text: "↓"; name: "下一筆"; enabled: query.text != ""; clicked => { root.find-next(true); } }
+                        Chip { text: "列出全部"; name: "列出全部"; toggles: true; on: root.listing; clicked => { root.listing = !root.listing; } }
+                        Text { text: root.find-wrong ? "" : root.find-note; vertical-alignment: center; overflow: elide; min-width: 0px; horizontal-stretch: 1; }
+                        if root.find-busy: Chip { text: "停止"; name: "停止搜尋"; clicked => { root.stop-search(); } }
+                        Chip { text: "×"; name: "關閉搜尋"; clicked => { root.close-find(); } }
+                    }
+                    if root.find-wrong: Text { text: root.find-note; wrap: word-wrap; font-weight: 600; }
+                    HorizontalLayout {
+                        property <bool> open: root.replacing;
+                        height: self.open ? 32px : 0px;
+                        visible: self.open;
+                        spacing: 4px; padding-left: 34px;
+                        other := LineEdit {
+                            enabled: bar.open && root.replacing;
+                            placeholder-text: root.regex ? "取代為（$1 代表第一個群組）" : "取代為";
+                            horizontal-stretch: 2;
+                            key-pressed(ev) => {
+                                if (ev.text == Key.Return) { root.replace(self.text); return accept; }
+                                if (ev.text == Key.Escape) { root.close-find(); return accept; }
+                                reject
+                            }
+                        }
+                        Chip { text: "取代"; name: "取代這一筆"; enabled: query.text != "" && root.editable; clicked => { root.replace(other.text); } }
+                        Chip { text: "全部取代"; name: "全部取代"; enabled: query.text != "" && root.editable; clicked => { root.replace-all(other.text); } }
+                        Text { text: root.editable || !root.ready ? "" : "唯讀，無法取代"; vertical-alignment: center; overflow: elide; min-width: 0px; horizontal-stretch: 1; }
+                    }
+                }
+                if root.composing: TouchArea { }
             }
             if root.read-error != "": Rectangle {
                 // A longer message scrolls instead of losing its ends.
@@ -593,11 +775,14 @@ slint::slint! {
                     y: d.row * root.line-height-px; height: root.line-height-px;
                     if d.marked: Rectangle { x: 2px; y: 8px; width: 8px; height: 8px; border-radius: 4px; background: root.surface.teal; }
                     if d.changed: Rectangle { x: 79px; width: 4px; background: root.surface.mark; }
-                    if d.to > d.from: Rectangle {
-                        x: 96px + root.cell * d.from; width: root.cell * (d.to - d.from); background: root.surface.select;
+                    for spot in d.found: Rectangle {
+                        x: 96px + root.cell * spot.from; width: max(2px, root.cell * (spot.to - spot.from)); background: root.surface.found;
                     }
-                    if d.line-end > d.line: Rectangle {
-                        x: 96px + root.cell * d.line; width: root.cell * (d.line-end - d.line);
+                    if d.select.to > d.select.from: Rectangle {
+                        x: 96px + root.cell * d.select.from; width: root.cell * (d.select.to - d.select.from); background: root.surface.select;
+                    }
+                    if d.line.to > d.line.from: Rectangle {
+                        x: 96px + root.cell * d.line.from; width: root.cell * (d.line.to - d.line.from);
                         y: parent.height - 3px; height: 1.5px; background: Palette.foreground;
                     }
                     if d.caret >= 0: Rectangle {
@@ -721,6 +906,80 @@ slint::slint! {
                 }
             }
             }
+            results := FocusScope {
+                height: root.listed ? root.list-size : 0px;
+                visible: root.listed;
+                enabled: root.listed;
+                key-pressed(ev) => {
+                    if (ev.text == Key.Escape) { root.listing = false; root.focus-document(); return accept; }
+                    if (ev.text == Key.Return) { root.focus-document(); return accept; }
+                    if (ev.text == Key.DownArrow) { root.go-row(root.list-current + 1); return accept; }
+                    if (ev.text == Key.UpArrow) { root.go-row(root.list-current - 1); return accept; }
+                    if (ev.text == Key.PageDown) { root.go-row(max(root.list-current, 0) + root.list-rows); return accept; }
+                    if (ev.text == Key.PageUp) { root.go-row(root.list-current - root.list-rows); return accept; }
+                    if (ev.text == Key.Home) { root.go-row(0); return accept; }
+                    if (ev.text == Key.End) { root.go-row(root.list-total - 1); return accept; }
+                    reject
+                }
+                Rectangle { background: Palette.background; }
+                HorizontalLayout {
+                    y: 2px; height: 34px; padding-left: 12px; padding-right: 8px; padding-top: 2px; padding-bottom: 2px; spacing: 6px;
+                    Text { text: "搜尋結果"; font-weight: 600; vertical-alignment: center; }
+                    Text { text: root.list-total == 0 ? root.find-note : root.list-total + " 行   ·   " + root.find-note; vertical-alignment: center; overflow: elide; min-width: 0px; horizontal-stretch: 1; }
+                    Chip { text: "匯出…"; name: "匯出搜尋結果"; enabled: root.list-total > 0; clicked => { root.export(); } }
+                    if root.find-busy: Chip { text: "停止"; name: "停止搜尋"; clicked => { root.stop-search(); } }
+                    Chip { text: "×"; name: "關閉搜尋結果"; clicked => { root.listing = false; root.focus-document(); } }
+                }
+                found := Rectangle {
+                    y: 38px; height: parent.height - 38px; clip: true;
+                    TouchArea {
+                        property <length> turned;
+                        scroll-event(event) => {
+                            self.turned += event.delta-y;
+                            let lines = round(self.turned / 20px);
+                            self.turned -= lines * 20px;
+                            if (lines != 0) { root.scroll-list(root.list-first - lines); }
+                            accept
+                        }
+                    }
+                    for hit[i] in root.hits: Rectangle {
+                        y: i * root.line-height-px; height: root.line-height-px;
+                        background: root.list-first + i == root.list-current ? #1a9c8f40 : over.has-hover ? Palette.alternate-background : transparent;
+                        accessible-role: list-item;
+                        accessible-label: "第 " + hit.line + " 行 " + hit.content;
+                        accessible-item-selected: root.list-first + i == root.list-current;
+                        accessible-action-default => { root.go-row(root.list-first + i); }
+                        for spot in hit.spots: Rectangle {
+                            x: 96px + root.cell * spot.from; width: max(2px, root.cell * (spot.to - spot.from)); background: root.surface.found;
+                        }
+                        Text {
+                            x: 0px; width: 84px; font-family: root.mono; font-size: 14px;
+                            horizontal-alignment: right; vertical-alignment: center;
+                            color: Palette.foreground; opacity: 0.7; text: hit.line;
+                        }
+                        for run in root.runs(hit.content): Text {
+                            x: 96px + root.cell * run.column;
+                            font-family: run.control ? control-measure.font-family : run.wide ? root.cjk : root.mono;
+                            font-size: run.control ? root.control-size : run.wide ? 2 * root.cell : 16px;
+                            horizontal-alignment: left; vertical-alignment: center; color: Palette.foreground; text: run.content;
+                        }
+                        over := TouchArea { clicked => { results.focus(); root.go-row(root.list-first + i); } }
+                    }
+                }
+                Rail {
+                    x: parent.width - 17px; y: 38px; width: 17px; height: parent.height - 38px;
+                    visible: root.list-total > root.list-rows;
+                    fraction: root.list-first / max(1, root.list-total - root.list-rows);
+                    seek(f) => { root.scroll-list(round(f * (root.list-total - root.list-rows))); }
+                }
+                Rectangle { y: 0px; height: 1px; background: Palette.border; }
+                TouchArea {
+                    y: 0px; height: 6px;
+                    mouse-cursor: ns-resize;
+                    moved => { root.size-list(root.list-size - self.mouse-y + self.pressed-y); }
+                }
+                if root.composing: TouchArea { }
+            }
             Rectangle {
                 height: 38px; background: Palette.alternate-background;
                 HorizontalLayout {
@@ -747,7 +1006,7 @@ slint::slint! {
                 TouchArea { }
                 VerticalLayout {
                     alignment: center; spacing: 12px;
-                    Text { text: "Stratapad   ·   M4"; horizontal-alignment: center; font-size: 22px; }
+                    Text { text: "Stratapad   ·   M5"; horizontal-alignment: center; font-size: 22px; }
                     AboutSlint { height: 112px; }
                     HorizontalLayout {
                         alignment: center;

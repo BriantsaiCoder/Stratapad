@@ -4,7 +4,9 @@ use super::{
     *,
 };
 use std::{
+    io::Write,
     ops::{ControlFlow, Range},
+    path::Path,
     sync::atomic::AtomicU64,
 };
 
@@ -306,6 +308,42 @@ impl Snapshot {
             ControlFlow::Continue(chunk.range.end)
         })?;
         failed
+    }
+}
+
+impl Snapshot {
+    /// Write the lines that hold the given positions to a new file, each behind
+    /// its number. Return how many there are. A file of that name stays as it
+    /// is until all of them are written.
+    pub fn export(
+        &self,
+        path: &Path,
+        ending: &str,
+        spots: impl IntoIterator<Item = u64>,
+        cancel: &AtomicBool,
+    ) -> io::Result<u64> {
+        let folder = path.parent().filter(|p| !p.as_os_str().is_empty());
+        let mut file = tempfile::NamedTempFile::new_in(folder.unwrap_or(Path::new(".")))?;
+        let mut out = io::BufWriter::new(&mut file);
+        let mut count = 0;
+        self.lines(spots, cancel, |line, text| {
+            if line > 0 {
+                if count > 0 {
+                    out.write_all(ending.as_bytes())?;
+                }
+                count += 1;
+                write!(out, "{line}\t")?;
+            }
+            out.write_all(text)
+        })?;
+        if count > 0 {
+            out.write_all(ending.as_bytes())?;
+        }
+        out.flush()?;
+        drop(out);
+        file.as_file().sync_all()?;
+        file.persist(path)?;
+        Ok(count)
     }
 }
 

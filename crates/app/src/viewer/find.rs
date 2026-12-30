@@ -1,0 +1,994 @@
+//! Search in one document, the list of what it found, and replacements.
+use super::*;
+use std::sync::Mutex;
+use stratapad_core::{Change, Replacement};
+use stratapad_search::{Hit, KEPT, Matches, Options, Query, QueryError, ReplaceError, Template};
+
+/// How long the text has to rest before it is searched again.
+const REST: Duration = Duration::from_millis(500);
+/// While somebody types what to look for, a large file is not read each time.
+const TYPING: Duration = Duration::from_millis(250);
+const QUICK: u64 = 64 << 20;
+/// How much of a line the list shows around its first match.
+const BEFORE: u64 = 40;
+const AFTER: u64 = 600;
+const WIDTH: usize = 400;
+/// A longer selection is hardly what somebody wants to look for.
+const SHORT: u64 = 1000;
+
+/// What the reader looks for.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Find {
+    pub text: String,
+    pub options: Options,
+}
+
+/// The part of the list that is on screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct List {
+    pub first: usize,
+    pub rows: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Line {
+    pub number: u64,
+    pub text: String,
+    pub spots: Vec<(usize, usize)>,
+}
+
+/// What a page tells about the search.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Found {
+    pub note: String,
+    /// The note is about a mistake in the query.
+    pub wrong: bool,
+    /// Something is running that can be stopped.
+    pub busy: bool,
+    pub list: Option<Listed>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Listed {
+    pub first: usize,
+    pub total: usize,
+    pub lines: Arc<Vec<Line>>,
+    /// The row that holds the selected match.
+    pub current: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum State {
+    /// Nothing was looked for since the text or the query is new.
+    #[default]
+    New,
+    Done,
+    /// The reader did not want to wait for the rest.
+    Stopped,
+    Failed(&'static str),
+}
+
+struct Job {
+    thread: JoinHandle<io::Result<()>>,
+    cancel: Arc<AtomicBool>,
+    done: Arc<AtomicU64>,
+    size: u64,
+    /// The matches of a text that changed. Until all are there, the former
+    /// ones stay.
+    next: Option<Arc<Mutex<Matches>>>,
+}
+
+/// Looks for the next match without the list.
+struct Seek {
+    thread: JoinHandle<io::Result<Option<(Hit, bool)>>>,
+    cancel: Arc<AtomicBool>,
+}
+
+enum Work {
+    Replace(JoinHandle<Result<(Replacement, usize), ReplaceError>>),
+    /// Along with what the reader should know about the result.
+    Export(JoinHandle<io::Result<u64>>, PathBuf, String),
+}
+
+struct Task {
+    work: Work,
+    cancel: Arc<AtomicBool>,
+    progress: Arc<AtomicU64>,
+    size: u64,
+}
+
+#[derive(Default)]
+pub struct Finder {
+    pub(super) find: Option<Arc<Find>>,
+    query: Option<Arc<Query>>,
+    wrong: String,
+    hits: Arc<Mutex<Matches>>,
+    state: State,
+    job: Option<Job>,
+    seek: Option<Seek>,
+    task: Option<Task>,
+    /// When to search, if that is still to be done.
+    due: Option<Instant>,
+    /// The end of the file is followed, so only the page is looked at.
+    follow: bool,
+    /// The reader waits for the next match in this direction.
+    going: Option<(bool, Rows)>,
+    /// The match that was gone to, and whether that led past an end.
+    current: Option<Hit>,
+    turned: Option<bool>,
+    /// The caret went to a match, so the page has to show it.
+    pub(super) reached: bool,
+    /// The list has to show it, too.
+    pointing: bool,
+    pub(super) list: Option<List>,
+    /// Counts how often the list became another one.
+    version: u64,
+    listed: Option<((u64, usize, usize), Arc<Vec<Line>>)>,
+}
+
+impl Drop for Finder {
+    fn drop(&mut self) {
+        self.stop();
+        self.cancel_task();
+        if let Some(Task {
+            work: Work::Export(thread, ..),
+            ..
+        }) = self.task.take()
+        {
+            // It has to remove the unfinished file before the program ends.
+            let _ = ended(thread);
+        }
+    }
+}
+
+fn ended<T>(thread: JoinHandle<io::Result<T>>) -> io::Result<T> {
+    let gone = |_| Err(io::Error::other("the search stopped unexpectedly"));
+    thread.join().unwrap_or_else(gone)
+}
+
+pub fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// Signs of a pattern that have to stand for themselves.
+pub fn escape(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        if r"\.+*?()|[]{}^$#&-~".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn wrong(e: &QueryError) -> String {
+    match e {
+        QueryError::LineEnding => "搜尋和取代都逐行進行，不能包含換行。".into(),
+        QueryError::WholeText => "不支援 \\A 和 \\z。請用 ^ 和 $ 比對每行的開頭和結尾。".into(),
+        QueryError::NoGroup(name) => {
+            format!("搜尋文字沒有群組「{name}」。要取代成 $ 本身，請寫 $$。")
+        }
+        QueryError::Syntax(e) => {
+            tracing::debug!("the pattern cannot be read: {e}");
+            "正規表示式不完整或寫錯了。".into()
+        }
+    }
+}
+
+impl Finder {
+    /// Give up what is running. The matches so far stay.
+    fn stop(&mut self) {
+        if let Some(job) = self.job.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+            if job.next.is_none() {
+                // The thread may add a few more before it notices.
+                let hits = std::mem::take(&mut *self.hits.lock().expect("matches"));
+                self.hits = Arc::new(Mutex::new(hits));
+            }
+        }
+        if let Some(seek) = self.seek.take() {
+            seek.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.stop();
+        self.hits = Arc::default();
+        self.state = State::New;
+        (self.current, self.turned) = (None, None);
+        self.version += 1;
+        self.listed = None;
+    }
+
+    /// The caret goes somewhere else, so nobody waits for the next match.
+    pub(super) fn stay(&mut self) {
+        self.going = None;
+    }
+
+    /// Go on with the task of a document that is read again.
+    pub(super) fn take_over(&mut self, old: &mut Self) {
+        std::mem::swap(&mut self.task, &mut old.task);
+    }
+
+    /// The matches follow an edit until the text rests.
+    pub(super) fn edited(&mut self, change: &Change) {
+        if self.query.is_none() {
+            return;
+        }
+        self.stop();
+        self.hits
+            .lock()
+            .expect("matches")
+            .shift(&change.old, change.added);
+        (self.current, self.turned) = (None, None);
+        self.version += 1;
+        self.due = Some(Instant::now() + REST);
+    }
+
+    pub(super) fn replacing(&self) -> bool {
+        let task = self.task.as_ref().map(|task| &task.work);
+        matches!(task, Some(Work::Replace(_)))
+    }
+
+    /// How soon there can be something new, if at all.
+    pub(super) fn interval(&self, ready: bool) -> Option<Duration> {
+        if self.job.is_some() || self.seek.is_some() || self.task.is_some() {
+            return Some(Duration::from_millis(50));
+        }
+        let due = self.due.filter(|_| ready && !self.follow)?;
+        Some(due.saturating_duration_since(Instant::now()))
+    }
+
+    fn launch(&mut self, buffer: &Buffer, wake: &SyncSender<()>) {
+        self.due = None;
+        let Some(query) = self.query.clone() else {
+            return;
+        };
+        self.stop();
+        let next = (self.state != State::New).then(Arc::default);
+        let hits: Arc<Mutex<Matches>> = next.clone().unwrap_or_default();
+        if next.is_none() {
+            // An earlier search may have found a part of them.
+            self.hits = hits.clone();
+            self.version += 1;
+        }
+        let (cancel, done) = <(Arc<AtomicBool>, Arc<AtomicU64>)>::default();
+        let (text, size, wake) = (buffer.now(), buffer.len(), wake.clone());
+        let thread = std::thread::spawn({
+            let (cancel, done) = (cancel.clone(), done.clone());
+            move || {
+                let tick = |at| done.store(at, Ordering::Relaxed);
+                let result = query.search(&text, &cancel, &hits, tick);
+                drop(text);
+                let _ = wake.try_send(());
+                result
+            }
+        });
+        self.job = Some(Job {
+            thread,
+            cancel,
+            done,
+            size,
+            next,
+        });
+    }
+
+    /// Where the next match is, or None if that takes more time. Without any
+    /// match the inner one is None.
+    fn neighbour(
+        &mut self,
+        buffer: &Buffer,
+        wake: &SyncSender<()>,
+        from: &Range<u64>,
+        forward: bool,
+    ) -> Option<Option<(Hit, bool)>> {
+        let hits = self.hits.lock().expect("matches");
+        let whole = self.state == State::Done && hits.complete();
+        let here = self.current.is_some_and(|hit| span(&hit) == *from);
+        let at = if !forward {
+            from.start
+        } else if !from.is_empty() {
+            from.end
+        } else {
+            // An empty match stays where it is.
+            from.start + u64::from(here || hits.nth(from).is_some())
+        };
+        let done = self
+            .job
+            .as_ref()
+            .map(|job| job.done.load(Ordering::Relaxed));
+        let found = if forward {
+            hits.after(at)
+        } else {
+            // Those that are known have to reach up to there.
+            let known = whole || hits.after(at).is_some();
+            hits.before(at).filter(|_| known)
+        };
+        if let Some(hit) = found {
+            return Some(Some((hit, false)));
+        }
+        if self.state == State::Done && (whole || !forward && hits.before(at).is_none()) {
+            let end = if forward { hits.first() } else { hits.last() };
+            return Some(end.map(|hit| (hit, true)));
+        }
+        drop(hits);
+        if self.state == State::New && (done.is_some() || self.due.is_some()) {
+            // Nobody has to rest while the reader waits.
+            self.due = self.due.map(|_| Instant::now());
+            return None;
+        }
+        let query = self.query.clone()?;
+        let (text, wake) = (buffer.now(), wake.clone());
+        let cancel = Arc::<AtomicBool>::default();
+        let thread = std::thread::spawn({
+            let cancel = cancel.clone();
+            move || {
+                let first = query.seek(&text, at, forward, &cancel);
+                let result = first.and_then(|hit| match hit {
+                    Some(hit) => Ok(Some((hit, false))),
+                    None => {
+                        let end = if forward { 0 } else { u64::MAX };
+                        let hit = query.seek(&text, end, forward, &cancel)?;
+                        Ok(hit.map(|hit| (hit, true)))
+                    }
+                });
+                drop(text);
+                let _ = wake.try_send(());
+                result
+            }
+        });
+        self.seek = Some(Seek { thread, cancel });
+        None
+    }
+
+    /// Tell how far the search is, for the caret or selection at `at`.
+    fn note(&self, at: &Range<u64>) -> String {
+        if let Some(task) = &self.task {
+            let done = task.progress.load(Ordering::Relaxed).min(task.size);
+            return match task.work {
+                Work::Replace(_) => {
+                    format!("全部取代中 {}%", done * 100 / task.size.max(1))
+                }
+                Work::Export(..) => "匯出中…".into(),
+            };
+        }
+        if !self.wrong.is_empty() {
+            return self.wrong.clone();
+        }
+        if self.query.is_none() {
+            return String::new();
+        }
+        if self.follow {
+            return "跟隨檔尾時只標示畫面".into();
+        }
+        if self.seek.is_some() {
+            return "正在找下一筆…".into();
+        }
+        let hits = self.hits.lock().expect("matches");
+        let total = grouped(hits.total());
+        match (self.state, &self.job) {
+            (State::New, Some(job)) => {
+                let done = job.done.load(Ordering::Relaxed).min(job.size);
+                format!("已找到 {total} 筆 · {}%", done * 100 / job.size.max(1))
+            }
+            (State::New, None) => "等候搜尋…".into(),
+            (State::Failed(why), _) => why.into(),
+            (State::Stopped, _) => format!("已停止 · 找到 {total} 筆"),
+            (State::Done, _) if hits.total() == 0 => "沒有符合".into(),
+            (State::Done, _) => {
+                let nth = self.current.filter(|hit| span(hit) == *at);
+                let nth = nth.map(|hit| hit.nth).or_else(|| hits.nth(at));
+                let turned = match self.turned {
+                    Some(true) => "（從頭繼續）",
+                    Some(false) => "（從結尾繼續）",
+                    None => "",
+                };
+                match nth {
+                    Some(n) => format!("第 {} / {total} 筆{turned}", grouped(n + 1)),
+                    None => format!("共 {total} 筆"),
+                }
+            }
+        }
+    }
+}
+
+fn span(hit: &Hit) -> Range<u64> {
+    hit.start..hit.start + u64::from(hit.len)
+}
+
+impl Document {
+    /// Take over what the reader looks for now.
+    pub fn look_for(&mut self, find: &Option<Arc<Find>>, list: Option<List>, follow: bool) {
+        let finder = &mut self.finder;
+        finder.list = list;
+        if follow && finder.replacing() {
+            finder.cancel_task();
+        }
+        if finder.find == *find && finder.follow == follow {
+            return;
+        }
+        finder.follow = follow;
+        finder.clear();
+        (finder.query, finder.due, finder.going) = (None, None, None);
+        finder.wrong.clear();
+        finder.find.clone_from(find);
+        let Some(find) = find.as_ref().filter(|find| !find.text.is_empty()) else {
+            return;
+        };
+        match Query::new(&find.text, find.options) {
+            Ok(query) => finder.query = Some(Arc::new(query)),
+            Err(e) => {
+                finder.wrong = wrong(&e);
+                return;
+            }
+        }
+        if self.source.binary() {
+            finder.wrong = "二進位檔不能搜尋".into();
+            finder.query = None;
+            return;
+        }
+        let rest = if self.source.bytes() > QUICK {
+            TYPING
+        } else {
+            Duration::ZERO
+        };
+        finder.due = Some(Instant::now() + rest);
+    }
+
+    /// Go on with whatever runs in the background. Return whether there is
+    /// something new to show.
+    pub(super) fn step_search(&mut self) -> bool {
+        let mut new = self.finish_task();
+        let Some(buffer) = self.index.as_ref() else {
+            return new;
+        };
+        let finder = &mut self.finder;
+        if finder.follow {
+            return new;
+        }
+        if finder.due.is_some_and(|due| due <= Instant::now()) {
+            finder.launch(buffer, &self.wake);
+            new = true;
+        }
+        if let Some(job) = finder.job.take_if(|job| job.thread.is_finished()) {
+            finder.state = match ended(job.thread) {
+                Ok(()) => State::Done,
+                Err(e) => {
+                    tracing::warn!("cannot search {}: {e}", self.path.display());
+                    State::Failed("搜尋沒有完成，檔案可能無法讀取")
+                }
+            };
+            if let Some(next) = job.next {
+                finder.hits = next;
+                finder.current = None;
+            }
+            finder.version += 1;
+            new = true;
+        }
+        new |= finder.job.is_some();
+        if let Some(seek) = finder.seek.take_if(|seek| seek.thread.is_finished()) {
+            new = true;
+            match ended(seek.thread) {
+                Ok(found) => {
+                    if let Some((forward, _)) = finder.going.take() {
+                        self.go_to(found, forward);
+                    }
+                }
+                Err(e) => {
+                    self.finder.going = None;
+                    self.tell(platform::read_error(&e));
+                }
+            }
+        } else if finder.seek.is_none() && finder.going.is_some() {
+            new |= self.go_on();
+        }
+        new
+    }
+
+    /// Look for the match that the reader waits for. Return whether that ended.
+    fn go_on(&mut self) -> bool {
+        let Some((forward, rows)) = self.finder.going else {
+            return false;
+        };
+        let from = match self.search_from(rows) {
+            Ok(Some(from)) => from,
+            Ok(None) => return false,
+            Err(e) => {
+                self.finder.going = None;
+                self.tell(platform::edit_error(&e));
+                return true;
+            }
+        };
+        let Some(buffer) = self.index.as_ref() else {
+            return false;
+        };
+        let found = self.finder.neighbour(buffer, &self.wake, &from, forward);
+        let Some(found) = found else { return false };
+        self.finder.going = None;
+        self.go_to(found, forward);
+        true
+    }
+
+    /// The selection, or the top of the page if the reader is somewhere else.
+    fn search_from(&self, rows: Rows) -> io::Result<Option<Range<u64>>> {
+        let Some(buffer) = self.index.as_ref() else {
+            return Ok(None);
+        };
+        let top = self.here(rows).filter(|line| *line != self.home().0);
+        // Pages may still be on their way while somebody goes on quickly.
+        let top = top.filter(|_| !self.on_match());
+        Ok(Some(match top {
+            Some(top) => {
+                let at = buffer.offset(top)?;
+                at..at
+            }
+            None => self.caret.range(),
+        }))
+    }
+
+    fn go_to(&mut self, found: Option<(Hit, bool)>, forward: bool) {
+        let Some((hit, turned)) = found else {
+            self.finder.turned = None;
+            return;
+        };
+        if self.select(span(&hit)) {
+            self.finder.current = Some(hit);
+            self.finder.turned = turned.then_some(forward);
+        }
+    }
+
+    fn select(&mut self, range: Range<u64>) -> bool {
+        let Some(buffer) = self.index.as_mut() else {
+            return false;
+        };
+        if let Err(e) = self.caret.select(buffer, range) {
+            self.tell(platform::edit_error(&e));
+            return false;
+        }
+        self.moved = true;
+        (self.finder.reached, self.finder.pointing) = (true, true);
+        true
+    }
+
+    /// The match that was gone to is still selected.
+    pub(super) fn on_match(&self) -> bool {
+        let range = self.caret.range();
+        self.finder.current.is_some_and(|hit| span(&hit) == range)
+    }
+
+    /// Whether the caret went to a match since the last call.
+    pub fn take_reached(&mut self) -> bool {
+        std::mem::take(&mut self.finder.reached)
+    }
+
+    pub(super) fn find_next(&mut self, forward: bool, rows: Rows, follow: bool) {
+        if follow {
+            self.tell("跟隨檔尾時無法跳到其他符合。請先停止跟隨。");
+        } else if self.finder.query.is_some() {
+            self.finder.going = Some((forward, rows));
+            if self.finder.seek.is_none() {
+                self.go_on();
+            }
+        }
+    }
+
+    /// Go to the first match of a row in the list.
+    pub(super) fn go_match(&mut self, row: usize) {
+        let hit = {
+            let hits = self.finder.hits.lock().expect("matches");
+            let first = (row < hits.rows())
+                .then(|| hits.row(row))
+                .unwrap_or_default();
+            first.first().and_then(|first| hits.after(first.start))
+        };
+        if let Some(hit) = hit {
+            self.finder.going = None;
+            self.go_to(Some((hit, false)), true);
+        }
+    }
+
+    pub(super) fn stop_search(&mut self) {
+        let finder = &mut self.finder;
+        if finder.task.is_some() {
+            finder.cancel_task();
+            return;
+        }
+        if finder.job.is_some() || finder.due.is_some() {
+            finder.state = State::Stopped;
+        }
+        finder.stop();
+        (finder.due, finder.going) = (None, None);
+        finder.version += 1;
+    }
+
+    fn template(&self, text: &str) -> Option<Result<(Arc<Query>, Template), String>> {
+        let query = self.finder.query.clone()?;
+        let new = query.template(text).map_err(|e| wrong(&e));
+        Some(new.map(|new| (query, new)))
+    }
+
+    /// Replace the selection if it is a match, and go to the next one.
+    pub(super) fn replace_next(&mut self, text: &str, rows: Rows, follow: bool) {
+        if let Some(why) = self.locked(follow) {
+            return self.tell(&refusal(why));
+        }
+        let (query, new) = match self.template(text) {
+            None => return,
+            Some(Err(why)) => return self.tell(&why),
+            Some(Ok(both)) => both,
+        };
+        match self.replacement(&query, &new) {
+            Ok(Some(new)) => {
+                self.apply(Command::Insert(new), follow);
+                self.index.iter_mut().for_each(Buffer::seal);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                self.tell(platform::edit_error(&e));
+                return;
+            }
+        }
+        self.find_next(true, rows, follow);
+    }
+
+    /// The text for the selection, if that is a match.
+    fn replacement(&self, query: &Query, new: &Template) -> io::Result<Option<String>> {
+        let range = self.caret.range();
+        let Some(buffer) = self.index.as_ref() else {
+            return Ok(None);
+        };
+        if range.end - range.start > u32::MAX.into() {
+            return Ok(None);
+        }
+        let row = buffer.row(buffer.line(range.start)?)?;
+        if range.end > row.end {
+            return Ok(None);
+        }
+        // What is around it can decide whether it is a match.
+        let length = range.end - range.start;
+        let part = buffer.around(row, range.start, SHORT, length + SHORT)?;
+        let at = part.find(range.start)..part.find(range.end);
+        Ok(query.expand(part.text(), at, new))
+    }
+
+    pub(super) fn replace_all(&mut self, text: &str, follow: bool) {
+        if let Some(why) = self.locked(follow) {
+            return self.tell(&refusal(why));
+        }
+        if self.finder.task.is_some() {
+            return self.tell(WORKING);
+        }
+        if self.saving.is_some() {
+            return self.tell(BUSY);
+        }
+        let (query, new) = match self.template(text) {
+            None => return,
+            Some(Err(why)) => return self.tell(&why),
+            Some(Ok(both)) => both,
+        };
+        let Some(buffer) = self.index.as_mut() else {
+            return;
+        };
+        buffer.seal();
+        let (text, size) = (buffer.now(), buffer.len());
+        self.finder
+            .start(size, &self.wake, move |cancel, progress| {
+                query.replace(&text, &new, cancel, progress)
+            });
+    }
+
+    /// Write the lines with a match to a text file.
+    pub(super) fn export(&mut self, path: PathBuf) {
+        let finder = &mut self.finder;
+        if finder.task.is_some() {
+            return self.tell(WORKING);
+        }
+        let waits = finder.due.is_some() || finder.job.is_some();
+        if waits && finder.query.is_some() {
+            return self.tell("搜尋還沒完成。請等它完成或先停止，再匯出結果。");
+        }
+        let (firsts, all) = {
+            let hits = finder.hits.lock().expect("matches");
+            (hits.firsts().collect::<Vec<_>>(), hits.complete())
+        };
+        let mut note = String::new();
+        if !all {
+            note = format!("只含前 {} 筆符合。", grouped(KEPT as u64));
+        }
+        if finder.state == State::Stopped {
+            note.push_str("搜尋曾被停止，後面的內容可能還有符合。");
+        }
+        let Some(buffer) = self.index.as_ref().filter(|_| !firsts.is_empty()) else {
+            return self.tell("沒有可以匯出的結果。");
+        };
+        let (text, to) = (buffer.now(), path.clone());
+        let (cancel, progress) = <(Arc<AtomicBool>, Arc<AtomicU64>)>::default();
+        let wake = self.wake.clone();
+        let thread = std::thread::spawn({
+            let cancel = cancel.clone();
+            move || {
+                let result = text.export(&to, platform::newline(), firsts, &cancel);
+                drop(text);
+                let _ = wake.try_send(());
+                result
+            }
+        });
+        finder.task = Some(Task {
+            work: Work::Export(thread, path, note),
+            cancel,
+            progress,
+            size: 1,
+        });
+    }
+
+    fn finish_task(&mut self) -> bool {
+        let Some(task) = &self.finder.task else {
+            return false;
+        };
+        let finished = match &task.work {
+            Work::Replace(thread) => thread.is_finished(),
+            Work::Export(thread, ..) => thread.is_finished(),
+        };
+        if let Some(task) = self.finder.task.take_if(|_| finished) {
+            let cancelled = task.cancel.load(Ordering::Relaxed);
+            match task.work {
+                Work::Replace(thread) => {
+                    let gone = |_| Err(io::Error::other("the replacement stopped").into());
+                    self.replaced(thread.join().unwrap_or_else(gone), cancelled);
+                }
+                Work::Export(thread, path, note) => {
+                    self.exported(ended(thread), &path, &note, cancelled);
+                }
+            }
+        }
+        true
+    }
+
+    fn exported(&mut self, result: io::Result<u64>, path: &Path, note: &str, cancelled: bool) {
+        match result {
+            Ok(lines) => {
+                let (lines, path) = (grouped(lines), path.display());
+                self.tell(&format!("已匯出 {lines} 行到「{path}」。{note}"));
+            }
+            Err(_) if cancelled => self.tell("已停止匯出，沒有產生檔案。"),
+            Err(e) => {
+                tracing::warn!("cannot export to {}: {e}", path.display());
+                self.tell("沒有匯出。");
+                self.tell(platform::save_error(&e));
+            }
+        }
+    }
+
+    fn replaced(&mut self, result: Result<(Replacement, usize), ReplaceError>, cancelled: bool) {
+        const SAME: &str = "沒有取代，內容沒有變更。";
+        let (new, count) = match result {
+            _ if cancelled => return self.tell("已停止全部取代，內容沒有變更。"),
+            Ok(done) => done,
+            Err(e) => {
+                let why = match e {
+                    ReplaceError::TooMany => format!(
+                        "符合超過 {} 筆。請用更明確的文字縮小範圍。",
+                        grouped(KEPT as u64)
+                    ),
+                    ReplaceError::Damaged(at) => {
+                        let line = self.index.as_ref().and_then(|b| b.line(at).ok());
+                        let line = line.map_or_else(String::new, |n| format!("第 {n} 行的"));
+                        format!("{line}群組含有無法解讀的資料，不能放進取代文字。")
+                    }
+                    ReplaceError::Io(e) => {
+                        tracing::warn!("cannot replace in {}: {e}", self.path.display());
+                        platform::edit_error(&e).into()
+                    }
+                };
+                self.tell(SAME);
+                return self.tell(&why);
+            }
+        };
+        if count == 0 {
+            return self.tell("沒有符合的文字，內容沒有變更。");
+        }
+        if let Some(why) = self.locked(false) {
+            self.tell(SAME);
+            return self.tell(&refusal(why));
+        }
+        let Some(buffer) = self.index.as_mut() else {
+            return;
+        };
+        if !buffer.dirty() {
+            self.places = (self.caret.at, buffer.marks.clone());
+        }
+        let after = match buffer.replace(new, self.caret.range(), self.caret.at) {
+            Ok(after) => after,
+            Err(e) => {
+                self.tell(SAME);
+                return self.tell(platform::edit_error(&e));
+            }
+        };
+        if let Err(e) = self.caret.select(buffer, after..after) {
+            self.tell(platform::edit_error(&e));
+        }
+        self.edits += 1;
+        self.finder.clear();
+        self.finder.due = Some(Instant::now());
+        let count = grouped(count as u64);
+        self.tell(&format!("已取代 {count} 筆。按「復原」可一次還原。"));
+    }
+
+    /// Where the matches are on a page, in cells from its left edge.
+    pub(super) fn marked(
+        &mut self,
+        page: &Page,
+        view: Viewport,
+        numbered: bool,
+        cancel: &AtomicBool,
+    ) -> io::Result<Vec<Vec<(usize, usize)>>> {
+        let Some(query) = self.finder.query.clone() else {
+            return Ok(Vec::new());
+        };
+        let index = self
+            .index
+            .as_mut()
+            .filter(|_| numbered && !self.finder.follow);
+        let Some(buffer) = index else {
+            let row = |text: &String| {
+                let shown = |at: usize| stratapad_core::columns(&text[..at]);
+                let found = query.find(text);
+                found
+                    .iter()
+                    .map(|m| (shown(m.start), shown(m.end)))
+                    .collect()
+            };
+            return Ok(page.rows.iter().map(row).collect());
+        };
+        let row = |part: &stratapad_core::Excerpt| {
+            let shown = |at: usize| at.saturating_sub(view.left).min(view.width);
+            let spots = part.columns(&query.find(part.text())).into_iter();
+            let inside = spots.filter(|s| s.1 >= view.left && s.0 <= view.left + view.width);
+            inside.map(|s| (shown(s.0), shown(s.1))).collect()
+        };
+        Ok(buffer.excerpts(view, cancel)?.iter().map(row).collect())
+    }
+
+    /// What to tell about the search along with a page.
+    pub(super) fn found(&mut self) -> io::Result<Found> {
+        let at = self.caret.range();
+        let list = match self.finder.list {
+            Some(list) if self.finder.query.is_some() => Some(self.list(list, &at)?),
+            Some(_) => Some(Listed::default()),
+            None => None,
+        };
+        let finder = &self.finder;
+        let mut note = finder.note(&at);
+        let idle = finder.query.is_some() && !finder.follow && finder.task.is_none();
+        if idle && self.index.is_none() {
+            note = if self.job.is_some() || self.waiting {
+                "行索引完成後開始搜尋"
+            } else {
+                "沒有行索引，無法搜尋"
+            }
+            .into();
+        }
+        Ok(Found {
+            note,
+            wrong: !finder.wrong.is_empty() && finder.task.is_none(),
+            busy: finder.job.is_some() || finder.seek.is_some() || finder.task.is_some(),
+            list,
+        })
+    }
+
+    fn list(&mut self, list: List, at: &Range<u64>) -> io::Result<Listed> {
+        let finder = &mut self.finder;
+        let (total, current, first, rows) = {
+            let hits = finder.hits.lock().expect("matches");
+            let total = hits.rows();
+            let current = hits.nth(at).map(|nth| hits.row_of(nth as usize));
+            let last = total.saturating_sub(list.rows);
+            let mut first = list.first.min(last);
+            if let Some(row) = current.filter(|_| std::mem::take(&mut finder.pointing)) {
+                first = first.clamp((row + 1).saturating_sub(list.rows), row);
+            }
+            let end = (first + list.rows).min(total);
+            let known = Some((finder.version, first, end));
+            let rows: Vec<_> = if finder.listed.as_ref().map(|l| l.0) == known {
+                Vec::new()
+            } else {
+                (first..end).map(|row| hits.row(row)).collect()
+            };
+            (total, current, first, rows)
+        };
+        let key = (finder.version, first, (first + list.rows).min(total));
+        if let (Some(buffer), false) = (&self.index, rows.is_empty()) {
+            let mut lines = Vec::with_capacity(rows.len());
+            for spots in &rows {
+                lines.push(line_of(buffer, spots)?);
+            }
+            finder.listed = Some((key, Arc::new(lines)));
+        }
+        let lines = finder.listed.as_ref().filter(|listed| listed.0 == key);
+        Ok(Listed {
+            first,
+            total,
+            lines: lines.map(|listed| listed.1.clone()).unwrap_or_default(),
+            current,
+        })
+    }
+
+    /// A short selection within a line that is not a match already.
+    pub(super) fn picked(&self) -> Option<String> {
+        let range = self.caret.range();
+        let buffer = self.index.as_ref()?;
+        if range.is_empty() || range.end - range.start > SHORT || self.on_match() {
+            return None;
+        }
+        let text = buffer.text(range, &AtomicBool::new(false)).ok()?;
+        (!text.contains(['\r', '\n'])).then_some(text)
+    }
+}
+
+const WORKING: &str = "全部取代或匯出還在進行。請等它完成或先停止。";
+
+impl Finder {
+    fn cancel_task(&self) {
+        if let Some(task) = &self.task {
+            task.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn start(
+        &mut self,
+        size: u64,
+        wake: &SyncSender<()>,
+        run: impl FnOnce(&AtomicBool, &AtomicU64) -> Result<(Replacement, usize), ReplaceError>
+        + Send
+        + 'static,
+    ) {
+        let (cancel, progress) = <(Arc<AtomicBool>, Arc<AtomicU64>)>::default();
+        let thread = std::thread::spawn({
+            let (cancel, progress, wake) = (cancel.clone(), progress.clone(), wake.clone());
+            move || {
+                let result = run(&cancel, &progress);
+                let _ = wake.try_send(());
+                result
+            }
+        });
+        self.task = Some(Task {
+            work: Work::Replace(thread),
+            cancel,
+            progress,
+            size,
+        });
+    }
+}
+
+fn line_of(buffer: &Buffer, spots: &[Range<u64>]) -> io::Result<Line> {
+    let Some(first) = spots.first() else {
+        return Ok(Line::default());
+    };
+    let number = buffer.line(first.start)?;
+    let row = buffer.row(number)?;
+    let part = buffer.around(row, first.start, BEFORE, AFTER)?;
+    let cut = part.offset(0) > row.start;
+    let places = spots.iter().map(|s| part.find(s.start)..part.find(s.end));
+    let places: Vec<_> = places
+        .take_while(|p| p.start < part.text().len().max(1))
+        .collect();
+    let shift = |(from, to): (usize, usize)| {
+        let at = |column: usize| (column + usize::from(cut)).min(WIDTH);
+        (at(from), at(to))
+    };
+    let text = part.shown(WIDTH);
+    Ok(Line {
+        number,
+        text: if cut { format!("…{text}") } else { text },
+        spots: part.columns(&places).into_iter().map(shift).collect(),
+    })
+}

@@ -135,9 +135,7 @@ impl Excerpt {
     pub fn find(&self, at: u64) -> usize {
         let text = self.text();
         let mut starts = text.char_indices().map(|c| c.0);
-        starts
-            .find(|&i| self.offset(i) >= at)
-            .unwrap_or(text.len())
+        starts.find(|&i| self.offset(i) >= at).unwrap_or(text.len())
     }
     /// The text as a page shows it, up to this many columns.
     pub fn shown(&self, width: usize) -> String {
@@ -592,7 +590,13 @@ impl Buffer {
             .for_each(|lines| lines.run(&mut self.marks));
         self.forget_redo();
         self.undo.push(step);
-        let after = self.at(line.min(self.lines()), column)?;
+        let after = self.at(line.min(self.lines()), column);
+        if after.is_err() {
+            // Either everything happened or nothing did.
+            self.undo();
+            self.redo.clear();
+        }
+        let after = after?;
         if let Some(step) = self.undo.last_mut() {
             step.after = after;
         }

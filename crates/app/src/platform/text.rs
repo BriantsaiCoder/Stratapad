@@ -21,6 +21,7 @@ pub struct Style {
     pub gutter: u32,
     pub select: u32,
     pub mark: u32,
+    pub found: u32,
     /// Bookmarks.
     pub teal: u32,
     pub visible: bool,
@@ -568,7 +569,7 @@ mod surface {
                 (old.width, old.height, old.scale) != (style.width, style.height, style.scale);
             let look = |s: &Style| {
                 (
-                    s.ink, s.paper, s.gutter, s.cell, s.control, s.select, s.mark, s.teal,
+                    s.ink, s.paper, s.gutter, s.cell, s.control, s.select, s.mark, s.found, s.teal,
                 )
             };
             if resized || look(&old) != look(style) {
@@ -692,7 +693,7 @@ mod surface {
                 let (ink, faint) = (brush(style.ink, 1.)?, brush(style.ink, 0.7)?);
                 let (paper, gutter) = (brush(style.paper, 1.)?, brush(style.gutter, 1.)?);
                 let (select, mark) = (brush(style.select, 1.)?, brush(style.mark, 1.)?);
-                let teal = brush(style.teal, 1.)?;
+                let (found, teal) = (brush(style.found, 1.)?, brush(style.teal, 1.)?);
                 let area = |left, right, slot: usize| D2D_RECT_F {
                     left,
                     right,
@@ -727,6 +728,11 @@ mod surface {
                     }
                     if look.changed {
                         bar(GUTTER - 5., GUTTER - 1., 0., row, &mark);
+                    }
+                    for &(from, to) in &look.found {
+                        // A match without any text still has a place.
+                        let end = column(to).max(column(from) + 2.);
+                        bar(column(from), end, 0., row, &found);
                     }
                     if let Some((from, to)) = look.select {
                         bar(column(from), column(to), 0., row, &select);

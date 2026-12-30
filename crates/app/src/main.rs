@@ -32,7 +32,7 @@ use shell::{Action, Shell};
 use stratapad_core::RunKind;
 use stratapad_session::Settings;
 use ui::Pad;
-use viewer::{Frame, Spot};
+use viewer::{Found, Frame, Line, Spot};
 use worker::Request;
 
 fn text_job(ui: &Pad) -> text::Job {
@@ -54,6 +54,7 @@ fn text_job(ui: &Pad) -> text::Job {
             gutter: argb(s.gutter),
             select: argb(s.select),
             mark: argb(s.mark),
+            found: argb(s.found),
             teal: argb(s.teal),
             visible: s.visible,
         },
@@ -72,6 +73,7 @@ struct Shown {
     /// The input method is done. Its text stays until the document has it too,
     /// so that nothing flickers.
     ending: bool,
+    listed: Arc<Vec<Line>>,
 }
 
 thread_local! {
@@ -160,6 +162,8 @@ fn display(ui: &Pad, req: &Request, frame: Frame) {
     );
     ui.set_position(frame.position(req.view).into());
     ui.set_progress(frame.progress.into());
+    ui.set_selection(frame.picked.unwrap_or_default().into());
+    show_found(ui, frame.found);
     let top = match frame.spot {
         Spot::End(_) => None,
         spot => Some(spot.line(None, 0).unwrap_or(1)),
@@ -184,6 +188,39 @@ fn display(ui: &Pad, req: &Request, frame: Frame) {
     });
 }
 
+fn span((from, to): (usize, usize)) -> ui::Span {
+    ui::Span {
+        from: from as i32,
+        to: to as i32,
+    }
+}
+
+/// Show how the search goes on, and the part of the list on screen.
+fn show_found(ui: &Pad, found: Found) {
+    ui.set_find_note(found.note.into());
+    ui.set_find_wrong(found.wrong);
+    ui.set_find_busy(found.busy);
+    let list = found.list.unwrap_or_default();
+    ui.set_list_first(list.first as i32);
+    ui.set_list_total(list.total as i32);
+    ui.set_list_current(list.current.map_or(-1, |row| row as i32));
+    let new = SHOWN.with_borrow_mut(|shown| {
+        let new = shown.listed != list.lines;
+        shown.listed = list.lines.clone();
+        new
+    });
+    if new {
+        let row = |line: &Line| ui::Hit {
+            line: line.number.to_string().into(),
+            content: line.text.as_str().into(),
+            spots: ModelRc::new(VecModel::from_iter(line.spots.iter().copied().map(span))),
+        };
+        ui.set_hits(ModelRc::new(VecModel::from_iter(
+            list.lines.iter().map(row),
+        )));
+    }
+}
+
 /// The buttons follow the request even when a read fails.
 fn show_mode(ui: &Pad, req: &Request) {
     ui.set_paused(req.paused && req.total.is_none() && !req.follow);
@@ -197,6 +234,8 @@ fn clear(ui: &Pad) {
     ui.set_horizontal(false);
     ui.set_status(SharedString::default());
     ui.set_position(SharedString::default());
+    ui.set_selection(SharedString::default());
+    show_found(ui, Found::default());
     SHOWN.with_borrow_mut(|shown| shown.rows.clear());
 }
 
@@ -229,20 +268,16 @@ fn show_rows(ui: &Pad, rows: &[text::Row], delta: i32) {
     for (row, i) in rows.iter().zip(0..) {
         let look = &row.look;
         if *look != editor::Look::default() {
-            let span = |span: Option<(usize, usize)>| {
-                let (from, to) = span.unwrap_or_default();
-                (from as i32, to as i32)
-            };
-            let ((from, to), (line, line_end)) = (span(look.select), span(look.underline));
+            let (select, line) = (look.select, look.underline);
+            let found = look.found.iter().copied().map(span);
             decor.push(ui::Decor {
                 row: i,
                 changed: look.changed,
                 marked: look.marked,
-                from,
-                to,
+                select: span(select.unwrap_or_default()),
+                found: ModelRc::new(VecModel::from_iter(found)),
                 caret: look.caret.map_or(-1, |c| c as i32),
-                line,
-                line_end,
+                line: span(line.unwrap_or_default()),
             });
         }
     }
@@ -413,6 +448,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (weak, compose, caret) = (ui.as_weak(), painter.clone(), shell.clone());
     platform::protect_ime_shortcuts(&ui, dropped, move |text, cursor| {
         let Some(ui) = weak.upgrade() else { return };
+        ui.set_drafting(!text.is_empty());
         // The end of a composition counts even after the focus has moved on.
         if !text.is_empty() && !ui.get_writing() {
             return;
@@ -526,6 +562,20 @@ fn connect(ui: &Pad, shell: &Rc<Shell>, typing: bool) {
         .submit(Action::Mark((row >= 0).then_some(row))));
     on!(on_next_mark, |s, forward| s
         .submit(Action::NextMark(forward)));
+    on!(on_find_changed, |s| s.submit(Action::Find));
+    on!(on_find_next, |s, forward| s
+        .submit(Action::FindNext(forward)));
+    on!(on_replace, |s, text| s.submit(Action::Replace(text.into())));
+    on!(on_replace_all, |s, text| s
+        .submit(Action::Do(Command::ReplaceAll(text.into()))));
+    on!(on_stop_search, |s| s
+        .submit(Action::Do(Command::StopSearch)));
+    on!(on_list_to, |s, row| s
+        .submit(Action::List(row.max(0) as usize)));
+    on!(on_go_match, |s, row| s
+        .submit(Action::Do(Command::GoMatch(row.max(0) as usize))));
+    on!(on_export, |s| s.export());
+    ui.on_escape(|text| viewer::escape(&text).into());
     on!(on_clear_marks, |s| s
         .submit(Action::Do(Command::ClearMarks)));
     on!(on_view_version, |s, row| s.view_version(row));

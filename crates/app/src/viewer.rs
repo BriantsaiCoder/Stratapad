@@ -1,5 +1,10 @@
+mod find;
+use find::Finder;
+pub use find::{Find, Found, Line, List, escape};
+
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher, event::ModifyKind};
 use std::{
+    ops::Range,
     path::Path,
     sync::{
         Arc,
@@ -111,6 +116,8 @@ pub const CHANGED: &str = "檔案已在外部變更，這裡仍是先前的內�
 pub const CHANGED_UNSAVED: &str = "檔案已在外部變更。未存修改仍保留，儲存時會先詢問是否覆寫。";
 pub const GONE: &str = "檔案已不在原處，內容只剩這裡。請儲存後依提示處理，或另存新檔。";
 
+const REPLACING: &str = "全部取代中";
+
 const LOST: &str = "最後的輸入沒有套用。";
 
 /// What to tell about commands that never ran.
@@ -218,6 +225,7 @@ pub struct Document {
     saving: Option<Saving>,
     ended: Option<(Ended, String)>,
     notice: Option<String>,
+    finder: Finder,
 }
 
 pub struct Frame {
@@ -245,6 +253,9 @@ pub struct Frame {
     /// Another program changed the file, but the edits stay open.
     pub conflict: bool,
     pub notice: Option<String>,
+    pub found: Found,
+    /// A short selection within a line, to look for.
+    pub picked: Option<String>,
 }
 
 impl Frame {
@@ -360,6 +371,7 @@ impl Document {
             saving: None,
             ended: None,
             notice: None,
+            finder: Finder::default(),
             job: None,
             index: None,
             count: None,
@@ -452,6 +464,12 @@ impl Document {
     }
 
     pub fn interval(&self, follow: bool) -> Duration {
+        let search = self.finder.interval(self.index.is_some());
+        let rest = self.rest(follow);
+        search.map_or(rest, |search| search.min(rest))
+    }
+
+    fn rest(&self, follow: bool) -> Duration {
         if self.job.is_some() || self.waiting || self.partial || self.saving.is_some() {
             Duration::from_millis(50)
         } else if follow {
@@ -546,6 +564,8 @@ impl Document {
         } else if self.saving.as_ref().is_some_and(|s| s.snapshot.is_none()) {
             // The version replaces whatever is typed now.
             Some("還原中")
+        } else if self.finder.replacing() {
+            Some(REPLACING)
         } else if self.version {
             Some("歷史版本")
         } else if follow {
@@ -639,46 +659,54 @@ impl Document {
                 }
                 Command::Mark(line, rows) => self.mark(line, rows, follow),
                 Command::NextMark { forward, rows } => self.next_mark(forward, rows, follow),
-                command => {
-                    let locked = self.locked(follow);
-                    if command.edits()
-                        && let Some(why) = locked
-                    {
-                        self.tell(&refusal(why));
-                        continue;
-                    }
-                    let Some(buffer) = self.index.as_mut() else {
-                        if let Command::Point { line, column, .. }
-                        | Command::Word { line, column } = command
-                        {
-                            self.home = (line, column);
-                        }
-                        continue;
-                    };
-                    if command.edits() && !buffer.dirty() {
-                        self.places = (self.caret.at, buffer.marks.clone());
-                    }
-                    self.moved |= command.reveals();
-                    self.edits += u64::from(command.edits());
-                    let lost = command.edits().then_some(LOST);
-                    match self.caret.run(buffer, command) {
-                        Ok(note) => {
-                            if let Some(note) = note {
-                                self.tell(note);
-                            }
-                        }
-                        Err(e) => {
-                            lost.into_iter().for_each(|lost| self.tell(lost));
-                            self.tell(platform::edit_error(&e));
-                        }
-                    }
-                }
+                Command::FindNext { forward, rows } => self.find_next(forward, rows, follow),
+                Command::ReplaceNext(text, rows) => self.replace_next(&text, rows, follow),
+                Command::ReplaceAll(text) => self.replace_all(&text, follow),
+                Command::GoMatch(row) => self.go_match(row),
+                Command::StopSearch => self.stop_search(),
+                Command::Export(path) => self.export(path),
+                command => self.apply(command, follow),
             }
         }
         if let Some(buffer) = self.index.as_mut() {
             self.caret.settle(buffer)?;
         }
         Ok(())
+    }
+
+    /// Run a command of the caret.
+    fn apply(&mut self, command: Command, follow: bool) {
+        if command.edits()
+            && let Some(why) = self.locked(follow)
+        {
+            return self.tell(&refusal(why));
+        }
+        if !matches!(command, Command::Copy(_) | Command::Reveal) {
+            self.finder.stay();
+        }
+        let Some(buffer) = self.index.as_mut() else {
+            if let Command::Point { line, column, .. } | Command::Word { line, column } = command {
+                self.home = (line, column);
+            }
+            return;
+        };
+        if command.edits() && !buffer.dirty() {
+            self.places = (self.caret.at, buffer.marks.clone());
+        }
+        self.moved |= command.reveals();
+        self.edits += u64::from(command.edits());
+        let lost = command.edits().then_some(LOST);
+        let result = self.caret.run(buffer, command);
+        if let Some(change) = self.caret.change.take() {
+            self.finder.edited(&change);
+        }
+        match result {
+            Ok(note) => note.into_iter().for_each(|note| self.tell(note)),
+            Err(e) => {
+                lost.into_iter().for_each(|lost| self.tell(lost));
+                self.tell(platform::edit_error(&e));
+            }
+        }
     }
 
     fn marks_mut(&mut self) -> &mut BTreeSet<u64> {
@@ -748,6 +776,11 @@ impl Document {
     fn save(&mut self, save: Save) {
         if self.saving.is_some() {
             self.tell(BUSY);
+            return;
+        }
+        if self.finder.replacing() {
+            self.tell("全部取代還在進行，所以沒有儲存。請等它完成或先停止。");
+            self.ended = Some((Ended::Cancelled, String::new()));
             return;
         }
         if save == Save::default() && !self.dirty() && !self.conflict {
@@ -830,6 +863,8 @@ impl Document {
             Some(BUSY)
         } else if follow {
             Some("跟隨檔尾時無法還原。請先停止跟隨。")
+        } else if self.finder.replacing() {
+            Some("全部取代還在進行，所以沒有還原。請等它完成或先停止。")
         } else {
             None
         };
@@ -1002,6 +1037,7 @@ impl Document {
         copy.warned = self.warned;
         copy.notice = self.notice.take();
         copy.ended = self.ended.take();
+        copy.finder.take_over(&mut self.finder);
         *self = copy;
     }
 
@@ -1032,8 +1068,9 @@ impl Document {
             self.finish_saving(saving);
             return Ok(true);
         }
+        let found = self.step_search();
         // A message needs a page that brings it.
-        if self.saving.is_some() || self.notice.is_some() {
+        if found || self.saving.is_some() || self.notice.is_some() {
             return Ok(true);
         }
         if self.waiting {
@@ -1183,14 +1220,14 @@ impl Document {
         if let Some(line) = self.leap.take().filter(|_| !follow) {
             spot = Spot::Line(line.saturating_sub(view.rows as u64 / 2).max(1));
         }
-        self.moved &= reveal;
+        self.moved &= reveal || self.finder.reached;
         if self.moved
             && !follow
             && let Some(buffer) = &self.index
             && let Some(top) = spot.line(Some(buffer.lines()), view.rows)
         {
             view.top = top;
-            self.caret.reveal(&mut view);
+            self.caret.reveal(&mut view, self.on_match());
             spot = Spot::Line(view.top);
         }
         let (page, lines) = self.locate(&mut view, &mut spot, follow, paused, cancel)?;
@@ -1263,10 +1300,19 @@ impl Document {
             .or(page.encoding)
             .unwrap_or(src.encoding());
         let locked = self.locked(follow);
+        // A changed file is reported along with the text, not instead of it.
+        let mut found = self
+            .marked(&page, view, total.is_some() && !follow, cancel)?
+            .into_iter();
+        let index = self.index.as_ref();
         let marks = self.marks();
         let looks = page.rows.iter().zip(0..).map(|(text, i)| {
+            let found = found.next().unwrap_or_default();
             let Some(line) = spot.line(None, 0).map(|top| top + i) else {
-                return Look::default();
+                return Look {
+                    found,
+                    ..Look::default()
+                };
             };
             let mut look = Look::default();
             if index.is_some() {
@@ -1274,10 +1320,16 @@ impl Document {
                 look.changed = page.changed.get(i as usize) == Some(&true);
             }
             look.marked = marks.contains(&line);
+            look.found = found;
+            // The selection says it already.
+            look.found.retain(|at| Some(*at) != look.select);
             look
         });
         let looks = looks.collect();
         let selected = index.and_then(|_| self.caret.selected());
+        let picked = self.picked();
+        let found = self.found()?;
+        let (src, index) = (&self.source, self.index.as_ref());
         Ok(Frame {
             looks,
             caret: (locked.is_none() || selected.is_some()).then_some(self.caret.at),
@@ -1286,6 +1338,8 @@ impl Document {
             locked,
             ready: index.is_some() && !follow,
             notice: self.notice.take(),
+            found,
+            picked,
             page,
             spot,
             left: view.left,
@@ -1416,6 +1470,7 @@ fn refusal(why: &str) -> String {
         "二進位檔" => "二進位檔只能閱讀，無法編輯。".into(),
         "跟隨檔尾中" => "跟隨檔尾時無法編輯。請先停止跟隨。".into(),
         "還原中" => "還原中無法編輯。完成後再試一次。".into(),
+        REPLACING => "全部取代中無法編輯。請等它完成或先停止。".into(),
         "索引未完成" => "行索引完成後才能編輯。".into(),
         why => format!("目前為唯讀（{why}）。若要修改，請選「編輯 → 允許編輯」。"),
     }

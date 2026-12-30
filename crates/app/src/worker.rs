@@ -9,7 +9,8 @@ use crate::{
     show_mode, show_page,
     ui::{self, Pad},
     viewer::{
-        BUSY, Before, CHANGED, CHANGED_UNSAVED, Document, Frame, GONE, LISTED, Spot, append, unrun,
+        BUSY, Before, CHANGED, CHANGED_UNSAVED, Document, Find, Frame, GONE, LISTED, List, Spot,
+        append, unrun,
     },
 };
 use slint::{ModelRc, SharedString, VecModel};
@@ -54,6 +55,10 @@ pub struct Request {
     pub near: Option<Near>,
     /// The window shows the list of bookmarks.
     pub listing: bool,
+    /// What to look for while the search bar is open.
+    pub find: Option<Arc<Find>>,
+    /// The part of the list of matches on screen, if the window shows it.
+    pub list: Option<List>,
     /// Counts how often the window started over with an empty list.
     pub lists: u64,
     pub encoding: Option<String>,
@@ -145,6 +150,8 @@ impl Request {
             marks: BTreeSet::new(),
             near: None,
             listing: false,
+            find: None,
+            list: None,
             lists: 0,
             encoding: None,
             generation: 0,
@@ -576,6 +583,9 @@ pub fn worker(
                 document = Some(doc);
             }
             let doc = document.as_mut().unwrap();
+            // Tabs behind the active one hold no matches.
+            let find = req.find.clone().filter(|_| !req.hidden);
+            doc.look_for(&find, req.list, follow);
             doc.run(waiting.take().unwrap_or_default(), follow)?;
             if req.hidden {
                 doc.put_away();
@@ -586,6 +596,7 @@ pub fn worker(
                 .map(Some)
         };
         let mut result = read();
+        let reached = document.as_mut().is_some_and(Document::take_reached);
         let mut ended = document.as_mut().and_then(Document::take_ended);
         let busy = document.as_ref().is_some_and(Document::saving);
         if to_restore && !busy && ended.is_none() {
@@ -611,6 +622,8 @@ pub fn worker(
         // Otherwise the reader has left this document in the meantime.
         if latest.generation == generation {
             latest.dirty = req.dirty;
+            // This page may be given up for a later one, which has to show it, too.
+            latest.reveal |= reached;
             if latest.hidden && latest.edited.is_some_and(|r| r <= req.revision) {
                 // No page will come that answers it.
                 latest.edited = None;
@@ -748,6 +761,9 @@ pub fn worker(
                     pending.total = frame.total;
                     // The caret is on this page, so later ones may stay as they are.
                     pending.reveal = false;
+                    if let (Some(asked), Some(list)) = (&mut pending.list, &frame.found.list) {
+                        asked.first = list.first;
+                    }
                     pending.settle();
                     show_mode(&ui, &pending);
                     drop(pending);

@@ -71,7 +71,16 @@ fn options_decide_what_matches() {
     assert_eq!(starts("err", word), [0, 18, 30, 34]);
     assert_eq!(starts("(err)", word), [17]);
     // One that is refused does not hide the next one.
-    let same = |text: &str| find(text, "中中", Options { word: true, ..PLAIN });
+    let same = |text: &str| {
+        find(
+            text,
+            "中中",
+            Options {
+                word: true,
+                ..PLAIN
+            },
+        )
+    };
     assert_eq!(same("中中中 中中，中中_ é中中 中中\u{301}"), [10..16]);
     assert_eq!(find("a-a-a -a", "a-a", word), [0..3]);
     // A lone CR ends a line as well.
@@ -193,7 +202,14 @@ fn a_literal_word_is_the_same_as_in_a_pattern() {
             ..PLAIN
         };
         let find = |options| query(wanted, options).find(text);
-        assert_eq!(find(word), find(Options { regex: true, ..word }), "{wanted}");
+        assert_eq!(
+            find(word),
+            find(Options {
+                regex: true,
+                ..word
+            }),
+            "{wanted}"
+        );
     }
 }
 

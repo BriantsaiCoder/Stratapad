@@ -16,6 +16,7 @@ unsafe_code = "deny"
 
 [dependencies]
 stratapad-core = { path = "../core" }
+stratapad-search = { path = "../search" }
 stratapad-session = { path = "../session" }
 tracing = { version = "0.1.45", default-features = false, features = ["std"] }
 slint = { version = "1.19.1", default-features = false, features = ["std", "backend-winit", "compat-1-2","unstable-winit-030"] }
