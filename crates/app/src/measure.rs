@@ -50,6 +50,9 @@ impl std::io::Write for Lines {
     }
 }
 
+/// Lines that wait for stderr. More than that are dropped.
+const QUEUED: usize = 64;
+
 /// Write the events of all threads to stderr. Diagnostics are best effort:
 /// neither drawing nor file work may wait for a terminal or a pipe consumer,
 /// even during shutdown.
@@ -58,7 +61,7 @@ fn diagnostics() {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(tracing::level_filters::LevelFilter::INFO);
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(QUEUED);
     let sink = tracing_subscriber::fmt()
         .without_time()
         .with_target(false)
@@ -125,7 +128,7 @@ fn ordinary_diagnostics_never_wait_for_stderr() {
     let lock = std::io::stderr().lock();
     let (done, finished) = std::sync::mpsc::channel();
     let writer = std::thread::spawn(move || {
-        for _ in 0..8 {
+        for _ in 0..4 * QUEUED {
             report("open", "sample".into());
         }
         let _ = done.send(());

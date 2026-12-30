@@ -896,7 +896,14 @@ impl Document {
         if let Err(e) = &result
             && !saving.cancel.load(Ordering::Relaxed)
         {
-            tracing::warn!("cannot write {}: {e}", saving.path.display());
+            let path = saving.path.display();
+            match &told {
+                // Another file can be to blame, and only the text says which step it was.
+                Some(told) if saving.snapshot.is_none() => {
+                    tracing::warn!("cannot restore {path}: {e} ({told})");
+                }
+                _ => tracing::warn!("cannot write {path}: {e}"),
+            }
         }
         let Some(snapshot) = &saving.snapshot else {
             return self.finish_restoring(result, told);
@@ -1553,7 +1560,12 @@ mod tests {
         let mut doc = Document::open(&path, None, tx).unwrap();
         resume(&mut doc, Shelf::missing());
         let (ended, told) = edit(&mut doc);
-        assert!(ended == Ended::Saved && told.unwrap().contains("舊版無法保留"));
+        let told = told.unwrap();
+        assert!(ended == Ended::Saved && told.contains("舊版無法保留"));
+        assert!(
+            told.contains("還沒有準備好") && !told.contains("磁碟"),
+            "{told}"
+        );
         assert!(edit(&mut doc).1.unwrap().contains("舊版無法保留"));
         assert_eq!(fs::read_to_string(&path).unwrap(), "xxxxone\n");
     }

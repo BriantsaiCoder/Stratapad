@@ -433,21 +433,24 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     let (weak, first) = (ui.as_weak(), Rc::downgrade(&shell));
-    // The shell stays on this thread, which runs this after the first events.
-    slint::Timer::single_shot(std::time::Duration::ZERO, move || {
-        let (Some(ui), Some(shell)) = (weak.upgrade(), first.upgrade()) else {
-            return;
-        };
+    slint::spawn_local(async move {
+        let Some(ui) = weak.upgrade() else { return };
+        // The event loop creates the window. Without it none of this has an effect.
+        if let Err(error) = ui.window().winit_window().await {
+            tracing::error!(%error, "cannot set up the window");
+        }
         if probe {
             measure::select_monitor(&ui);
         }
         platform::fit_window(ui.window());
-        let holds = shell.clone();
-        platform::hold_sign_out(ui.window(), move || holds.holds());
-        if let Some(path) = path {
+        let holds = first.clone();
+        platform::hold_sign_out(ui.window(), move || {
+            holds.upgrade().is_some_and(|shell| shell.holds())
+        });
+        if let (Some(shell), Some(path)) = (first.upgrade(), path) {
             shell.open(path);
         }
-    });
+    })?;
     let result = slint::run_event_loop();
     // Also handle an event loop error or benchmark-initiated exit.
     let threads = shell.threads();

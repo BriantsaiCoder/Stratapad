@@ -8,20 +8,29 @@ use std::{
 use stratapad_core::{SaveError, Snapshot};
 use stratapad_session::{History, Kept, Rules, Settings, Store};
 
-/// Nobody knows whether the reader wants former versions. This is no error of
-/// the file that is saved.
+/// Why no version can be kept at all. This is no error of the file that is saved.
 #[derive(Debug)]
-pub struct Unset(io::Error);
+pub struct Halted {
+    /// What the reader gets to see.
+    pub told: &'static str,
+    why: String,
+}
 
-impl std::fmt::Display for Unset {
+impl std::fmt::Display for Halted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "the settings cannot be read: {}", self.0)
+        f.write_str(&self.why)
     }
 }
 
-impl std::error::Error for Unset {}
+impl std::error::Error for Halted {}
+
+fn halted(told: &'static str, why: String) -> io::Error {
+    io::Error::other(Halted { told, why })
+}
 
 pub const UNSET: &str = "設定檔無法讀取，所以暫停保留舊版。請到「設定 → 資料與隱私」確認設定。";
+const MISSING: &str =
+    "本機歷史還沒有準備好。請稍後再試；若仍出現這個訊息，請確認帳戶的資料位置可以使用。";
 
 #[derive(Default)]
 enum State {
@@ -67,7 +76,9 @@ impl Shelf {
     ) -> Result<Option<Kept>, E> {
         let (store, settings) = match &*lock(&self.0.state) {
             State::Unused => return Ok(None),
-            State::Missing => return Err(io::Error::other("no folder for former versions").into()),
+            State::Missing => {
+                return Err(halted(MISSING, "no folder for former versions yet".into()).into());
+            }
             State::Ready(store, settings) => (store.clone(), settings.clone()),
         };
         if !settings.history {
@@ -77,7 +88,7 @@ impl Shelf {
         // nothing may be kept.
         let (saved, error) = store.settings();
         if let Some(e) = error {
-            return Err(io::Error::other(Unset(e)).into());
+            return Err(halted(UNSET, format!("the settings cannot be read: {e}")).into());
         }
         let settings = settings.stricter(saved);
         if !settings.history {

@@ -1,7 +1,7 @@
 mod clipboard;
 pub mod text;
 
-use crate::shelf::{UNSET, Unset};
+use crate::shelf::Halted;
 
 pub use clipboard::{copy, paste};
 
@@ -25,8 +25,8 @@ pub fn edit_error(e: &std::io::Error) -> &'static str {
 /// Why a save failed and what helps.
 pub fn save_error(e: &std::io::Error) -> &'static str {
     use std::io::ErrorKind;
-    if e.get_ref().is_some_and(|e| e.is::<Unset>()) {
-        return UNSET;
+    if let Some(halted) = e.get_ref().and_then(|e| e.downcast_ref::<Halted>()) {
+        return halted.told;
     }
     if in_use(e) {
         return "檔案正由其他程式使用。請關閉該程式後重試，或另存新檔。";
