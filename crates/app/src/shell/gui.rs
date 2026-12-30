@@ -920,12 +920,14 @@ fn two_windows_do_not_undo_each_others_settings(desk: &Desk) {
     // A change that could not be written is made up for by the next one.
     let config = desk.dir.join("config");
     let away = desk.dir.join("away");
-    fs::rename(&config, &away).unwrap();
+    // Windows refuses while anything, such as a virus scanner, has a file in it
+    // open. What this program itself never closes still fails here.
+    desk.until(|_| fs::rename(&config, &away).is_ok());
     fs::write(&config, "in the way").unwrap();
     assert_eq!(desk.shell.exclude("*.three"), "");
     desk.shell.flush();
     fs::remove_file(&config).unwrap();
-    fs::rename(&away, &config).unwrap();
+    desk.until(|_| fs::rename(&away, &config).is_ok());
     assert_eq!(desk.shell.exclude("*.four"), "");
     desk.shell.flush();
     let exclude = store.settings().0.exclude;
