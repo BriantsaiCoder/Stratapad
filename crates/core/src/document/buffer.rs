@@ -131,6 +131,29 @@ impl Excerpt {
     pub fn offset(&self, at: usize) -> u64 {
         self.slice.offset(at)
     }
+    /// The place in the text of a position in the document.
+    pub fn find(&self, at: u64) -> usize {
+        let text = self.text();
+        let mut starts = text.char_indices().map(|c| c.0);
+        starts
+            .find(|&i| self.offset(i) >= at)
+            .unwrap_or(text.len())
+    }
+    /// The text as a page shows it, up to this many columns.
+    pub fn shown(&self, width: usize) -> String {
+        let mut page = Page {
+            rows: vec![String::new()],
+            ..Page::default()
+        };
+        let view = Viewport {
+            top: 1,
+            left: 0,
+            rows: 1,
+            width,
+        };
+        page.append(self.text(), &mut 0, view);
+        page.rows.remove(0)
+    }
     /// The columns that parts of the text take. The parts are in order.
     pub fn columns(&self, parts: &[Range<usize>]) -> Vec<(usize, usize)> {
         let text = self.text();
@@ -541,8 +564,14 @@ impl Buffer {
     }
 
     /// Replace many ranges in one step. The text must be the one that the
-    /// replacement was made for.
-    pub fn replace(&mut self, new: Replacement, caret: Range<u64>, after: u64) -> io::Result<()> {
+    /// replacement was made for. Return the position that a line and a column
+    /// have in the new text.
+    pub fn replace(
+        &mut self,
+        new: Replacement,
+        caret: Range<u64>,
+        (line, column): (u64, usize),
+    ) -> io::Result<u64> {
         if !Arc::ptr_eq(&new.from, &self.pieces) {
             return Err(invalid("the document has changed"));
         }
@@ -553,7 +582,7 @@ impl Buffer {
             here: self.pieces.len(),
             other: new.pieces,
             before: caret,
-            after,
+            after: 0,
             moves: new.moves,
         };
         drop(new.from);
@@ -563,7 +592,11 @@ impl Buffer {
             .for_each(|lines| lines.run(&mut self.marks));
         self.forget_redo();
         self.undo.push(step);
-        Ok(())
+        let after = self.at(line.min(self.lines()), column)?;
+        if let Some(step) = self.undo.last_mut() {
+            step.after = after;
+        }
+        Ok(after)
     }
 
     /// Return the selection from before the step, and what changed.
@@ -997,19 +1030,38 @@ impl Buffer {
         Ok((slice, column))
     }
 
-    /// The row, or the part of a long one that holds some columns.
-    pub fn excerpt(&mut self, row: Row, columns: Range<usize>) -> io::Result<Excerpt> {
-        let cancel = AtomicBool::new(false);
+    /// The rows on screen as they are in the document.
+    pub fn excerpts(&mut self, view: Viewport, cancel: &AtomicBool) -> io::Result<Vec<Excerpt>> {
         let mut block = Block::default();
+        let mut start = self.offset(view.top)?;
+        let last = (view.top + view.rows as u64 - 1).min(self.lines());
+        let mut excerpts = Vec::with_capacity(view.rows);
+        for line in view.top..=last {
+            let row = self.row_at(&mut block, start, line, cancel)?;
+            let columns = view.left..view.left + view.width;
+            excerpts.push(self.excerpt(&mut block, row, columns, cancel)?);
+            start = row.next;
+        }
+        Ok(excerpts)
+    }
+
+    /// The row, or the part of a long one that holds some columns.
+    fn excerpt(
+        &mut self,
+        block: &mut Block,
+        row: Row,
+        columns: Range<usize>,
+        cancel: &AtomicBool,
+    ) -> io::Result<Excerpt> {
         let (mut column, mut from, mut to) = (0, row.start, row.end);
         if row.end - row.start >= SAMPLE as u64 {
-            let (k, last) = self.reach(&mut block, row, Goal::Column(columns.end), &cancel)?;
-            let (_, first) = self.reach(&mut block, row, Goal::Column(columns.start), &cancel)?;
+            let (k, last) = self.reach(block, row, Goal::Column(columns.end), cancel)?;
+            let (_, first) = self.reach(block, row, Goal::Column(columns.start), cancel)?;
             let cells = &self.longs[k].cells;
             (column, from) = cells[first.saturating_sub(1)];
             to = cells.get(last + 1).map_or(row.end, |c| c.1);
         }
-        let slice = self.slice(&mut block, from, to, u64::MAX, &cancel)?;
+        let slice = self.slice(block, from, to, u64::MAX, cancel)?;
         Ok(Excerpt { slice, column })
     }
 

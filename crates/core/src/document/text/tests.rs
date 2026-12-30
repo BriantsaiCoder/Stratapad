@@ -79,19 +79,19 @@ fn replaced_ranges_are_one_step_and_an_empty_line_can_close() {
         };
         let late = plan(&buffer).unwrap();
         let new = plan(&buffer).unwrap();
-        buffer.replace(new, 1..2, 3).unwrap();
+        assert_eq!(buffer.replace(new, 1..2, (2, 1)).unwrap(), 6);
         assert_eq!(all(&buffer), "yy1\r\nx2 y\r\nyy");
         assert_eq!((buffer.lines(), buffer.dirty()), (3, true));
         assert!(buffer.marks.iter().eq(&[2, 3]));
         assert!(
-            buffer.replace(late, 0..0, 0).is_err(),
+            buffer.replace(late, 0..0, (1, 0)).is_err(),
             "made for other text"
         );
         let (caret, change) = buffer.undo().unwrap();
         assert_eq!((caret, all(&buffer).as_str()), (1..2, "x1\rx\nx2 x\r\nx"));
         assert_eq!((change.added, buffer.dirty()), (12, false));
         assert!(buffer.marks.iter().eq(&[2, 3, 4]));
-        assert_eq!(buffer.redo().unwrap().0, 3);
+        assert_eq!(buffer.redo().unwrap().0, 6);
         assert_eq!(all(&buffer), "yy1\r\nx2 y\r\nyy");
     });
 }
@@ -171,7 +171,7 @@ proptest! {
                 &never,
                 &AtomicU64::new(0),
             );
-            buffer.replace(plan.unwrap(), 0..0, 0).unwrap();
+            buffer.replace(plan.unwrap(), 0..0, (1, 0)).unwrap();
             let after = before.replace(['a', '中'], new);
             assert_eq!(all(&buffer), after);
             // A buffer that reads the text anew has to agree.

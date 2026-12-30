@@ -52,6 +52,9 @@ pub enum ReplaceError {
 
 pub struct Query {
     matcher: RegexMatcher,
+    /// Finds a sign of a word, if plain text has to be a whole one. The matcher
+    /// would do without its fast search for that text.
+    sign: Option<RegexMatcher>,
     regex: bool,
 }
 
@@ -101,7 +104,7 @@ impl Query {
         }
         let matcher = RegexMatcherBuilder::new()
             .case_insensitive(!options.case)
-            .word(options.word)
+            .word(options.word && options.regex)
             .fixed_strings(!options.regex)
             .multi_line(true)
             .crlf(true)
@@ -113,8 +116,11 @@ impl Query {
         if matcher.line_terminator().is_none() {
             return Err(QueryError::WholeText);
         }
+        let sign = (options.word && !options.regex)
+            .then(|| RegexMatcher::new(r"\w").expect("a valid pattern"));
         Ok(Self {
             matcher,
+            sign,
             regex: options.regex,
         })
     }
@@ -150,6 +156,28 @@ impl Query {
         })
     }
 
+    fn find_at(&self, text: &[u8], mut at: usize) -> Option<Match> {
+        loop {
+            let found = self.matcher.find_at(text, at).ok()??;
+            let Some(sign) = &self.sign else {
+                return Some(found);
+            };
+            let word = |part: &[u8]| match part {
+                [b] if b.is_ascii() => b.is_ascii_alphanumeric() || *b == b'_',
+                part => sign.is_match(part).expect("no limit"),
+            };
+            let (start, end) = (found.start(), found.end());
+            let before = (start.saturating_sub(4)..start).rev();
+            let mut before = before.skip_while(|&i| text[i] & 0xc0 == 0x80);
+            let before = before.next().unwrap_or(start);
+            let after = next_char(text, end).min(text.len());
+            if !word(&text[before..start]) && !word(&text[end..after]) {
+                return Some(found);
+            }
+            at = next_char(text, start);
+        }
+    }
+
     /// Report each match that starts in the range, with the position where the
     /// search for it began. Return where the last one ends.
     fn scan(
@@ -160,7 +188,7 @@ impl Query {
     ) -> usize {
         let (mut at, mut done, mut last) = (range.start, range.start, None);
         while at <= text.len()
-            && let Ok(Some(m)) = self.matcher.find_at(text, at)
+            && let Some(m) = self.find_at(text, at)
             && m.start() < range.end
         {
             let (start, end) = (m.start(), m.end());
@@ -194,7 +222,7 @@ impl Query {
     /// The text for a match that is in a part of a line, or None if there is
     /// no such match.
     pub fn expand(&self, text: &str, at: Range<usize>, new: &Template) -> Option<String> {
-        let found = self.matcher.find_at(text.as_bytes(), at.start).ok()??;
+        let found = self.find_at(text.as_bytes(), at.start)?;
         if (found.start(), found.end()) != (at.start, at.end) {
             return None;
         }

@@ -1,7 +1,7 @@
 use super::*;
 use proptest::prelude::*;
 use std::path::Path;
-use stratapad_core::{Buffer, Edit, FileSource};
+use stratapad_core::{Buffer, Edit, FileSource, Viewport};
 
 const NEVER: AtomicBool = AtomicBool::new(false);
 
@@ -70,6 +70,10 @@ fn options_decide_what_matches() {
     let word = Options { word: true, ..any };
     assert_eq!(starts("err", word), [0, 18, 30, 34]);
     assert_eq!(starts("(err)", word), [17]);
+    // One that is refused does not hide the next one.
+    let same = |text: &str| find(text, "中中", Options { word: true, ..PLAIN });
+    assert_eq!(same("中中中 中中，中中_ é中中 中中\u{301}"), [10..16]);
+    assert_eq!(find("a-a-a -a", "a-a", word), [0..3]);
     // A lone CR ends a line as well.
     let regex = Options { regex: true, ..any };
     assert_eq!(starts("^err$", regex), [30, 34]);
@@ -161,7 +165,7 @@ fn groups_fill_the_new_text() {
         let (all, count) = query
             .replace(&buffer.now(), &new, &NEVER, &progress)
             .unwrap();
-        buffer.replace(all, 0..0, 0).unwrap();
+        buffer.replace(all, 0..0, (1, 0)).unwrap();
         let text = buffer.text(0..buffer.len(), &NEVER).unwrap();
         assert_eq!((count, text.as_str()), (3, "12/2026$-31 文/中$\r\n2/1$-3"));
     });
@@ -176,6 +180,21 @@ fn a_group_with_damaged_text_replaces_nothing() {
         let failed = query.replace(&buffer.now(), &new, &NEVER, &progress);
         assert!(matches!(failed.err(), Some(ReplaceError::Damaged(3))));
     });
+}
+
+/// The library only asks for the sides of a match, so the two ways to look for
+/// a word have to agree.
+#[test]
+fn a_literal_word_is_the_same_as_in_a_pattern() {
+    let text = "中文 a中 中_ é中,中 \u{200d}中 ‿中 中\u{301} 1中 (中) 中\n中";
+    for wanted in ["中", "a中", "é"] {
+        let word = Options {
+            word: true,
+            ..PLAIN
+        };
+        let find = |options| query(wanted, options).find(text);
+        assert_eq!(find(word), find(Options { regex: true, ..word }), "{wanted}");
+    }
 }
 
 proptest! {
@@ -211,9 +230,13 @@ proptest! {
             let query = query(pattern, REGEX);
             let found = search(&query, buffer);
             let mut want = Vec::new();
-            for line in 1..=buffer.lines() {
-                let row = buffer.row(line).unwrap();
-                let part = buffer.excerpt(row, 0..usize::MAX).unwrap();
+            let whole = Viewport {
+                top: 1,
+                left: 0,
+                rows: 99,
+                width: 999,
+            };
+            for part in buffer.excerpts(whole, &NEVER).unwrap() {
                 let found = query.find(part.text());
                 want.extend(found.iter().map(|m| part.offset(m.start)..part.offset(m.end)));
             }
