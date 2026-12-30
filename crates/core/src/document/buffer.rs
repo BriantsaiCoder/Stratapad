@@ -217,6 +217,34 @@ pub(super) fn endings(text: &[u8]) -> impl Iterator<Item = usize> {
         .map(|i| i + 1)
 }
 
+/// How much text two lists of pieces share from one end on.
+fn shared<'a>(
+    a: impl IntoIterator<Item = &'a Piece>,
+    b: impl IntoIterator<Item = &'a Piece>,
+    back: bool,
+) -> u64 {
+    let (mut a, mut b) = (a.into_iter().copied(), b.into_iter().copied());
+    let (mut p, mut q, mut size) = (a.next(), b.next(), 0);
+    let edge = |p: &Piece| (p.added, if back { p.start + p.len } else { p.start });
+    while let (Some(one), Some(other)) = (&mut p, &mut q)
+        && edge(one) == edge(other)
+    {
+        let len = one.len.min(other.len);
+        size += len;
+        for piece in [&mut *one, &mut *other] {
+            piece.len -= len;
+            piece.start += if back { 0 } else { len };
+        }
+        if one.len == 0 {
+            p = a.next();
+        }
+        if q.is_some_and(|q| q.len == 0) {
+            q = b.next();
+        }
+    }
+    size
+}
+
 fn places(pieces: &[Piece]) -> Vec<usize> {
     let mut places: Vec<_> = (0..pieces.len()).collect();
     places.sort_unstable_by_key(|&i| (pieces[i].added, pieces[i].start));
@@ -669,14 +697,21 @@ impl Buffer {
     fn swap(&mut self, step: &mut Step) -> Change {
         let range = step.at..step.at + step.here;
         let start = self.base(range.start).0;
-        let old = start..self.base(range.end).0;
+        let mut old = start..self.base(range.end).0;
         step.here = step.other.len();
         let pieces = Arc::make_mut(&mut self.pieces);
         step.other = pieces.splice(range, step.other.drain(..)).collect();
         self.longs.clear();
         self.count(step.at);
         self.seal();
-        let added = self.base(step.at + step.here).0 - start;
+        let mut added = self.base(step.at + step.here).0 - start;
+        // Pieces that were only cut hold text that stays.
+        let (was, is) = (&step.other, &self.pieces[step.at..step.at + step.here]);
+        let head = shared(was, is, false);
+        let most = added.min(old.end - old.start) - head;
+        let tail = shared(was.iter().rev(), is.iter().rev(), true).min(most);
+        old = old.start + head..old.end - tail;
+        added -= head + tail;
         Change { old, added }
     }
 

@@ -9,8 +9,8 @@ use crate::{
     show_mode, show_page,
     ui::{self, Pad},
     viewer::{
-        BUSY, Before, CHANGED, CHANGED_UNSAVED, Document, Find, Frame, GONE, LISTED, List, Spot,
-        append, unrun,
+        BUSY, Before, CHANGED, CHANGED_UNSAVED, Document, Find, Frame, GONE, LISTED, List, Listed,
+        Spot, append, unrun,
     },
 };
 use slint::{ModelRc, SharedString, VecModel};
@@ -300,6 +300,18 @@ impl Request {
     pub fn tell(&mut self, message: &str) {
         self.notice = Some(append(self.notice.as_deref().unwrap_or_default(), message));
     }
+
+    /// Take over which part of a list is shown, unless the reader has moved it
+    /// or looks for something else by now.
+    fn scrolled(&mut self, asked: &Self, shown: Option<&Listed>) {
+        if self.find == asked.find
+            && let (Some(list), Some(shown)) = (&mut self.list, shown)
+            && asked.list.is_some_and(|asked| asked.first == list.first)
+        {
+            list.first = shown.first;
+        }
+    }
+
     /// Whether the reader has seen this error already. A dismissed one returns
     /// only for a new input, another message or after a page.
     fn repeats(&self, error: Option<&'static str>) -> bool {
@@ -662,10 +674,12 @@ pub fn worker(
                 if latest.marks != *marks {
                     latest.marks = marks.clone();
                 }
-                if let Ok(Some(frame)) = &result
-                    && let Some(near) = doc.near(frame.spot)
-                {
-                    latest.near = Some(near);
+                if let Ok(Some(frame)) = &result {
+                    // This page may be given up, but the list went on.
+                    latest.scrolled(&req, frame.found.list.as_ref());
+                    if let Some(near) = doc.near(frame.spot) {
+                        latest.near = Some(near);
+                    }
                 }
             }
             if let (Some((Ended::Saved, _)), Some(doc)) = (&ended, &document) {
@@ -783,9 +797,6 @@ pub fn worker(
                     pending.total = frame.total;
                     // The caret is on this page, so later ones may stay as they are.
                     pending.reveal = false;
-                    if let (Some(asked), Some(list)) = (&mut pending.list, &frame.found.list) {
-                        asked.first = list.first;
-                    }
                     pending.settle();
                     show_mode(&ui, &pending);
                     drop(pending);
@@ -1096,6 +1107,28 @@ mod tests {
         req.answered = req.input;
         req.tell("another");
         assert!(!req.repeats(gone), "it brings the message");
+    }
+
+    #[test]
+    fn the_list_goes_on_from_the_match_unless_the_reader_moved_it() {
+        let mut req = Request::initial(Instant::now());
+        req.find = Some(Arc::default());
+        req.list = Some(List { first: 3, rows: 5 });
+        let asked = req.clone();
+        let shown = Listed {
+            first: 40,
+            ..Listed::default()
+        };
+        req.scrolled(&asked, Some(&shown));
+        assert_eq!(req.list.unwrap().first, 40);
+        req.list = Some(List { first: 7, rows: 5 });
+        req.scrolled(&asked, Some(&shown));
+        assert_eq!(req.list.unwrap().first, 7);
+        // The list of another search starts at its top.
+        req.list = asked.list;
+        req.find = None;
+        req.scrolled(&asked, Some(&shown));
+        assert_eq!(req.list.unwrap().first, 3);
     }
 
     #[test]

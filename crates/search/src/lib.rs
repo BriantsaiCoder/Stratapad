@@ -21,7 +21,8 @@ pub const KEPT: usize = 1_000_000;
 /// A longer text could match more than is looked at behind a cut in a line.
 const SHORT: usize = 16_000;
 
-/// Some patterns would keep many times as much to be faster.
+/// For a pattern, and for what it keeps to be faster. Some would take many
+/// times as much, and be very slow if only the second was limited.
 const MEMORY: usize = 10 << 20;
 /// The library reports this in the same way as a mistake.
 const TOO_LARGE: &str = "compiled regex exceeds size limit";
@@ -137,9 +138,12 @@ impl Walk<'_> {
 
 /// The start of the next character. Damaged text has none, so go on by bytes.
 fn next_char(text: &[u8], at: usize) -> usize {
-    let rest = text.get(at + 1..).unwrap_or_default();
-    let inside = rest.iter().take(3).take_while(|b| **b & 0xc0 == 0x80);
-    at + 1 + inside.count()
+    let rest = &text[at.min(text.len())..text.len().min(at + 4)];
+    let first = rest
+        .utf8_chunks()
+        .next()
+        .and_then(|c| c.valid().chars().next());
+    at + first.map_or(1, char::len_utf8)
 }
 
 fn line_ending(text: &[u8]) -> bool {
@@ -157,6 +161,7 @@ impl Query {
             .fixed_strings(!options.regex)
             .multi_line(true)
             .crlf(true)
+            .size_limit(MEMORY)
             .dfa_size_limit(MEMORY)
             .build(text)
             .map_err(|e| match e.kind() {
@@ -226,7 +231,8 @@ impl Query {
         let Some(sign) = &self.sign else { return true };
         let word = |part: &[u8]| match part {
             [b] if b.is_ascii() => b.is_ascii_alphanumeric() || *b == b'_',
-            part => sign.is_match(part).expect("no limit"),
+            // What is damaged is no part of a word.
+            part => str::from_utf8(part).is_ok() && sign.is_match(part).expect("no limit"),
         };
         let before = (start.saturating_sub(4)..start).rev();
         let mut before = before.skip_while(|&i| text[i] & 0xc0 == 0x80);

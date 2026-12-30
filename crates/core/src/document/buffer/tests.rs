@@ -77,6 +77,37 @@ fn all(buffer: &Buffer) -> String {
         .unwrap()
 }
 
+/// Undo or redo, and see that nothing beside the reported change is different.
+fn retrace(buffer: &mut Buffer, undo: bool) -> bool {
+    let now = buffer.now();
+    let change = if undo {
+        buffer.undo().map(|c| c.1)
+    } else {
+        buffer.redo().map(|c| c.1)
+    };
+    let Some(Change { old, added }) = change else {
+        return false;
+    };
+    let raw = |now: &Snapshot, range: Range<u64>| -> Vec<(bool, u64)> {
+        let units = |p: Piece| (p.start..p.start + p.len).map(move |at| (p.added, at));
+        let units = now.pieces.iter().copied().flat_map(units);
+        let size = (range.end - range.start) as usize;
+        units.skip(range.start as usize).take(size).collect()
+    };
+    let new = buffer.now();
+    let (from, to) = (old.end, old.start + added);
+    assert_eq!(raw(&now, 0..old.start), raw(&new, 0..old.start));
+    assert_eq!(raw(&now, from..now.bytes()), raw(&new, to..new.bytes()));
+    // Something is different at both ends of it.
+    let ends = |now: &Snapshot, range: Range<u64>| {
+        let units = raw(now, range);
+        (units.first().copied(), units.last().copied())
+    };
+    let (was, is) = (ends(&now, old.clone()), ends(&new, old.start..to));
+    assert!(old.is_empty() || added == 0 || was.0 != is.0 && was.1 != is.1);
+    true
+}
+
 fn shown(row: &str, view: Viewport) -> String {
     let mut page = Page {
         rows: vec![String::new()],
@@ -210,13 +241,13 @@ proptest! {
                         }
                     }
                     Action::Undo => {
-                        prop_assert_eq!(buffer.undo().is_some(), !undo.is_empty());
+                        prop_assert_eq!(retrace(&mut buffer, true), !undo.is_empty());
                         if let Some(old) = undo.pop() {
                             redo.push(std::mem::replace(&mut model, old));
                         }
                     }
                     Action::Redo => {
-                        prop_assert_eq!(buffer.redo().is_some(), !redo.is_empty());
+                        prop_assert_eq!(retrace(&mut buffer, false), !redo.is_empty());
                         if let Some(new) = redo.pop() {
                             undo.push(std::mem::replace(&mut model, new));
                         }

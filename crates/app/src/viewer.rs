@@ -1,6 +1,6 @@
 mod find;
 use find::Finder;
-pub use find::{Find, Found, Line, List, escape, grouped};
+pub use find::{Find, Found, Line, List, Listed, escape, grouped};
 
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher, event::ModifyKind};
 use std::{
@@ -772,6 +772,7 @@ impl Document {
             self.tell("這個檔案沒有書籤。按 Ctrl+F2 或點行號可加入。");
             return;
         };
+        self.finder.stay();
         match self.index.as_mut() {
             Some(buffer) => match self.caret.place(buffer, (line, 0)) {
                 Ok(()) => self.moved = true,

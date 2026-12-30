@@ -629,7 +629,7 @@ slint::slint! {
                     height: self.preferred-height;
                     HorizontalLayout {
                         spacing: 4px;
-                        Chip { text: root.replacing ? "▲" : "▼"; name: "顯示取代"; key: root.mac ? "⌥⌘F" : "Ctrl+H"; toggles: true; on: root.replacing; clicked => { root.replacing = !root.replacing; } }
+                        Chip { text: root.replacing ? "▲" : "▼"; name: "顯示或隱藏取代"; key: root.mac ? "⌥⌘F" : "Ctrl+H"; toggles: true; on: root.replacing; clicked => { root.replacing = !root.replacing; } }
                         query := LineEdit {
                             enabled: bar.open;
                             placeholder-text: "搜尋文字";
@@ -668,7 +668,7 @@ slint::slint! {
                         }
                         Chip { text: "取代"; name: "取代這一筆"; enabled: query.text != "" && root.editable; clicked => { root.replace(other.text); } }
                         Chip { text: "全部取代"; name: "全部取代"; enabled: query.text != "" && root.editable; clicked => { root.replace-all(other.text); } }
-                        Text { text: root.editable || !root.ready ? "" : "唯讀，無法取代"; vertical-alignment: center; overflow: elide; min-width: 0px; horizontal-stretch: 1; }
+                        Text { text: root.editable || !root.ready ? "" : "目前不能編輯，無法取代"; vertical-alignment: center; overflow: elide; min-width: 0px; horizontal-stretch: 1; }
                     }
                 }
                 if root.composing: TouchArea { }

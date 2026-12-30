@@ -103,6 +103,8 @@ fn a_query_that_cannot_work_says_why() {
     assert!(matches!(error("(a", REGEX), Some(QueryError::Syntax(_))));
     assert_eq!(error("(a", PLAIN), None);
     assert_eq!(error(r"(\w{100}){100}", REGEX), Some(QueryError::TooLarge));
+    // Without a limit for its size, this would be many times slower.
+    assert_eq!(error(r"\w{1000}", REGEX), Some(QueryError::TooLarge));
     let groups = query("(?<name>a)(b)", REGEX);
     let error = |text: &str| groups.template(text).err();
     assert_eq!(error("$name ${2}x $$3 $"), None);
@@ -250,6 +252,40 @@ fn damaged_bytes_hide_no_match_beside_them() {
         let bytes = query("(?-u:[\\x80-\\xff])", REGEX);
         let found = all(&search(&bytes, buffer));
         assert_eq!(found, [2..3, 10..11, 11..12]);
+    });
+}
+
+#[test]
+fn damaged_bytes_are_passed_one_by_one() {
+    open(
+        b"-\x80a\n\xe4\xb8\x80\x80\n\xc3\xa9\x80ab",
+        "utf-8",
+        |buffer| {
+            let find = |text, options| all(&search(&query(text, options), buffer));
+            let starts: Vec<_> = find("x*", REGEX).iter().map(|m| m.start).collect();
+            assert_eq!(starts, [0, 1, 2, 3, 4, 7, 8, 9, 11, 12, 13, 14]);
+            assert_eq!(find("(?-u:\\x80)", REGEX), [1..2, 7..8, 11..12]);
+            // The letter before the damaged byte is not a part of this word.
+            let word = Options {
+                word: true,
+                ..PLAIN
+            };
+            assert_eq!(find("ab", word), std::slice::from_ref(&(12..14)));
+        },
+    );
+}
+
+#[test]
+fn one_match_is_judged_like_all_of_them() {
+    // What is before the line decides how a damaged byte is read.
+    open(b"\n\x80\xf0\x9f\x98\x80", "utf-8", |buffer| {
+        let query = query("\\B.", REGEX);
+        let new = query.template("x").unwrap();
+        for m in all(&search(&query, buffer)) {
+            let done = query.expand(&buffer.now(), 1, m.clone(), &new).unwrap();
+            assert_eq!(done.as_deref(), Some("x"), "{m:?}");
+        }
+        assert_eq!(all(&search(&query, buffer)), std::slice::from_ref(&(2..6)));
     });
 }
 

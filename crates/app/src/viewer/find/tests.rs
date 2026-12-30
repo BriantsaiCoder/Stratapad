@@ -440,6 +440,33 @@ fn the_last_request_for_a_match_counts() {
     desk.doc.run(vec![away], false).unwrap();
     desk.settle();
     assert_eq!(desk.doc.caret.range(), 6..8);
+    // A bookmark, too.
+    desk.run(Command::Mark(Some(1), ROWS));
+    desk.doc.run(vec![find(true)], false).unwrap();
+    let mark = Command::NextMark {
+        forward: true,
+        rows: ROWS,
+    };
+    desk.doc.run(vec![mark], false).unwrap();
+    desk.settle();
+    assert_eq!(desk.doc.caret.range(), 0..0);
+}
+
+#[test]
+fn undoing_a_small_edit_keeps_the_other_matches() {
+    let mut desk = Desk::new("ab\n".repeat(1000));
+    desk.look("ab", Options::default());
+    desk.run(Command::Word {
+        line: 500,
+        column: 0,
+    });
+    desk.run(Command::Insert("x".into()));
+    assert_eq!(desk.frame().found.note, "共 999 筆");
+    for command in [Command::Undo, Command::Redo, Command::Undo] {
+        desk.doc.run(vec![command], false).unwrap();
+        assert_eq!(desk.frame().found.note, "共 999 筆");
+    }
+    assert_eq!(desk.settle().found.note, "第 500 / 1,000 筆");
 }
 
 #[test]
@@ -561,4 +588,28 @@ fn damaged_bytes_beside_a_match_stay_as_they_are() {
         .notice;
     assert!(told.unwrap().contains("無法解讀"));
     assert_eq!(raw(&desk), b"a\xffb");
+}
+
+#[test]
+fn a_replacement_can_start_at_the_very_end() {
+    let wide: Vec<u8> = "ab\n".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    for (text, label) in [
+        (&b"ab\n"[..], "utf-8"),
+        (b"ab\n", "big5"),
+        (&wide, "utf-16le"),
+    ] {
+        let mut desk = Desk::new(text);
+        let wake = desk.doc.wake.clone();
+        desk.doc = Document::open(desk.doc.path(), Some(label), wake).unwrap();
+        desk.look("ab", Options::default());
+        let end = desk.doc.index.as_ref().unwrap().len();
+        assert!(desk.doc.select(end..end));
+        let one = Command::ReplaceNext(desk.swap("x"), ROWS);
+        desk.run(one);
+        assert_eq!(
+            (desk.text().as_str(), desk.doc.caret.range().start),
+            ("ab\n", 0),
+            "{label}"
+        );
+    }
 }

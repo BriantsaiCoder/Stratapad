@@ -229,7 +229,7 @@ impl Snapshot {
     }
 
     /// The same for what starts at `at` or behind it. `line` is the start of
-    /// that line.
+    /// that line. Some text before comes along.
     pub fn read_at(
         &self,
         (line, at): (u64, u64),
@@ -238,7 +238,7 @@ impl Snapshot {
         each: impl FnMut(&Chunk) -> ControlFlow<(), usize>,
     ) -> io::Result<()> {
         let start = if self.base == UTF_8 {
-            line.max(at.saturating_sub(LEAD as u64))
+            at.saturating_sub(LEAD as u64)
         } else {
             // Not every encoding tells where a character starts.
             line
@@ -267,6 +267,7 @@ impl Snapshot {
             raw: Vec::new(),
             slice: Slice::default(),
         };
+        feed.slice.end = start;
         let raw = self.base == UTF_8;
         let most = if whole {
             LONG[usize::from(!raw)]

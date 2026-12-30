@@ -189,7 +189,9 @@ fn wrong(e: &QueryError) -> String {
             tracing::debug!("the pattern cannot be read: {e}");
             "正規表示式不完整或寫錯了。".into()
         }
-        QueryError::TooLarge => "正規表示式太複雜。請減少重複次數，例如 {100} 的數字。".into(),
+        QueryError::TooLarge => {
+            "搜尋文字太長或太複雜。有重複次數時，請減少 {100} 這類數字。".into()
+        }
     }
 }
 
@@ -713,6 +715,7 @@ impl Document {
         };
         buffer.seal();
         let (text, size) = (buffer.now(), buffer.len());
+        self.finder.stay();
         self.finder
             .start(size, &self.wake, move |cancel, progress| {
                 query.replace(&text, &new, cancel, progress)
