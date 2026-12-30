@@ -102,6 +102,7 @@ fn a_query_that_cannot_work_says_why() {
     assert_eq!(error("\\Aa", REGEX), Some(QueryError::WholeText));
     assert!(matches!(error("(a", REGEX), Some(QueryError::Syntax(_))));
     assert_eq!(error("(a", PLAIN), None);
+    assert_eq!(error(r"(\w{100}){100}", REGEX), Some(QueryError::TooLarge));
     let groups = query("(?<name>a)(b)", REGEX);
     let error = |text: &str| groups.template(text).err();
     assert_eq!(error("$name ${2}x $$3 $"), None);
@@ -169,9 +170,9 @@ fn groups_fill_the_new_text() {
     open("2026-12-31 中-文\r\n1-2-3".as_bytes(), "utf-8", |buffer| {
         let query = query(r"(\w+)-(?<b>\w+)", REGEX);
         let new = query.template("${b}/$1$$").unwrap();
-        let text = "x 中-文";
-        assert_eq!(query.expand(text, 2..9, &new).unwrap(), "文/中$");
-        assert_eq!(query.expand(text, 2..5, &new), None);
+        let expand = |range| query.expand(&buffer.now(), 0, range, &new).unwrap();
+        assert_eq!(expand(11..18).unwrap(), "文/中$");
+        assert_eq!(expand(11..14), None);
         let progress = AtomicU64::new(0);
         let (all, count) = query
             .replace(&buffer.now(), &new, &NEVER, &progress)
@@ -194,6 +195,33 @@ fn a_group_with_damaged_text_replaces_nothing() {
 }
 
 #[test]
+fn a_sign_for_damaged_text_never_becomes_text() {
+    // Half a surrogate pair between two letters.
+    open(b"a\0\0\xd8b\0", "utf-16le", |buffer| {
+        let query = query("a(.)b", REGEX);
+        let replace = |new| {
+            let new = query.template(new).unwrap();
+            let done = query.replace(&buffer.now(), &new, &NEVER, &AtomicU64::new(0));
+            done.map(|done| done.1)
+        };
+        assert!(matches!(replace("[$1]"), Err(ReplaceError::Damaged(0))));
+        assert!(matches!(replace("\u{fffd}$$"), Ok(1)));
+    });
+}
+
+#[test]
+fn one_code_for_two_characters_stays_whole() {
+    open(b"\x88\x62b\n\x88\x66b", "big5", |buffer| {
+        let find = |text| all(&search(&query(text, REGEX), buffer));
+        assert_eq!(find("\u{304}b"), []);
+        assert_eq!(find("\u{ca}"), std::slice::from_ref(&(4..6)));
+        assert_eq!(find("\u{ca}\u{304}"), std::slice::from_ref(&(0..2)));
+        assert_eq!(find("\u{ca}.?b"), [0..3, 4..7]);
+        assert_eq!(find("\u{304}?b"), [2..3, 6..7]);
+    });
+}
+
+#[test]
 fn a_match_never_splits_a_character() {
     open("中b\nc".as_bytes(), "utf-8", |buffer| {
         let bytes = query("(?-u:.)", REGEX);
@@ -202,7 +230,7 @@ fn a_match_never_splits_a_character() {
         let second = query("(?-u:[\\x80-\\xbf]b)", REGEX);
         assert_eq!(all(&search(&second, buffer)), []);
         let new = bytes.template("${0}!").unwrap();
-        assert_eq!(bytes.expand("中b", 0..1, &new), None);
+        assert_eq!(bytes.expand(&buffer.now(), 0, 0..1, &new).unwrap(), None);
         let (all, count) = bytes
             .replace(&buffer.now(), &new, &NEVER, &AtomicU64::new(0))
             .unwrap();

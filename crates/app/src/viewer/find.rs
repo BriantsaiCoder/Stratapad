@@ -17,8 +17,7 @@ const AFTER: u64 = 600;
 const WIDTH: usize = 400;
 /// A longer selection is hardly what somebody wants to look for.
 const SHORT: u64 = 1000;
-/// Nor is a longer one a match that is replaced on its own.
-const LONGEST: u64 = 1 << 20;
+const SAME: &str = "沒有取代，內容沒有變更。";
 const ROUGH: &str = "有超長的行只能分段搜尋，結果可能不完整。";
 
 /// Which list, and the first and last row of it.
@@ -190,6 +189,7 @@ fn wrong(e: &QueryError) -> String {
             tracing::debug!("the pattern cannot be read: {e}");
             "正規表示式不完整或寫錯了。".into()
         }
+        QueryError::TooLarge => "正規表示式太複雜。請減少重複次數，例如 {100} 的數字。".into(),
     }
 }
 
@@ -649,63 +649,51 @@ impl Document {
         finder.version += 1;
     }
 
-    fn template(&self, text: &str) -> Option<Result<(Arc<Query>, Template), String>> {
+    fn template(&self, new: &Swap) -> Option<Result<(Arc<Query>, Template), String>> {
+        if self.finder.find != new.find {
+            return Some(Err("搜尋的內容剛剛變更，沒有取代。請再按一次。".into()));
+        }
         let query = self.finder.query.clone()?;
-        let new = query.template(text).map_err(|e| wrong(&e));
+        let new = query.template(&new.text).map_err(|e| wrong(&e));
         Some(new.map(|new| (query, new)))
     }
 
     /// Replace the selection if it is a match, and go to the next one.
-    pub(super) fn replace_next(&mut self, text: &str, rows: Rows, follow: bool) {
+    pub(super) fn replace_next(&mut self, new: &Swap, rows: Rows, follow: bool) {
         if let Some(why) = self.locked(follow) {
             return self.tell(&refusal(why));
         }
-        let (query, new) = match self.template(text) {
+        let (query, new) = match self.template(new) {
             None => return,
             Some(Err(why)) => return self.tell(&why),
             Some(Ok(both)) => both,
         };
-        let range = self.caret.range();
-        if range.end - range.start > LONGEST && self.on_match() {
-            return self.tell("這筆符合太長，無法單獨取代。請改用「全部取代」。");
-        }
         match self.replacement(&query, &new) {
             Ok(Some(new)) => {
                 self.apply(Command::Insert(new), follow);
                 self.index.iter_mut().for_each(Buffer::seal);
             }
             Ok(None) => {}
-            Err(e) => {
-                self.tell(platform::edit_error(&e));
-                return;
-            }
+            Err(e) => return self.unreplaced(e),
         }
         self.find_next(true, rows, follow);
     }
 
     /// The text for the selection, if that is a match.
-    fn replacement(&self, query: &Query, new: &Template) -> io::Result<Option<String>> {
+    fn replacement(&self, query: &Query, new: &Template) -> Result<Option<String>, ReplaceError> {
         let range = self.caret.range();
         let Some(buffer) = self.index.as_ref() else {
             return Ok(None);
         };
-        if range.end - range.start > LONGEST {
-            return Ok(None);
+        let line = buffer.offset(buffer.line(range.start)?)?;
+        match query.expand(&buffer.now(), line, range, new) {
+            // It does not have to be one.
+            Err(ReplaceError::LongLine(_)) if !self.on_match() => Ok(None),
+            result => result,
         }
-        let row = buffer.row(buffer.line(range.start)?)?;
-        if range.end > row.end {
-            return Ok(None);
-        }
-        // What is around it can decide whether it is a match.
-        let length = range.end - range.start;
-        let ahead = range.start - row.start;
-        let before = if ahead > LONGEST { SHORT } else { ahead };
-        let part = buffer.around(row, range.start, before, length + SHORT)?;
-        let at = part.find(range.start)..part.find(range.end);
-        Ok(query.expand(part.text(), at, new))
     }
 
-    pub(super) fn replace_all(&mut self, text: &str, follow: bool) {
+    pub(super) fn replace_all(&mut self, new: &Swap, follow: bool) {
         if let Some(why) = self.locked(follow) {
             return self.tell(&refusal(why));
         }
@@ -715,7 +703,7 @@ impl Document {
         if self.saving.is_some() {
             return self.tell(BUSY);
         }
-        let (query, new) = match self.template(text) {
+        let (query, new) = match self.template(new) {
             None => return,
             Some(Err(why)) => return self.tell(&why),
             Some(Ok(both)) => both,
@@ -835,36 +823,38 @@ impl Document {
         }
     }
 
+    /// Tell why nothing was replaced.
+    fn unreplaced(&mut self, e: ReplaceError) {
+        let line = |at| {
+            let line = self.index.as_ref().and_then(|b| b.line(at).ok());
+            line.map_or_else(String::new, |n| format!("第 {n} 行的"))
+        };
+        let why = match e {
+            ReplaceError::TooMany => format!(
+                "符合超過 {} 筆。請用更明確的文字縮小範圍。",
+                grouped(KEPT as u64)
+            ),
+            ReplaceError::Damaged(at) => {
+                format!("{}群組含有無法解讀的資料，不能放進取代文字。", line(at))
+            }
+            ReplaceError::LongLine(at) => format!(
+                "{}內容太長，無法確定符合到哪裡為止。請改用不含 *、+、{{ 的搜尋文字。",
+                line(at)
+            ),
+            ReplaceError::Io(e) => {
+                tracing::warn!("cannot replace in {}: {e}", self.path.display());
+                platform::edit_error(&e).into()
+            }
+        };
+        self.tell(SAME);
+        self.tell(&why);
+    }
+
     fn replaced(&mut self, result: Result<(Replacement, usize), ReplaceError>, cancelled: bool) {
-        const SAME: &str = "沒有取代，內容沒有變更。";
         let (new, count) = match result {
             _ if cancelled => return self.tell("已停止全部取代，內容沒有變更。"),
             Ok(done) => done,
-            Err(e) => {
-                let line = |at| {
-                    let line = self.index.as_ref().and_then(|b| b.line(at).ok());
-                    line.map_or_else(String::new, |n| format!("第 {n} 行的"))
-                };
-                let why = match e {
-                    ReplaceError::TooMany => format!(
-                        "符合超過 {} 筆。請用更明確的文字縮小範圍。",
-                        grouped(KEPT as u64)
-                    ),
-                    ReplaceError::Damaged(at) => {
-                        format!("{}群組含有無法解讀的資料，不能放進取代文字。", line(at))
-                    }
-                    ReplaceError::LongLine(at) => format!(
-                        "{}內容太長，無法確定符合到哪裡為止。請改用不含 *、+、{{ 的搜尋文字。",
-                        line(at)
-                    ),
-                    ReplaceError::Io(e) => {
-                        tracing::warn!("cannot replace in {}: {e}", self.path.display());
-                        platform::edit_error(&e).into()
-                    }
-                };
-                self.tell(SAME);
-                return self.tell(&why);
-            }
+            Err(e) => return self.unreplaced(e),
         };
         if count == 0 {
             return self.tell("沒有符合的文字，內容沒有變更。");

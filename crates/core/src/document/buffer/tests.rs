@@ -775,3 +775,19 @@ proptest! {
         })?;
     }
 }
+
+#[test]
+fn a_landmark_is_known_before_the_first_edit() {
+    let text: Vec<u8> = "ab\n"
+        .repeat(3000)
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), &text).unwrap();
+    let mut buffer = open(file.path(), "utf-16le");
+    let at = buffer.offset(2500).unwrap();
+    buffer.edit(at..at, "x", Edit::Other, at..at).unwrap();
+    assert_eq!(buffer.landmark(1500), Some((1001, 6000)));
+    assert_eq!(buffer.landmark(2700), None);
+}

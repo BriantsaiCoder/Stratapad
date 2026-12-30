@@ -43,10 +43,45 @@ impl Chunk<'_> {
     }
 
     /// The place in the text of a character that starts in it.
-    fn find(&self, at: u64) -> usize {
+    pub fn find(&self, at: u64) -> usize {
         self.map
             .map_or((at - self.base) as usize, |slice| slice.find(at))
     }
+
+    /// Whether the text was in another encoding, so that damaged bytes became
+    /// signs.
+    pub fn decoded(&self) -> bool {
+        self.map.is_some()
+    }
+
+    /// Whether a place in the text is inside something that has to stay whole.
+    pub fn splits(&self, at: usize) -> bool {
+        let Some(slice) = self.map else {
+            return splits(self.text, at);
+        };
+        // Big5 has single codes for these letters with one of the two marks.
+        !slice.text.is_char_boundary(at)
+            || slice.text[at..].starts_with(['\u{304}', '\u{30c}'])
+                && slice.text[..at].ends_with(['\u{ca}', '\u{ea}'])
+                && slice.offset(at) == slice.offset(at - 2) + 1
+    }
+}
+
+/// Whether a position is inside a character, or inside damaged bytes that are
+/// shown as one sign.
+fn splits(text: &[u8], at: usize) -> bool {
+    let goes_on = |i: usize| text.get(i).is_some_and(|b| b & 0xc0 == 0x80);
+    let first = |&i: &usize| !goes_on(i);
+    goes_on(at)
+        && (at.saturating_sub(3)..at)
+            .rev()
+            .find(first)
+            .is_some_and(|i| {
+                let mut parts = text[i..text.len().min(i + 4)].utf8_chunks();
+                let part = parts.next().expect("text after the start");
+                let size = part.valid().chars().next().map(char::len_utf8);
+                i + size.unwrap_or(part.invalid().len()) > at
+            })
 }
 
 /// Reads neighbouring parts of the file together.
@@ -193,7 +228,25 @@ impl Snapshot {
         self.read_from(0, cancel, whole, each)
     }
 
-    /// The same from the start of a line on.
+    /// The same for what starts at `at` or behind it. `line` is the start of
+    /// that line.
+    pub fn read_at(
+        &self,
+        (line, at): (u64, u64),
+        cancel: &AtomicBool,
+        whole: bool,
+        each: impl FnMut(&Chunk) -> ControlFlow<(), usize>,
+    ) -> io::Result<()> {
+        let start = if self.base == UTF_8 {
+            line.max(at.saturating_sub(LEAD as u64))
+        } else {
+            // Not every encoding tells where a character starts.
+            line
+        };
+        self.read_from(start, cancel, whole, each)
+    }
+
+    /// The same from the start of a line on, or from any byte of UTF-8.
     fn read_from(
         &self,
         start: u64,
@@ -299,7 +352,7 @@ impl Snapshot {
             lines: 0,
             moves: Vec::new(),
         };
-        let mut start = self.added.len() as u64;
+        let (mut start, size) = (self.added.len() as u64, self.bytes());
         for spot in spots {
             plan.go(spot.start, true, cancel)?;
             plan.go(spot.start + u64::from(spot.len), false, cancel)?;
@@ -313,9 +366,9 @@ impl Snapshot {
                 start += u64::from(spot.text);
             }
             // The first half was to find them.
-            progress.store((self.bytes() + spot.start) / 2, Ordering::Relaxed);
+            progress.store((size + spot.start) / 2, Ordering::Relaxed);
         }
-        plan.go(self.bytes(), true, cancel)?;
+        plan.go(size, true, cancel)?;
         let (pieces, moves) = (plan.pieces, plan.moves);
         Ok(Replacement {
             from: self.pieces.clone(),

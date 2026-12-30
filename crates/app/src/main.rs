@@ -566,9 +566,10 @@ fn connect(ui: &Pad, shell: &Rc<Shell>, typing: bool) {
     on!(on_find_changed, |s| s.submit(Action::Find));
     on!(on_find_next, |s, forward| s
         .submit(Action::FindNext(forward)));
-    on!(on_replace, |s, text| s.submit(Action::Replace(text.into())));
+    on!(on_replace, |s, text| s
+        .submit(Action::Replace(text.into(), false)));
     on!(on_replace_all, |s, text| s
-        .submit(Action::Do(Command::ReplaceAll(text.into()))));
+        .submit(Action::Replace(text.into(), true)));
     on!(on_stop_search, |s| s
         .submit(Action::Do(Command::StopSearch)));
     on!(on_list_to, |s, row| s

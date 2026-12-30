@@ -597,18 +597,18 @@ impl Buffer {
         step.moves
             .iter_mut()
             .for_each(|lines| lines.run(&mut self.marks));
-        self.forget_redo();
-        self.undo.push(step);
         let after = self.at(line.min(self.lines()), column);
         if after.is_err() {
             // Either everything happened or nothing did.
-            self.undo();
-            self.redo.clear();
+            self.swap(&mut step);
+            for lines in step.moves.iter().rev() {
+                lines.back(&mut self.marks);
+            }
         }
-        let after = after?;
-        if let Some(step) = self.undo.last_mut() {
-            step.after = after;
-        }
+        step.after = after?;
+        self.forget_redo();
+        let after = step.after;
+        self.undo.push(step);
         Ok(after)
     }
 
@@ -753,11 +753,12 @@ impl Buffer {
             return None;
         }
         let want = line.checked_sub(1)?;
-        if format.encoding != UTF_8 && self.pieces.iter().any(|p| p.added) {
-            return None;
-        }
         let i = self.ends.partition_point(|end| end.1 < want);
         let p = self.pieces.get(i)?;
+        // Typed text will take another number of bytes there.
+        if format.encoding != UTF_8 && self.pieces[..i].iter().any(|p| p.added) {
+            return None;
+        }
         let (base, count) = self.base(i);
         let nth = want - count + u64::from(self.joined(i));
         let (start, rest) = index.anchor(p.before + nth + 1);

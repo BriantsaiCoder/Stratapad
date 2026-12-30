@@ -1,6 +1,11 @@
 //! Caret, selection and the editing commands of one document.
-use crate::platform;
-use std::{io, ops::Range, path::PathBuf, sync::atomic::AtomicBool};
+use crate::{platform, viewer::Find};
+use std::{
+    io,
+    ops::Range,
+    path::PathBuf,
+    sync::{Arc, atomic::AtomicBool},
+};
 use stratapad_core::{Buffer, Change, Edit, Eol, Viewport, columns};
 
 /// The clipboard gets its own copy of the text, so keep it bounded.
@@ -69,18 +74,25 @@ pub enum Command {
         rows: Rows,
     },
     /// Replace the selected match and go to the next one.
-    ReplaceNext(String, Rows),
-    ReplaceAll(String),
+    ReplaceNext(Swap, Rows),
+    ReplaceAll(Swap),
     /// Go to a row in the list of matches.
     GoMatch(usize),
     /// Stop searching, replacing or exporting.
     StopSearch,
-    /// Write the lines with a match to a file.
-    /// To a file, which may be replaced only if the reader agreed to that.
+    /// Write the lines with a match to a file. If there is one already, it is
+    /// replaced only if the reader agreed to that.
     Export {
         path: PathBuf,
         replace: bool,
     },
+}
+
+/// The new text for matches, and what the reader looked for when asking.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Swap {
+    pub find: Option<Arc<Find>>,
+    pub text: String,
 }
 
 /// The first line on screen and the number of rows, if the lines have numbers.

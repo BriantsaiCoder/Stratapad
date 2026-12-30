@@ -1,7 +1,7 @@
 //! The open documents of the window, and what is remembered about them.
 use crate::{
     SHOWN, clear,
-    editor::{Command, Go, Rows, Save},
+    editor::{Command, Go, Rows, Save, Swap},
     leave::{After, Ended, Leave, Step},
     platform::{self, text},
     shelf::{Shelf, UNSET},
@@ -58,7 +58,8 @@ pub enum Action {
     /// The search bar or the list of matches changed.
     Find,
     FindNext(bool),
-    Replace(String),
+    /// The new text, and whether it is for every match.
+    Replace(String, bool),
     /// The first row to show of the list of matches.
     List(usize),
 }
@@ -1298,7 +1299,15 @@ impl Shell {
             Action::FindNext(forward) => {
                 command = Some(Command::FindNext { forward, rows });
             }
-            Action::Replace(text) => command = Some(Command::ReplaceNext(text, rows)),
+            Action::Replace(text, all) => {
+                let find = req.find.clone();
+                let new = Swap { find, text };
+                command = Some(if all {
+                    Command::ReplaceAll(new)
+                } else {
+                    Command::ReplaceNext(new, rows)
+                });
+            }
             Action::Mark(row) => {
                 let line = match (row, rows) {
                     (Some(_), _) if req.fresh => return false,

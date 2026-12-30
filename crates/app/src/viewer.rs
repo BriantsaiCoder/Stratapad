@@ -91,7 +91,7 @@ impl Watch {
 }
 
 use crate::{
-    editor::{Caret, Command, Look, Rows, Save},
+    editor::{Caret, Command, Look, Rows, Save, Swap},
     leave::Ended,
     platform,
     shelf::Shelf,
@@ -668,8 +668,8 @@ impl Document {
                 Command::Mark(line, rows) => self.mark(line, rows, follow),
                 Command::NextMark { forward, rows } => self.next_mark(forward, rows, follow),
                 Command::FindNext { forward, rows } => self.find_next(forward, rows, follow),
-                Command::ReplaceNext(text, rows) => self.replace_next(&text, rows, follow),
-                Command::ReplaceAll(text) => self.replace_all(&text, follow),
+                Command::ReplaceNext(new, rows) => self.replace_next(&new, rows, follow),
+                Command::ReplaceAll(new) => self.replace_all(&new, follow),
                 Command::GoMatch(row) => self.go_match(row),
                 Command::StopSearch => self.stop_search(),
                 Command::Export { path, replace } => self.export(path, replace),

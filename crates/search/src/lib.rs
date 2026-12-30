@@ -21,6 +21,11 @@ pub const KEPT: usize = 1_000_000;
 /// A longer text could match more than is looked at behind a cut in a line.
 const SHORT: usize = 16_000;
 
+/// Some patterns would keep many times as much to be faster.
+const MEMORY: usize = 10 << 20;
+/// The library reports this in the same way as a mistake.
+const TOO_LARGE: &str = "compiled regex exceeds size limit";
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Options {
     /// Tell upper and lower case apart.
@@ -38,6 +43,8 @@ pub enum QueryError {
     WholeText,
     #[error("{0}")]
     Syntax(String),
+    #[error("the pattern needs too much memory")]
+    TooLarge,
     #[error("there is no group {0}")]
     NoGroup(String),
 }
@@ -73,6 +80,13 @@ static NEVER: AtomicBool = AtomicBool::new(false);
 pub struct Template {
     text: String,
     groups: bool,
+}
+
+/// Kept from one match to the next.
+#[derive(Default)]
+struct Spare {
+    groups: Option<RegexCaptures>,
+    text: Vec<u8>,
 }
 
 /// Notes the largest group that a template asks for.
@@ -111,7 +125,9 @@ impl Walk<'_> {
         let start = chunk.range.start;
         let last = (self.end == Some(chunk.offset(start))).then_some(start);
         let range = chunk.range.clone();
-        let Some(end) = self.query.scan(chunk.text, range, last, self.cancel, each) else {
+        let splits = |at| chunk.splits(at);
+        let query = self.query;
+        let Some(end) = query.scan(chunk.text, range, last, &splits, self.cancel, each) else {
             return start;
         };
         self.end = Some(chunk.offset(end));
@@ -124,23 +140,6 @@ fn next_char(text: &[u8], at: usize) -> usize {
     let rest = text.get(at + 1..).unwrap_or_default();
     let inside = rest.iter().take(3).take_while(|b| **b & 0xc0 == 0x80);
     at + 1 + inside.count()
-}
-
-/// Whether a position is inside a character, or inside damaged bytes that are
-/// shown as one sign.
-fn splits(text: &[u8], at: usize) -> bool {
-    let goes_on = |i: usize| text.get(i).is_some_and(|b| b & 0xc0 == 0x80);
-    let first = |&i: &usize| !goes_on(i);
-    goes_on(at)
-        && (at.saturating_sub(3)..at)
-            .rev()
-            .find(first)
-            .is_some_and(|i| {
-                let mut parts = text[i..text.len().min(i + 4)].utf8_chunks();
-                let part = parts.next().expect("text after the start");
-                let size = part.valid().chars().next().map(char::len_utf8);
-                i + size.unwrap_or(part.invalid().len()) > at
-            })
 }
 
 fn line_ending(text: &[u8]) -> bool {
@@ -158,9 +157,11 @@ impl Query {
             .fixed_strings(!options.regex)
             .multi_line(true)
             .crlf(true)
+            .dfa_size_limit(MEMORY)
             .build(text)
             .map_err(|e| match e.kind() {
                 grep_regex::ErrorKind::NotAllowed(_) => QueryError::LineEnding,
+                _ if e.to_string().starts_with(TOO_LARGE) => QueryError::TooLarge,
                 _ => QueryError::Syntax(e.to_string()),
             })?;
         if matcher.line_terminator().is_none() {
@@ -215,35 +216,41 @@ impl Query {
         })
     }
 
-    /// None also if it was cancelled.
-    fn find_at(&self, text: &[u8], mut at: usize, cancel: &AtomicBool) -> Option<Match> {
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                return None;
-            }
-            let found = self.matcher.find_at(text, at).ok()??;
-            // A pattern can ask for single bytes, also those within a character.
-            if splits(text, found.start()) || splits(text, found.end()) {
-                at = next_char(text, found.start());
-                continue;
-            }
-            let Some(sign) = &self.sign else {
-                return Some(found);
-            };
-            let word = |part: &[u8]| match part {
-                [b] if b.is_ascii() => b.is_ascii_alphanumeric() || *b == b'_',
-                part => sign.is_match(part).expect("no limit"),
-            };
-            let (start, end) = (found.start(), found.end());
-            let before = (start.saturating_sub(4)..start).rev();
-            let mut before = before.skip_while(|&i| text[i] & 0xc0 == 0x80);
-            let before = before.next().unwrap_or(start);
-            let after = next_char(text, end).min(text.len());
-            if !word(&text[before..start]) && !word(&text[end..after]) {
-                return Some(found);
-            }
-            at = next_char(text, start);
+    /// Whether a match of the pattern is one for the reader. A pattern can ask
+    /// for single bytes, also those within a character.
+    fn accepts(&self, text: &[u8], found: &Match, splits: &dyn Fn(usize) -> bool) -> bool {
+        let (start, end) = (found.start(), found.end());
+        if splits(start) || splits(end) {
+            return false;
         }
+        let Some(sign) = &self.sign else { return true };
+        let word = |part: &[u8]| match part {
+            [b] if b.is_ascii() => b.is_ascii_alphanumeric() || *b == b'_',
+            part => sign.is_match(part).expect("no limit"),
+        };
+        let before = (start.saturating_sub(4)..start).rev();
+        let mut before = before.skip_while(|&i| text[i] & 0xc0 == 0x80);
+        let before = before.next().unwrap_or(start);
+        let after = next_char(text, end).min(text.len());
+        !word(&text[before..start]) && !word(&text[end..after])
+    }
+
+    /// None also if it was cancelled.
+    fn find_at(
+        &self,
+        text: &[u8],
+        mut at: usize,
+        splits: &dyn Fn(usize) -> bool,
+        cancel: &AtomicBool,
+    ) -> Option<Match> {
+        while !cancel.load(Ordering::Relaxed) {
+            let found = self.matcher.find_at(text, at).ok()??;
+            if self.accepts(text, &found, splits) {
+                return Some(found);
+            }
+            at = next_char(text, found.start());
+        }
+        None
     }
 
     /// Report each match that starts in the range. `last` is where the one
@@ -253,12 +260,13 @@ impl Query {
         text: &[u8],
         range: Range<usize>,
         mut last: Option<usize>,
+        splits: &dyn Fn(usize) -> bool,
         cancel: &AtomicBool,
         mut each: impl FnMut(Range<usize>) -> bool,
     ) -> Option<usize> {
         let mut at = range.start;
         while at <= text.len()
-            && let Some(m) = self.find_at(text, at, cancel)
+            && let Some(m) = self.find_at(text, at, splits, cancel)
             && m.start() < range.end
         {
             let (start, end) = (m.start(), m.end());
@@ -281,45 +289,79 @@ impl Query {
     /// The matches in a part of a line.
     pub fn find(&self, text: &str) -> Vec<Range<usize>> {
         let mut found = Vec::new();
-        self.scan(text.as_bytes(), 0..text.len() + 1, None, &NEVER, |m| {
+        let (all, splits) = (0..text.len() + 1, |at| !text.is_char_boundary(at));
+        self.scan(text.as_bytes(), all, None, &splits, &NEVER, |m| {
             found.push(m);
             true
         });
         found
     }
 
-    /// The text for a match that is in a part of a line, or None if there is
-    /// no such match.
-    pub fn expand(&self, text: &str, at: Range<usize>, new: &Template) -> Option<String> {
-        let found = self.find_at(text.as_bytes(), at.start, &NEVER)?;
-        if (found.start(), found.end()) != (at.start, at.end) {
-            return None;
-        }
-        let mut out = Vec::new();
-        self.fill(text.as_bytes(), at.start, new, &mut None, &mut out);
-        String::from_utf8(out).ok()
+    /// The text for the match at a range, or None if there is no such match.
+    /// `line` is the start of its line.
+    pub fn expand(
+        &self,
+        document: &Snapshot,
+        line: u64,
+        range: Range<u64>,
+        new: &Template,
+    ) -> Result<Option<String>, ReplaceError> {
+        let mut result = Ok(None);
+        document.read_at((line, range.start), &NEVER, self.open, |chunk| {
+            let end = chunk.range.end;
+            if end <= chunk.text.len() && chunk.offset(end) <= range.start {
+                return ControlFlow::Continue(end);
+            }
+            if self.open && chunk.cut {
+                result = Err(ReplaceError::LongLine(range.start));
+                return ControlFlow::Break(());
+            }
+            let at = chunk.find(range.start);
+            let found = self.matcher.find_at(chunk.text, at).ok().flatten();
+            let same = found.is_some_and(|m| {
+                (chunk.offset(m.start()), chunk.offset(m.end())) == (range.start, range.end)
+                    && self.accepts(chunk.text, &m, &|at| chunk.splits(at))
+            });
+            if same {
+                let mut text = String::new();
+                let done = self.fill(chunk, at, new, &mut Spare::default(), &mut text);
+                result = done.map(|()| Some(text));
+            }
+            ControlFlow::Break(())
+        })?;
+        result
     }
 
+    /// Append the text for the match at a place.
     fn fill(
         &self,
-        text: &[u8],
-        start: usize,
+        chunk: &Chunk,
+        at: usize,
         new: &Template,
-        groups: &mut Option<RegexCaptures>,
-        out: &mut Vec<u8>,
-    ) {
+        spare: &mut Spare,
+        out: &mut String,
+    ) -> Result<(), ReplaceError> {
         if !new.groups {
-            out.extend_from_slice(new.text.as_bytes());
-            return;
+            out.push_str(&new.text);
+            return Ok(());
         }
         // The error type has no value, so neither call can fail.
         let fresh = || self.matcher.new_captures().expect("groups");
-        let groups = groups.get_or_insert_with(fresh);
+        let groups = spare.groups.get_or_insert_with(fresh);
         self.matcher
-            .captures_at(text, start, groups)
+            .captures_at(chunk.text, at, groups)
             .expect("groups");
         let name = |name: &str| self.matcher.capture_index(name);
-        groups.interpolate(name, text, new.text.as_bytes(), out);
+        spare.text.clear();
+        groups.interpolate(name, chunk.text, new.text.as_bytes(), &mut spare.text);
+        let signs = |text: &str| text.matches(char::REPLACEMENT_CHARACTER).count();
+        match str::from_utf8(&spare.text) {
+            Ok(text) if !chunk.decoded() || signs(text) == signs(&new.text) => {
+                out.push_str(text);
+                Ok(())
+            }
+            _ => Err(ReplaceError::Damaged(chunk.offset(at))),
+        }
     }
 
     /// Find everything. `tick` runs after each part of the text.
@@ -393,47 +435,40 @@ impl Query {
         cancel: &AtomicBool,
         progress: &AtomicU64,
     ) -> Result<(Replacement, usize), ReplaceError> {
-        let (mut spots, mut text) = (Vec::new(), Vec::new());
-        let (mut groups, mut walk, mut long) = (None, self.walk(cancel), None);
+        let (mut spots, mut text, mut failed) = (Vec::new(), String::new(), None);
+        let (mut spare, mut walk) = (Spare::default(), self.walk(cancel));
         document.read(cancel, self.open, |chunk| {
             if self.open && chunk.cut {
-                long = Some(chunk.offset(chunk.range.start));
+                let at = chunk.offset(chunk.range.start);
+                failed = Some(ReplaceError::LongLine(at));
                 return ControlFlow::Break(());
             }
             let done = walk.scan(chunk, |m| {
                 let before = text.len();
-                self.fill(chunk.text, m.start, new, &mut groups, &mut text);
+                if let Err(e) = self.fill(chunk, m.start, new, &mut spare, &mut text) {
+                    failed = Some(e);
+                } else if spots.len() == KEPT {
+                    failed = Some(ReplaceError::TooMany);
+                }
                 spots.push(Spot {
                     start: chunk.offset(m.start),
                     len: length(chunk, &m),
                     text: (text.len() - before) as u32,
                 });
-                spots.len() <= KEPT
+                failed.is_none()
             });
             // Finding them takes about as long as putting the text together.
             let at = chunk.offset(chunk.range.end.min(chunk.text.len()));
             progress.store(at / 2, Ordering::Relaxed);
-            if spots.len() > KEPT {
+            if failed.is_some() {
                 ControlFlow::Break(())
             } else {
                 ControlFlow::Continue(done)
             }
         })?;
-        if let Some(at) = long {
-            return Err(ReplaceError::LongLine(at));
+        if let Some(e) = failed {
+            return Err(e);
         }
-        if spots.len() > KEPT {
-            return Err(ReplaceError::TooMany);
-        }
-        let text = String::from_utf8(text).map_err(|e| {
-            let at = e.utf8_error().valid_up_to();
-            let mut end = 0;
-            let spot = spots.iter().find(|spot| {
-                end += spot.text as usize;
-                end > at
-            });
-            ReplaceError::Damaged(spot.map_or(0, |spot| spot.start))
-        })?;
         let count = spots.len();
         let new = document.replace(&spots, text, cancel, progress)?;
         Ok((new, count))

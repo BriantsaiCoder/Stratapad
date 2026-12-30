@@ -80,6 +80,13 @@ impl Desk {
         (self.doc.caret.range(), frame.found.note)
     }
 
+    fn swap(&self, text: &str) -> Swap {
+        Swap {
+            find: self.doc.finder.find.clone(),
+            text: text.into(),
+        }
+    }
+
     fn text(&self) -> String {
         let buffer = self.doc.index.as_ref().unwrap();
         let all = 0..buffer.len();
@@ -160,7 +167,7 @@ fn one_match_after_the_other_is_replaced() {
     let mut desk = Desk::new("x1 x2\nx3 x1");
     desk.look(r"x(\d)", regex());
     let replace = |desk: &mut Desk, with: &str| {
-        desk.run(Command::ReplaceNext(with.into(), ROWS));
+        desk.run(Command::ReplaceNext(desk.swap(with), ROWS));
         (desk.text(), desk.doc.caret.range())
     };
     // The first time only shows what would be replaced.
@@ -169,10 +176,10 @@ fn one_match_after_the_other_is_replaced() {
     assert_eq!(replace(&mut desk, ""), ("<1> \nx3 x1".into(), 5..7));
     desk.run(Command::Undo);
     assert_eq!(desk.text(), "<1> x2\nx3 x1");
-    let told = desk.run(Command::ReplaceNext("$2".into(), ROWS)).notice;
+    let told = desk.run(Command::ReplaceNext(desk.swap("$2"), ROWS)).notice;
     assert!(told.unwrap().contains("沒有群組「2」"));
     desk.run(Command::Allow(false));
-    let told = desk.run(Command::ReplaceNext("y".into(), ROWS)).notice;
+    let told = desk.run(Command::ReplaceNext(desk.swap("y"), ROWS)).notice;
     assert!(told.unwrap().contains("唯讀"));
     assert_eq!(desk.text(), "<1> x2\nx3 x1");
 }
@@ -184,7 +191,7 @@ fn everything_is_replaced_and_restored_in_one_step() {
     let before = desk.text();
     desk.look("ab", Options::default());
     desk.run(Command::Insert("ab".into()));
-    let all = Command::ReplaceAll("中文".into());
+    let all = Command::ReplaceAll(desk.swap("中文"));
     desk.doc.run(vec![all.clone()], false).unwrap();
     // Until that is done nothing else may change or be saved.
     let more = [
@@ -209,16 +216,16 @@ fn everything_is_replaced_and_restored_in_one_step() {
     // Stopping leaves everything as it was.
     desk.doc
         .run(
-            vec![Command::ReplaceAll("x".into()), Command::StopSearch],
+            vec![Command::ReplaceAll(desk.swap("x")), Command::StopSearch],
             false,
         )
         .unwrap();
     assert!(desk.settle().notice.unwrap().contains("已停止全部取代"));
     assert!(desk.text() == before && !desk.doc.dirty());
-    let told = desk.run(Command::ReplaceAll("a\nb".into())).notice;
+    let told = desk.run(Command::ReplaceAll(desk.swap("a\nb"))).notice;
     assert!(told.unwrap().contains("不能包含換行"));
     desk.look("nothing", Options::default());
-    let told = desk.run(Command::ReplaceAll("x".into())).notice;
+    let told = desk.run(Command::ReplaceAll(desk.swap("x"))).notice;
     assert!(told.unwrap().contains("沒有符合"));
 }
 
@@ -299,7 +306,8 @@ fn the_list_shows_a_line_from_its_start_unless_the_match_is_far_away() {
 fn what_cannot_be_searched_says_why() {
     let mut desk = Desk::new("ab(\n");
     for (text, why) in [
-        ("(", "正規表示式"),
+        ("(", "正規表示式不完整"),
+        (r"(\w{100}){100}", "太複雜"),
         (r"\Aa", "不支援"),
         (r"a\nb", "不能包含換行"),
     ] {
@@ -399,7 +407,7 @@ fn a_file_that_changed_ends_what_reads_it() {
     let mut desk = Desk::new("ab\n".repeat(100_000));
     let file = desk.doc.path().to_owned();
     desk.look("ab", Options::default());
-    let all = Command::ReplaceAll("x".into());
+    let all = Command::ReplaceAll(desk.swap("x"));
     desk.doc.run(vec![Command::StopSearch, all], false).unwrap();
     fs::write(&file, "ab").unwrap();
     assert!(desk.doc.changed(true));
@@ -435,22 +443,42 @@ fn the_last_request_for_a_match_counts() {
 }
 
 #[test]
-fn a_very_long_match_is_not_replaced_without_a_word() {
-    let mut desk = Desk::new("a".repeat(LONGEST as usize + 1));
+fn a_very_long_match_is_replaced_if_all_of_it_is_known() {
+    let mut desk = Desk::new("a".repeat(2 << 20));
     desk.look("a+", regex());
     desk.next(true);
-    let one = Command::ReplaceNext("x".into(), ROWS);
-    assert!(desk.run(one).notice.unwrap().contains("全部取代"));
-    let told = desk.run(Command::ReplaceAll("x".into())).notice;
-    assert!(told.unwrap().contains("已取代 1 筆"));
+    let one = Command::ReplaceNext(desk.swap("x"), ROWS);
+    desk.run(one);
     assert_eq!(desk.text(), "x");
+    let mut desk = Desk::new("a".repeat(17 << 20));
+    desk.look("a+", regex());
+    desk.next(true);
+    let one = Command::ReplaceNext(desk.swap("x"), ROWS);
+    assert!(desk.run(one).notice.unwrap().contains("內容太長"));
+    assert_eq!(desk.text().len(), 17 << 20);
+}
+
+#[test]
+fn nothing_is_replaced_for_an_older_request() {
+    let mut desk = Desk::new("ab c");
+    desk.look("ab", Options::default());
+    desk.next(true);
+    let new = desk.swap("x");
+    desk.look("a", Options::default());
+    for command in [
+        Command::ReplaceNext(new.clone(), ROWS),
+        Command::ReplaceAll(new),
+    ] {
+        assert!(desk.run(command).notice.unwrap().contains("剛剛變更"));
+        assert_eq!(desk.text(), "ab c");
+    }
 }
 
 #[test]
 fn undoing_everything_does_not_claim_that_nothing_matches() {
     let mut desk = Desk::new("ab ab\nab");
     desk.look("ab", Options::default());
-    let frame = desk.run(Command::ReplaceAll("x".into()));
+    let frame = desk.run(Command::ReplaceAll(desk.swap("x")));
     assert!(frame.notice.unwrap().contains("已取代 3 筆"));
     assert_eq!(desk.frame().found.note, "沒有符合");
     desk.doc.run(vec![Command::Undo], false).unwrap();
@@ -478,7 +506,7 @@ fn a_match_far_behind_the_start_of_its_line_is_replaced_only_if_it_is_one() {
     let b = desk.doc.index.as_ref().unwrap().len() - 1;
     for at in [3000, b] {
         assert!(desk.doc.select(at..at + 1));
-        desk.run(Command::ReplaceNext("x".into(), ROWS));
+        desk.run(Command::ReplaceNext(desk.swap("x"), ROWS));
         assert!(!desk.text().contains('x'));
     }
 }
@@ -498,4 +526,39 @@ fn a_reader_who_scrolls_while_waiting_goes_on_from_the_new_page() {
     desk.doc.run(vec![at(1), at(100_000)], false).unwrap();
     desk.settle();
     assert_eq!(desk.doc.caret.at.0, 100_000);
+}
+
+#[test]
+fn damaged_bytes_beside_a_match_stay_as_they_are() {
+    let raw = |desk: &Desk| {
+        let mut raw = Vec::new();
+        let now = desk.doc.index.as_ref().unwrap().now();
+        now.read(&AtomicBool::new(false), false, |chunk| {
+            raw.extend_from_slice(chunk.text);
+            std::ops::ControlFlow::Continue(chunk.text.len())
+        })
+        .unwrap();
+        raw
+    };
+    let read = |text: &[u8]| {
+        let mut desk = Desk::new(text);
+        let wake = desk.doc.wake.clone();
+        desk.doc = Document::open(desk.doc.path(), Some("utf-8"), wake).unwrap();
+        desk
+    };
+    let mut desk = read(b"a\xffb c");
+    desk.look(r"\S+", regex());
+    for want in [&b"a\xffb c"[..], b"x\xffb c", b"x\xffx c"] {
+        desk.run(Command::ReplaceNext(desk.swap("x"), ROWS));
+        assert_eq!(raw(&desk), want);
+    }
+    // They cannot go into the new text either.
+    let mut desk = read(b"a\xffb");
+    desk.look("a(?-u:(.))b", regex());
+    desk.next(true);
+    let told = desk
+        .run(Command::ReplaceNext(desk.swap("[$1]"), ROWS))
+        .notice;
+    assert!(told.unwrap().contains("無法解讀"));
+    assert_eq!(raw(&desk), b"a\xffb");
 }
