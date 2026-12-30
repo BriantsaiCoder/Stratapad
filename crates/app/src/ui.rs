@@ -150,6 +150,7 @@ slint::slint! {
         callback reopen-tab();
         callback new-file();
         in property <[string]> recent;
+        in property <[string]> recent-titles;
         callback open-recent(int);
         // The files of the last time are still being looked up.
         in property <bool> starting;
@@ -313,7 +314,7 @@ slint::slint! {
                 Menu {
                     title: "最近開啟";
                     enabled: root.free && root.recent.length > 0;
-                    for path[i] in root.recent: MenuItem { title: path; activated => { root.open-recent(i); } }
+                    for path[i] in root.recent-titles: MenuItem { title: path; activated => { root.open-recent(i); } }
                 }
                 MenuSeparator { }
                 MenuItem { enabled: root.opened && root.free; title: "儲存"; shortcut: @keys(Control + S); activated => { root.save(); } }

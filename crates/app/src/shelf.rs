@@ -28,7 +28,7 @@ fn halted(told: &'static str, why: String) -> io::Error {
     io::Error::other(Halted { told, why })
 }
 
-pub const UNSET: &str = "設定檔無法讀取，所以暫停保留舊版。請到「設定 → 資料與隱私」確認設定。若檔案已損壞，變更任一項設定就會重新寫入，請一併確認排除清單。";
+pub const UNSET: &str = "設定檔無法讀取，所以暫停保留舊版。請到「設定 → 資料與隱私」確認設定。若檔案已損壞，變更任一項設定就會重新寫入，請一併確認是否保留舊版和排除清單。";
 const MISSING: &str =
     "本機歷史還沒有準備好。請稍後再試；若仍出現這個訊息，請確認帳戶的資料位置可以使用。";
 
@@ -107,13 +107,7 @@ impl Shelf {
         &self,
         keep: impl FnOnce(&History, &Rules) -> Result<Kept, E>,
     ) -> Result<Option<Kept>, E> {
-        let off = matches!(&*lock(&self.0.state), State::Ready(_, now, _) if !now.history);
-        let found = match self.settings() {
-            // Nothing would be kept anyway, as far as this window knows.
-            Err(_) if off => None,
-            found => found?.filter(|(_, now)| now.history),
-        };
-        let Some((store, settings)) = found else {
+        let Some((store, settings)) = self.settings()?.filter(|(_, now)| now.history) else {
             return Ok(None);
         };
         let rules = {

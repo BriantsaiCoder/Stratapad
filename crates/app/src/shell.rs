@@ -607,6 +607,9 @@ impl Shell {
         let recent = state.recent.iter().map(|p| p.display().to_string().into());
         let recent: Vec<SharedString> = recent.collect();
         if !ui.get_recent().iter().eq(recent.iter().cloned()) {
+            // A menu takes a single one for the mark of a shortcut.
+            let titles = recent.iter().map(|path| path.replace('&', "&&").into());
+            ui.set_recent_titles(ModelRc::new(VecModel::from_iter(titles)));
             ui.set_recent(ModelRc::new(VecModel::from(recent)));
         }
         drop(state);
@@ -1594,29 +1597,30 @@ impl Shell {
 
     fn restore(&self, entries: Vec<Entry>, active: usize) {
         let first = self.active();
-        let mut before = Vec::new();
+        let (mut before, mut front) = (Vec::new(), None);
         for (i, entry) in entries.into_iter().enumerate() {
             if let Some(id) = self.find(&entry.path) {
+                // Two tabs can have ended up with one file.
+                front = front.or((i == active).then_some(id));
                 self.go_back(id, entry);
                 continue;
             }
             let mut request = Request::initial(self.start);
             request.resume(entry);
-            before.push((self.add(request), i == active));
+            before.push(self.add(request));
+            front = front.or(before.last().copied().filter(|_| i == active));
         }
         // The files of the last time come first, in their order.
-        let order: Vec<i32> = before.iter().map(|(id, _)| *id).collect();
-        let place = |tab: &Tab| order.iter().position(|id| *id == tab.id);
+        let place = |tab: &Tab| before.iter().position(|id| *id == tab.id);
         let mut state = self.state.borrow_mut();
         state
             .tabs
             .sort_by_key(|tab| place(tab).unwrap_or(usize::MAX));
         drop(state);
-        let front = before.iter().find(|(_, front)| *front).or(before.first());
         if first == 0
-            && let Some((id, _)) = front
+            && let Some(id) = front.or(before.first().copied())
         {
-            self.select(*id);
+            self.select(id);
         }
     }
 

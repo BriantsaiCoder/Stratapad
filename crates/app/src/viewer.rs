@@ -294,9 +294,18 @@ impl Document {
         Ok(doc)
     }
 
+    /// Open a former version in the encoding that the reader chose for the file,
+    /// unless it says itself that it is written in another one.
+    pub fn open_as(path: &Path, encoding: &str, wake: SyncSender<()>) -> io::Result<Self> {
+        match Self::open(path, Some(encoding), wake.clone()) {
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput => Self::open(path, None, wake),
+            opened => opened,
+        }
+    }
+
     /// Open a file that only looks binary until its encoding is known, like
     /// UTF-16 without a mark.
-    pub fn open_like(path: &Path, encoding: &str, wake: SyncSender<()>) -> io::Result<Self> {
+    fn open_like(path: &Path, encoding: &str, wake: SyncSender<()>) -> io::Result<Self> {
         let doc = Self::open(path, None, wake.clone())?;
         if doc.source.binary()
             && let Ok(mut text) = Self::open(path, Some(encoding), wake)
@@ -962,15 +971,13 @@ impl Document {
         if let Some(left) = &saved.left {
             self.tell(&leftover(left, saved.foreign));
         }
-        let mut again = if self.chosen {
-            Self::open(&self.path, Some(self.encoding()), self.wake.clone())
+        let again = if self.chosen {
+            Self::open_as(&self.path, self.encoding(), self.wake.clone())
         } else {
             Self::open_like(&self.path, self.encoding(), self.wake.clone())
         };
-        if matches!(&again, Err(e) if e.kind() == io::ErrorKind::InvalidInput) {
-            // The version says itself that it is written in another one.
-            self.chosen = false;
-            again = Self::open(&self.path, None, self.wake.clone());
+        if let Ok(copy) = &again {
+            self.chosen &= copy.chosen;
         }
         if let Err(e) = again.map(|copy| self.start_over(copy)) {
             // The text here is the former one, so saving it has to ask.

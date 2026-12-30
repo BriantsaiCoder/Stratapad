@@ -559,7 +559,7 @@ pub fn worker(
                 let hint = req.origin.as_ref().and_then(|o| o.encoding.as_deref());
                 let mut doc = match &req.path {
                     Some(path) if let Some(hint) = hint.filter(|_| req.encoding.is_none()) => {
-                        Document::open_like(path, hint, wake.clone())?
+                        Document::open_as(path, hint, wake.clone())?
                     }
                     Some(path) => Document::open(path, req.encoding.as_deref(), wake.clone())?,
                     None => Document::blank(wake.clone())?,

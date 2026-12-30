@@ -433,6 +433,69 @@ fn a_late_restore_does_not_replace_a_question(desk: &Desk) {
     assert!(desk.shell.find(&desk.dir.join("a.txt")).is_none());
 }
 
+fn settings_damaged_from_the_start_are_told_with_every_save(desk: &Desk) {
+    let config = desk.dir.join("config");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("settings.json"), "{\"excl").unwrap();
+    let again = Desk::new(desk.events, &desk.dir, "other");
+    assert!(again.told().contains("是否保留舊版"), "{}", again.told());
+    let id = again.open("a.txt");
+    for _ in 0..2 {
+        again.edit(id);
+        again.until(|desk| desk.dirty(id) && !desk.told().contains("舊版"));
+        again.shell.save();
+        again.until(|desk| !desk.ui.get_saving() && !desk.dirty(id));
+        again.until(|desk| desk.told().contains("舊版無法保留"));
+    }
+}
+
+fn a_former_version_opens_in_the_encoding_that_was_chosen(desk: &Desk) {
+    let path = desk.dir.join("a.txt");
+    fs::write(&path, b"\xa4\xa4\xa4\xe5\r\n".repeat(50)).unwrap();
+    desk.shell.open(path);
+    desk.until(|desk| desk.ui.get_ready() && desk.ui.get_status().contains("Big5"));
+    let id = desk.shell.active();
+    desk.shell.reload("windows-1252".into());
+    desk.until(|desk| desk.ui.get_status().contains("windows-1252"));
+    desk.edit(id);
+    desk.shell.save();
+    desk.until(|desk| !desk.ui.get_saving() && !desk.dirty(id));
+    desk.ui.set_panel(HISTORY);
+    desk.shell.panel_changed();
+    desk.until(|desk| desk.ui.get_versions().row_count() == 1);
+    desk.ui.set_status(SharedString::default());
+    desk.shell.view_version(0);
+    desk.until(|desk| desk.ui.get_old() && !desk.ui.get_status().is_empty());
+    let status = desk.ui.get_status();
+    assert!(status.contains("windows-1252"), "{status}");
+}
+
+fn the_tab_in_front_comes_back_even_twice(desk: &Desk) {
+    let tabs = ["a.txt", "b&c.txt", "b&c.txt"].map(|name| {
+        fs::write(desk.dir.join(name), "text\n").unwrap();
+        Entry {
+            path: desk.dir.join(name),
+            ..Entry::default()
+        }
+    });
+    let store = Store {
+        config: desk.dir.join("config"),
+        data: desk.dir.join("other"),
+    };
+    let session = Session {
+        recent: tabs.iter().map(|tab| tab.path.clone()).collect(),
+        tabs: tabs.into(),
+        active: 2,
+    };
+    store.save_session(&session).unwrap();
+    let again = Desk::new(desk.events, &desk.dir, "other");
+    assert_eq!(again.ui.get_label(), "b&c.txt");
+    // A menu takes one of these for the mark of a shortcut.
+    let (list, menu) = (again.ui.get_recent(), again.ui.get_recent_titles());
+    assert!(list.row_data(1).unwrap().ends_with("b&c.txt"));
+    assert!(menu.row_data(1).unwrap().ends_with("b&&c.txt"));
+}
+
 const SAVE: usize = 0;
 const DISCARD: usize = 1;
 
@@ -441,7 +504,7 @@ const DISCARD: usize = 1;
 fn windows() {
     let (tx, events) = mpsc::channel();
     slint::platform::set_platform(Box::new(Screen(tx))).unwrap();
-    let scenes: [(&str, Scene); 40] = [
+    let scenes: [(&str, Scene); 43] = [
         ("messages stay", messages_stay_until_the_reader_goes_on),
         ("undo", undoing_everything_is_no_unsaved_change),
         ("quit", quitting_asks_about_what_was_typed_meanwhile),
@@ -494,6 +557,15 @@ fn windows() {
         ("late", bookmarks_that_come_late_find_their_lines),
         ("slow", settings_that_take_long_are_still_written),
         ("one question", a_late_restore_does_not_replace_a_question),
+        (
+            "damaged before",
+            settings_damaged_from_the_start_are_told_with_every_save,
+        ),
+        (
+            "encoding",
+            a_former_version_opens_in_the_encoding_that_was_chosen,
+        ),
+        ("twice", the_tab_in_front_comes_back_even_twice),
     ];
     let mut failed = Vec::new();
     for (name, scene) in scenes {
