@@ -245,6 +245,24 @@ fn the_list_is_exported_with_line_numbers() {
 }
 
 #[test]
+fn the_list_shows_a_line_from_its_start_unless_the_match_is_far_away() {
+    let near = format!("{}ab", "x".repeat(100));
+    let far = format!("{}ab", "x".repeat(101));
+    let mut desk = Desk::new(format!("{near}\n{far}"));
+    desk.look("ab", Options::default());
+    let lines = desk.frame().found.list.unwrap().lines;
+    assert_eq!(
+        (&lines[0].text, &lines[0].spots[..]),
+        (&near, &[(100, 102)][..])
+    );
+    let short = format!("…{}ab", "x".repeat(40));
+    assert_eq!(
+        (&lines[1].text, &lines[1].spots[..]),
+        (&short, &[(41, 43)][..])
+    );
+}
+
+#[test]
 fn what_cannot_be_searched_says_why() {
     let mut desk = Desk::new("ab(\n");
     for (text, why) in [

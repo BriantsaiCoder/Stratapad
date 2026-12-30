@@ -1,6 +1,6 @@
 mod find;
 use find::Finder;
-pub use find::{Find, Found, Line, List, escape};
+pub use find::{Find, Found, Line, List, escape, grouped};
 
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher, event::ModifyKind};
 use std::{

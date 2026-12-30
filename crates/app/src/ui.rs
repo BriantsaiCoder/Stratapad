@@ -227,7 +227,10 @@ slint::slint! {
         in property <[Hit]> hits;
         in-out property <int> list-first;
         in property <int> list-total;
+        in property <string> list-lines;
         in-out property <int> list-current;
+        // How high the reader wants the list, and what the window has room for.
+        private property <length> list-wanted: 200px;
         private property <length> list-size: 200px;
         out property <int> list-rows: max(1, floor((results.height - 38px) / root.line-height-px));
         callback find-changed();
@@ -271,9 +274,10 @@ slint::slint! {
         }
         // Leave room for the document.
         function size-list(size: length) {
+            root.list-wanted = size;
             root.list-size = clamp(size, 110px, max(110px, root.height - 330px));
         }
-        changed height => { root.size-list(root.list-size); }
+        changed height => { root.size-list(root.list-wanted); }
         function scroll-list(row: int) {
             root.list-first = clamp(row, 0, max(0, root.list-total - root.list-rows));
             root.list-to(root.list-first);
@@ -612,7 +616,7 @@ slint::slint! {
                     height: self.preferred-height;
                     HorizontalLayout {
                         spacing: 4px;
-                        Chip { text: root.replacing ? "▾" : "▸"; name: "顯示取代"; toggles: true; on: root.replacing; clicked => { root.replacing = !root.replacing; } }
+                        Chip { text: root.replacing ? "▲" : "▼"; name: "顯示取代"; toggles: true; on: root.replacing; clicked => { root.replacing = !root.replacing; } }
                         query := LineEdit {
                             enabled: bar.open;
                             placeholder-text: "搜尋文字";
@@ -926,7 +930,7 @@ slint::slint! {
                 HorizontalLayout {
                     y: 2px; height: 34px; padding-left: 12px; padding-right: 8px; padding-top: 2px; padding-bottom: 2px; spacing: 6px;
                     Text { text: "搜尋結果"; font-weight: 600; vertical-alignment: center; }
-                    Text { text: root.list-total == 0 ? root.find-note : root.list-total + " 行   ·   " + root.find-note; vertical-alignment: center; overflow: elide; min-width: 0px; horizontal-stretch: 1; }
+                    Text { text: root.list-total == 0 ? root.find-note : root.list-lines + " 行   ·   " + root.find-note; vertical-alignment: center; overflow: elide; min-width: 0px; horizontal-stretch: 1; }
                     Chip { text: "匯出…"; name: "匯出搜尋結果"; enabled: root.list-total > 0; clicked => { root.export(); } }
                     if root.find-busy: Chip { text: "停止"; name: "停止搜尋"; clicked => { root.stop-search(); } }
                     Chip { text: "×"; name: "關閉搜尋結果"; clicked => { root.listing = false; root.focus-document(); } }

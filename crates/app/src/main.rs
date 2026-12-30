@@ -203,6 +203,7 @@ fn show_found(ui: &Pad, found: Found) {
     let list = found.list.unwrap_or_default();
     ui.set_list_first(list.first as i32);
     ui.set_list_total(list.total as i32);
+    ui.set_list_lines(viewer::grouped(list.total as u64).into());
     ui.set_list_current(list.current.map_or(-1, |row| row as i32));
     let new = SHOWN.with_borrow_mut(|shown| {
         let new = shown.listed != list.lines;

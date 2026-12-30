@@ -11,6 +11,8 @@ const TYPING: Duration = Duration::from_millis(250);
 const QUICK: u64 = 64 << 20;
 /// How much of a line the list shows around its first match.
 const BEFORE: u64 = 40;
+/// A match this close to the start of its line shows all of what is before it.
+const NEAR: u64 = 100;
 const AFTER: u64 = 600;
 const WIDTH: usize = 400;
 /// A longer selection is hardly what somebody wants to look for.
@@ -982,7 +984,9 @@ fn line_of(buffer: &Buffer, spots: &[Range<u64>]) -> io::Result<Line> {
     };
     let number = buffer.line(first.start)?;
     let row = buffer.row(number)?;
-    let part = buffer.around(row, first.start, BEFORE, AFTER)?;
+    let ahead = first.start - row.start;
+    let before = if ahead > NEAR { BEFORE } else { ahead };
+    let part = buffer.around(row, first.start, before, AFTER)?;
     let cut = part.offset(0) > row.start;
     let places = spots.iter().map(|s| part.find(s.start)..part.find(s.end));
     let places: Vec<_> = places
