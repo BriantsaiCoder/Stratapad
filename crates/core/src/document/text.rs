@@ -12,6 +12,9 @@ use std::{
 
 /// How much of a long line is looked at twice, where it had to be cut.
 const OVERLAP: usize = SAMPLE;
+/// A line up to this long can be read in one, in UTF-8 and in other encodings.
+/// Those need several times as much memory.
+const LONG: [usize; 2] = [16 * BLOCK, 2 * BLOCK];
 /// Text before the cut that goes along, because it can decide about a word.
 const LEAD: usize = 16;
 const CR: u8 = b'\r';
@@ -26,6 +29,8 @@ pub struct Chunk<'a> {
     pub range: Range<usize>,
     /// The range starts inside a line.
     pub inside: bool,
+    /// The line of its last part goes on after the text.
+    pub cut: bool,
     base: u64,
     map: Option<&'a Slice>,
 }
@@ -35,6 +40,12 @@ impl Chunk<'_> {
     pub fn offset(&self, at: usize) -> u64 {
         self.map
             .map_or(self.base + at as u64, |slice| slice.offset(at))
+    }
+
+    /// The place in the text of a character that starts in it.
+    fn find(&self, at: u64) -> usize {
+        self.map
+            .map_or((at - self.base) as usize, |slice| slice.find(at))
     }
 }
 
@@ -104,6 +115,14 @@ struct Feed<'a> {
 }
 
 impl Feed<'_> {
+    fn text(&self) -> &[u8] {
+        if self.snapshot.base == UTF_8 {
+            &self.raw
+        } else {
+            self.slice.text.as_bytes()
+        }
+    }
+
     /// Add the next bytes. Return false at the end of the document.
     fn more(&mut self, cancel: &AtomicBool) -> io::Result<bool> {
         let Some(p) = self.snapshot.pieces.get(self.piece) else {
@@ -163,46 +182,62 @@ fn boundary(text: &[u8], at: usize) -> usize {
 
 impl Snapshot {
     /// Go through the text. The caller returns up to where it is done, because
-    /// something that starts in the range can reach further.
+    /// something that starts in the range can reach further. `whole` is for one
+    /// who does not know how far, so a line is only cut if it is very long.
     pub fn read(
         &self,
         cancel: &AtomicBool,
+        whole: bool,
+        each: impl FnMut(&Chunk) -> ControlFlow<(), usize>,
+    ) -> io::Result<()> {
+        self.read_from(0, cancel, whole, each)
+    }
+
+    /// The same from the start of a line on.
+    fn read_from(
+        &self,
+        start: u64,
+        cancel: &AtomicBool,
+        whole: bool,
         mut each: impl FnMut(&Chunk) -> ControlFlow<(), usize>,
     ) -> io::Result<()> {
+        let (mut piece, mut inner) = (0, start);
+        while let Some(p) = self.pieces.get(piece).filter(|p| p.len <= inner) {
+            (piece, inner) = (piece + 1, inner - p.len);
+        }
         let mut feed = Feed {
             snapshot: self,
             window: Window::default(),
-            piece: 0,
-            inner: 0,
-            at: 0,
+            piece,
+            inner,
+            at: start,
             raw: Vec::new(),
             slice: Slice::default(),
         };
         let raw = self.base == UTF_8;
+        let most = if whole {
+            LONG[usize::from(!raw)]
+        } else {
+            BLOCK
+        };
         // Up to where the caller is done, and whether that is inside a line.
         let (mut from, mut inside) = (0, false);
         loop {
-            let mut whole = false;
-            let len = |feed: &Feed| {
-                let text = if raw {
-                    feed.raw.len()
-                } else {
-                    feed.slice.text.len()
-                };
-                text.saturating_sub(from)
+            let (mut over, mut size) = (false, BLOCK);
+            let ending = loop {
+                while !over && feed.text().len() < from + size {
+                    over = !feed.more(cancel)?;
+                }
+                let ending = feed.text().get(from..).and_then(last_ending);
+                if over || ending.is_some() || size >= most {
+                    break ending.map(|end| from + end);
+                }
+                size += BLOCK;
             };
-            while !whole && len(&feed) < BLOCK {
-                whole = !feed.more(cancel)?;
-            }
-            let text = if raw {
-                &feed.raw[..]
-            } else {
-                feed.slice.text.as_bytes()
-            };
-            let ending = last_ending(&text[from..]).map(|end| from + end);
+            let text = feed.text();
             let (end, until, cut) = match ending {
                 // What starts at the end of the document counts, too.
-                _ if whole => (text.len(), text.len() + 1, false),
+                _ if over => (text.len(), text.len() + 1, false),
                 Some(end) => (end, end, false),
                 None => (text.len(), boundary(text, text.len() - OVERLAP), true),
             };
@@ -210,13 +245,14 @@ impl Snapshot {
                 text: &text[..end],
                 range: from..until,
                 inside,
+                cut,
                 base: if raw { feed.at - text.len() as u64 } else { 0 },
                 map: (!raw).then_some(&feed.slice),
             };
             let ControlFlow::Continue(done) = each(&chunk) else {
                 return Ok(());
             };
-            if whole {
+            if over {
                 return Ok(());
             }
             let done = done.max(until);
@@ -272,7 +308,8 @@ impl Snapshot {
                 });
                 start += u64::from(spot.text);
             }
-            progress.store(spot.start, Ordering::Relaxed);
+            // The first half was to find them.
+            progress.store((self.bytes() + spot.start) / 2, Ordering::Relaxed);
         }
         plan.go(self.bytes(), true, cancel)?;
         let (pieces, moves) = (plan.pieces, plan.moves);
@@ -293,11 +330,14 @@ impl Snapshot {
     ) -> io::Result<()> {
         let mut spots = spots.into_iter().peekable();
         let (mut line, mut failed) = (1, Ok(()));
+        // Where that line starts.
+        let mut head = 0;
         // The line that a chunk had to cut, once it is wanted.
         let mut open = false;
-        self.read(cancel, |chunk| {
+        self.read(cancel, false, |chunk| {
             let end = chunk.range.end.min(chunk.text.len());
             let text = &chunk.text[chunk.range.start..end];
+            let before = chunk.offset(chunk.range.start);
             let mut start = 0;
             let mut put = |start: usize, end: usize, ended: bool| {
                 let to = chunk.offset(chunk.range.start + end);
@@ -312,10 +352,16 @@ impl Snapshot {
                         body = body.strip_suffix(b"\n").unwrap_or(body);
                         body = body.strip_suffix(b"\r").unwrap_or(body);
                     }
+                    if !open && head < before {
+                        self.part(head..before, line, cancel, &mut each)?;
+                        open = true;
+                    }
                     each(if open { 0 } else { line }, body)?;
                 }
                 open = wanted && !ended && !last;
-                line += u64::from(ended);
+                if ended {
+                    (line, head) = (line + 1, to);
+                }
                 io::Result::Ok(())
             };
             for end in endings(text) {
@@ -330,6 +376,31 @@ impl Snapshot {
                 return ControlFlow::Break(());
             }
             ControlFlow::Continue(chunk.range.end)
+        })?;
+        failed
+    }
+
+    /// The start of a line that was not wanted until its later part came.
+    fn part(
+        &self,
+        range: Range<u64>,
+        line: u64,
+        cancel: &AtomicBool,
+        each: &mut impl FnMut(u64, &[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let (mut line, mut failed) = (line, Ok(()));
+        self.read_from(range.start, cancel, false, |chunk| {
+            let mut end = chunk.range.end.min(chunk.text.len());
+            let last = chunk.offset(end) >= range.end;
+            if last {
+                end = chunk.find(range.end);
+            }
+            failed = each(line, &chunk.text[chunk.range.start..end]);
+            line = 0;
+            if last || failed.is_err() {
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(end)
         })?;
         failed
     }

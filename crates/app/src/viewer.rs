@@ -517,6 +517,7 @@ impl Document {
         // Replacing the file is also how a save ends.
         if differs || replaced && !self.detached {
             self.stale = true;
+            self.halt();
             self.job = None;
             self.waiting = false;
             self.partial = false;
@@ -1078,9 +1079,7 @@ impl Document {
         }
         let found = self.step_search();
         // A message needs a page that brings it.
-        if found || self.saving.is_some() || self.notice.is_some() {
-            return Ok(true);
-        }
+        let new = found || self.saving.is_some() || self.notice.is_some();
         if self.waiting {
             self.start_index()?;
         }
@@ -1088,7 +1087,7 @@ impl Document {
             return Ok(true);
         }
         let Some(job) = self.job.as_ref() else {
-            return Ok(false);
+            return Ok(new);
         };
         if job.is_finished() {
             match self.job.take().unwrap().finish(&self.source) {
@@ -1108,7 +1107,7 @@ impl Document {
             self.progress = n;
             return Ok(true);
         }
-        Ok(false)
+        Ok(new)
     }
 
     pub fn prefetch(&mut self, cancel: &AtomicBool) -> Option<&'static str> {

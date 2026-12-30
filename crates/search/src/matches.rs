@@ -14,6 +14,7 @@ pub struct Matches {
     rows: Vec<u32>,
     total: u64,
     last: Option<Hit>,
+    pub(crate) rough: bool,
 }
 
 impl Matches {
@@ -39,6 +40,11 @@ impl Matches {
     }
     pub fn complete(&self) -> bool {
         self.total == self.starts.len() as u64
+    }
+    /// A line was too long for a pattern that can match any length, so some
+    /// matches may be missing or cut there.
+    pub fn rough(&self) -> bool {
+        self.rough
     }
     pub fn rows(&self) -> usize {
         self.rows.len()

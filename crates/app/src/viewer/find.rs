@@ -17,6 +17,9 @@ const AFTER: u64 = 600;
 const WIDTH: usize = 400;
 /// A longer selection is hardly what somebody wants to look for.
 const SHORT: u64 = 1000;
+/// Nor is a longer one a match that is replaced on its own.
+const LONGEST: u64 = 1 << 20;
+const ROUGH: &str = "有超長的行只能分段搜尋，結果可能不完整。";
 
 /// Which list, and the first and last row of it.
 type Listing = (u64, usize, usize);
@@ -201,9 +204,7 @@ impl Finder {
                 self.hits = Arc::new(Mutex::new(hits));
             }
         }
-        if let Some(seek) = self.seek.take() {
-            seek.cancel.store(true, Ordering::Relaxed);
-        }
+        self.cancel_seek();
     }
 
     fn clear(&mut self) {
@@ -218,6 +219,13 @@ impl Finder {
     /// The caret goes somewhere else, so nobody waits for the next match.
     pub(super) fn stay(&mut self) {
         self.going = None;
+        self.cancel_seek();
+    }
+
+    fn cancel_seek(&mut self) {
+        if let Some(seek) = self.seek.take() {
+            seek.cancel.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Go on with the task of a document that is read again.
@@ -231,12 +239,17 @@ impl Finder {
             return;
         }
         self.stop();
-        self.hits
-            .lock()
-            .expect("matches")
-            .shift(&change.old, change.added);
+        let left = {
+            let mut hits = self.hits.lock().expect("matches");
+            hits.shift(&change.old, change.added);
+            hits.total()
+        };
         (self.current, self.turned) = (None, None);
         self.version += 1;
+        if left == 0 {
+            // The new text can hold some, so do not tell that there is none.
+            self.clear();
+        }
         self.due = Some(Instant::now() + REST);
     }
 
@@ -245,9 +258,14 @@ impl Finder {
         matches!(task, Some(Work::Replace(_)))
     }
 
+    /// Something is running that can be stopped.
+    fn busy(&self) -> bool {
+        self.job.is_some() || self.seek.is_some() || self.task.is_some()
+    }
+
     /// How soon there can be something new, if at all.
     pub(super) fn interval(&self, ready: bool) -> Option<Duration> {
-        if self.job.is_some() || self.seek.is_some() || self.task.is_some() {
+        if self.busy() {
             return Some(Duration::from_millis(50));
         }
         let due = self.due.filter(|_| ready && !self.follow)?;
@@ -389,7 +407,7 @@ impl Finder {
             (State::New, None) => "等候搜尋…".into(),
             (State::Failed(why), _) => why.into(),
             (State::Stopped, _) => format!("已停止 · 找到 {total} 筆"),
-            (State::Done, _) if hits.total() == 0 => "沒有符合".into(),
+            (State::Done, _) if hits.total() == 0 && !hits.rough() => "沒有符合".into(),
             (State::Done, _) => {
                 let nth = self.current.filter(|hit| span(hit) == *at);
                 let nth = nth.map(|hit| hit.nth).or_else(|| hits.nth(at));
@@ -398,9 +416,14 @@ impl Finder {
                     Some(false) => "（從結尾繼續）",
                     None => "",
                 };
+                let rough = if hits.rough() {
+                    format!("。{ROUGH}")
+                } else {
+                    String::new()
+                };
                 match nth {
-                    Some(n) => format!("第 {} / {total} 筆{turned}", grouped(n + 1)),
-                    None => format!("共 {total} 筆"),
+                    Some(n) => format!("第 {} / {total} 筆{turned}{rough}", grouped(n + 1)),
+                    None => format!("共 {total} 筆{rough}"),
                 }
             }
         }
@@ -453,7 +476,7 @@ impl Document {
     /// Go on with whatever runs in the background. Return whether there is
     /// something new to show.
     pub(super) fn step_search(&mut self) -> bool {
-        let mut new = self.finish_task();
+        let mut new = self.finish_task(false);
         let Some(buffer) = self.index.as_ref() else {
             return new;
         };
@@ -580,6 +603,9 @@ impl Document {
         if follow {
             self.tell("跟隨檔尾時無法跳到其他符合。請先停止跟隨。");
         } else if self.finder.query.is_some() {
+            if self.finder.going.is_some_and(|going| going.0 != forward) {
+                self.finder.stay();
+            }
             self.finder.going = Some((forward, rows));
             if self.finder.seek.is_none() {
                 self.go_on();
@@ -600,7 +626,7 @@ impl Document {
             }
         };
         if let Some(hit) = hit {
-            self.finder.going = None;
+            self.finder.stay();
             self.go_to(Some((hit, false)), true);
         }
     }
@@ -655,7 +681,7 @@ impl Document {
         let Some(buffer) = self.index.as_ref() else {
             return Ok(None);
         };
-        if range.end - range.start > u32::MAX.into() {
+        if range.end - range.start > LONGEST {
             return Ok(None);
         }
         let row = buffer.row(buffer.line(range.start)?)?;
@@ -664,7 +690,9 @@ impl Document {
         }
         // What is around it can decide whether it is a match.
         let length = range.end - range.start;
-        let part = buffer.around(row, range.start, SHORT, length + SHORT)?;
+        let ahead = range.start - row.start;
+        let before = if ahead > LONGEST { SHORT } else { ahead };
+        let part = buffer.around(row, range.start, before, length + SHORT)?;
         let at = part.find(range.start)..part.find(range.end);
         Ok(query.expand(part.text(), at, new))
     }
@@ -705,16 +733,20 @@ impl Document {
         if waits && finder.query.is_some() {
             return self.tell("搜尋還沒完成。請等它完成或先停止，再匯出結果。");
         }
-        let (firsts, all) = {
+        let (firsts, all, rough) = {
             let hits = finder.hits.lock().expect("matches");
-            (hits.firsts().collect::<Vec<_>>(), hits.complete())
+            let firsts: Vec<_> = hits.firsts().collect();
+            (firsts, hits.complete(), hits.rough())
         };
         let mut note = String::new();
         if !all {
             note = format!("只含前 {} 筆符合。", grouped(KEPT as u64));
         }
-        if finder.state == State::Stopped {
-            note.push_str("搜尋曾被停止，後面的內容可能還有符合。");
+        if matches!(finder.state, State::Stopped | State::Failed(_)) {
+            note.push_str("搜尋沒有完成，後面的內容可能還有符合。");
+        }
+        if rough {
+            note.push_str(ROUGH);
         }
         let Some(buffer) = self.index.as_ref().filter(|_| !firsts.is_empty()) else {
             return self.tell("沒有可以匯出的結果。");
@@ -739,14 +771,23 @@ impl Document {
         });
     }
 
-    fn finish_task(&mut self) -> bool {
+    /// Stop what runs in the background, and tell what did not happen.
+    pub fn halt(&mut self) {
+        self.finder.stop();
+        (self.finder.due, self.finder.going) = (None, None);
+        self.finder.cancel_task();
+        self.finish_task(true);
+    }
+
+    fn finish_task(&mut self, wait: bool) -> bool {
         let Some(task) = &self.finder.task else {
             return false;
         };
-        let finished = match &task.work {
-            Work::Replace(thread) => thread.is_finished(),
-            Work::Export(thread, ..) => thread.is_finished(),
-        };
+        let finished = wait
+            || match &task.work {
+                Work::Replace(thread) => thread.is_finished(),
+                Work::Export(thread, ..) => thread.is_finished(),
+            };
         if let Some(task) = self.finder.task.take_if(|_| finished) {
             let cancelled = task.cancel.load(Ordering::Relaxed);
             match task.work {
@@ -772,7 +813,13 @@ impl Document {
             Err(e) => {
                 tracing::warn!("cannot export to {}: {e}", path.display());
                 self.tell("沒有匯出。");
-                self.tell(platform::save_error(&e));
+                // The text could not be read, so the new file is not the reason.
+                self.tell(match e.kind() {
+                    io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {
+                        platform::read_error(&e)
+                    }
+                    _ => platform::save_error(&e),
+                });
             }
         }
     }
@@ -783,16 +830,22 @@ impl Document {
             _ if cancelled => return self.tell("已停止全部取代，內容沒有變更。"),
             Ok(done) => done,
             Err(e) => {
+                let line = |at| {
+                    let line = self.index.as_ref().and_then(|b| b.line(at).ok());
+                    line.map_or_else(String::new, |n| format!("第 {n} 行的"))
+                };
                 let why = match e {
                     ReplaceError::TooMany => format!(
                         "符合超過 {} 筆。請用更明確的文字縮小範圍。",
                         grouped(KEPT as u64)
                     ),
                     ReplaceError::Damaged(at) => {
-                        let line = self.index.as_ref().and_then(|b| b.line(at).ok());
-                        let line = line.map_or_else(String::new, |n| format!("第 {n} 行的"));
-                        format!("{line}群組含有無法解讀的資料，不能放進取代文字。")
+                        format!("{}群組含有無法解讀的資料，不能放進取代文字。", line(at))
                     }
+                    ReplaceError::LongLine(at) => format!(
+                        "{}內容太長，無法確定符合到哪裡為止。請改用不含 *、+、{{ 的搜尋文字。",
+                        line(at)
+                    ),
                     ReplaceError::Io(e) => {
                         tracing::warn!("cannot replace in {}: {e}", self.path.display());
                         platform::edit_error(&e).into()
@@ -889,7 +942,7 @@ impl Document {
         Ok(Found {
             note,
             wrong: !finder.wrong.is_empty() && finder.task.is_none(),
-            busy: finder.job.is_some() || finder.seek.is_some() || finder.task.is_some(),
+            busy: finder.busy(),
             list,
         })
     }

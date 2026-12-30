@@ -399,6 +399,7 @@ fn ready(
     timed: bool,
     manual: bool,
     renew: bool,
+    told: &mut Option<String>,
 ) -> io::Result<bool> {
     let Some(doc) = document else {
         return Ok(true);
@@ -412,11 +413,18 @@ fn ready(
     match progress {
         Ok(progress) => Ok(manual || progress),
         Err(e) if renew && outdated(&e) => {
-            *document = None;
+            *told = leave(document);
             Ok(true)
         }
         Err(e) => Err(e),
     }
+}
+
+/// Give up a document. Return what the reader should still know about it.
+fn leave(document: &mut Option<Document>) -> Option<String> {
+    let mut doc = document.take()?;
+    doc.halt();
+    doc.take_notice()
 }
 
 /// A page or an error on its way to the window, and whether it answers an input.
@@ -557,18 +565,20 @@ pub fn worker(
         if listing.is_none() {
             listed = None;
         }
+        let mut told = None;
         if generation != req.generation {
             generation = req.generation;
-            document = None;
+            told = leave(&mut document);
         }
         if follow && document.as_ref().is_some_and(Document::detached) {
-            document = None; // Follow the file that was saved, not the one before.
+            // Follow the file that was saved, not the one before.
+            told = leave(&mut document);
         }
         let started = received.max(req.sent);
         let idle = commands.is_empty();
         let mut read = || -> io::Result<Option<Frame>> {
             let renew = follow || !typed && (req.unseen || req.hidden);
-            if !ready(&mut document, timed, manual, renew)?
+            if !ready(&mut document, timed, manual, renew, &mut told)?
                 || req.hidden && document.is_none() && idle
                 || probe && document.is_some() && !manual
             {
@@ -622,7 +632,7 @@ pub fn worker(
         saving = busy;
         req.dirty = document.as_ref().is_some_and(Document::dirty);
         // This page may never be shown, but the messages have to be.
-        let mut notice: Vec<String> = Vec::new();
+        let mut notice = Vec::from_iter(told);
         notice.extend(match &mut result {
             Ok(Some(frame)) => frame.notice.take(),
             _ => document.as_mut().and_then(Document::take_notice),
@@ -711,7 +721,9 @@ pub fn worker(
             // The log shrank or was replaced between opening and reading. Keep
             // the page and open it again shortly.
             Err(e) if follow && outdated(&e) => {
-                document = None;
+                if let Some(told) = leave(&mut document) {
+                    requests.lock().expect("request mutex").tell(&told);
+                }
                 if manual {
                     revision = 0; // The request is still unanswered.
                 }
@@ -817,6 +829,10 @@ pub fn worker(
                         show_page(&ui, painter.as_deref(), 0, None);
                     }
                     say(&ui, platform::read_error(&e));
+                    if outdated(&e) && ui.get_find_busy() {
+                        ui.set_find_busy(false);
+                        ui.set_find_note("檔案已變更，搜尋沒有完成".into());
+                    }
                     ui.set_progress(if req.fresh { "" } else { "畫面未更新" }.into());
                     ui.set_indexing(false);
                 }
@@ -985,10 +1001,10 @@ mod tests {
         let mut document = Some(Document::open(&path, None, tx).unwrap());
         std::fs::write(&path, "one\ntwo\n").unwrap();
         // The page is on screen: keep it and tell the reader.
-        let e = ready(&mut document, true, false, false).unwrap_err();
+        let e = ready(&mut document, true, false, false, &mut None).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
         // Nothing is on screen: the message would replace the pending page.
-        assert!(ready(&mut document, true, false, req.unseen).unwrap());
+        assert!(ready(&mut document, true, false, req.unseen, &mut None).unwrap());
         assert!(document.is_none());
         std::fs::remove_file(path).unwrap();
     }

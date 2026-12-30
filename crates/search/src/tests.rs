@@ -195,6 +195,67 @@ fn a_group_with_damaged_text_replaces_nothing() {
     });
 }
 
+#[test]
+fn a_match_never_splits_a_character() {
+    open("中b\nc".as_bytes(), "utf-8", |buffer| {
+        let bytes = query("(?-u:.)", REGEX);
+        assert_eq!(all(&search(&bytes, buffer)), [3..4, 5..6]);
+        assert_eq!(bytes.find("中b"), std::slice::from_ref(&(3..4)));
+        let second = query("(?-u:[\\x80-\\xbf]b)", REGEX);
+        assert_eq!(all(&search(&second, buffer)), []);
+        let new = bytes.template("${0}!").unwrap();
+        assert_eq!(bytes.expand("中b", 0..1, &new), None);
+        let (all, count) = bytes
+            .replace(&buffer.now(), &new, &NEVER, &AtomicU64::new(0))
+            .unwrap();
+        buffer.replace(all, 0..0, (1, 0)).unwrap();
+        let text = buffer.text(0..buffer.len(), &NEVER).unwrap();
+        assert_eq!((count, text.as_str()), (2, "中b!\nc!"));
+    });
+}
+
+#[test]
+fn a_match_in_a_long_line_is_whole() {
+    let long = format!("x\nerror{}\ny", "a".repeat(3 << 20));
+    let gone = |pattern, count| {
+        open(long.as_bytes(), "utf-8", |buffer| {
+            let query = query(pattern, REGEX);
+            let found = search(&query, buffer);
+            assert_eq!((found.total(), found.rough()), (count, false), "{pattern}");
+            let (all, replaced) = query
+                .replace(
+                    &buffer.now(),
+                    &query.template("").unwrap(),
+                    &NEVER,
+                    &AtomicU64::new(0),
+                )
+                .unwrap();
+            assert_eq!(replaced as u64, count);
+            buffer.replace(all, 0..0, (1, 0)).unwrap();
+            assert!(buffer.len() < 10, "{pattern}");
+        });
+    };
+    gone("error.*", 1);
+    gone(".*", 3);
+    // Before each other character, and one more for all of them.
+    gone("a*", 10);
+    // Without an end for the match, only so much of a line is looked at.
+    let long = format!("x\n{}\ny", "a".repeat(17 << 20));
+    open(long.as_bytes(), "utf-8", |buffer| {
+        let now = buffer.now();
+        let replace = |pattern| {
+            let query = query(pattern, REGEX);
+            let new = query.template("").unwrap();
+            let result = query.replace(&now, &new, &NEVER, &AtomicU64::new(0));
+            result.map(|r| r.1)
+        };
+        assert!(matches!(replace("x.*"), Err(ReplaceError::LongLine(2))));
+        assert!(matches!(replace("x"), Ok(1)));
+        assert!(search(&query("x.*", REGEX), buffer).rough());
+        assert!(!search(&query("x", REGEX), buffer).rough());
+    });
+}
+
 /// The library only asks for the sides of a match, so the two ways to look for
 /// a word have to agree.
 #[test]

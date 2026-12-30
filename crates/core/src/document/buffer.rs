@@ -101,6 +101,15 @@ impl Slice {
         offset + (at - text) as u64
     }
 
+    /// The place in the text of a character that starts in it.
+    pub fn find(&self, at: u64) -> usize {
+        if at == self.end {
+            return self.text.len();
+        }
+        let (text, offset) = self.map[self.map.partition_point(|m| m.1 <= at) - 1];
+        text + (at - offset) as usize
+    }
+
     /// Drop the text before `at`.
     pub fn cut(&mut self, at: usize) {
         if at == self.text.len() {
@@ -1074,22 +1083,28 @@ impl Buffer {
     pub fn around(&self, row: Row, at: u64, before: u64, after: u64) -> io::Result<Excerpt> {
         let mut from = row.start;
         if at - row.start > before {
-            from = at;
-            // Other encodings do not tell where a character starts.
-            let wide = self.index.source.wide();
-            if wide || self.index.encoding == UTF_8 {
-                from = at - before / 2 * 2;
-                for _ in 0..4 {
-                    let code = self.code(&mut Block::default(), from)?;
-                    let inside = match wide {
-                        true => (0xdc00..0xe000).contains(&code),
-                        false => code & 0xc0 == 0x80,
-                    };
-                    if from >= at || !inside {
-                        break;
-                    }
-                    from += self.unit(!wide);
+            from = at - before;
+            let (i, base) = self.find(from);
+            let added = self.pieces.get(i).is_some_and(|p| p.added);
+            let wide = !added && self.index.source.wide();
+            if !added && !wide && self.index.encoding != UTF_8 {
+                // Such a file does not tell where a character starts.
+                from = at;
+            }
+            if wide {
+                from += (from - base) % 2;
+            }
+            // Text that was typed ends with a character, so this stays in the piece.
+            for _ in 0..4 {
+                let code = self.code(&mut Block::default(), from)?;
+                let inside = match wide {
+                    true => (0xdc00..0xe000).contains(&code),
+                    false => code & 0xc0 == 0x80,
+                };
+                if from >= at || !inside {
+                    break;
                 }
+                from += self.unit(!wide);
             }
         }
         let limit = at - from + after;

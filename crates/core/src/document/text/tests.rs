@@ -17,7 +17,7 @@ fn all(buffer: &Buffer) -> String {
 fn joined(snapshot: &Snapshot) -> (String, Vec<u64>) {
     let (mut text, mut offsets) = (String::new(), Vec::new());
     let never = AtomicBool::new(false);
-    let read = snapshot.read(&never, |chunk| {
+    let read = snapshot.read(&never, false, |chunk| {
         let end = chunk.range.end.min(chunk.text.len());
         let part = std::str::from_utf8(&chunk.text[chunk.range.start..end]).unwrap();
         assert_eq!(
@@ -49,7 +49,7 @@ fn long_lines_are_cut_between_characters_and_keep_their_context() {
         );
         let mut cuts = 0;
         let never = AtomicBool::new(false);
-        let read = buffer.now().read(&never, |chunk| {
+        let read = buffer.now().read(&never, false, |chunk| {
             if chunk.inside {
                 cuts += 1;
                 assert!(chunk.range.start >= 4, "text before the cut");
@@ -131,6 +131,47 @@ fn wanted_lines_come_whole_and_with_their_number() {
         let expected = format!("2\ttwo\r\n4\t{long}\r\n6\tlast\r\n");
         assert!(std::fs::read_to_string(&out).unwrap() == expected);
         std::fs::remove_file(out).unwrap();
+    });
+}
+
+#[test]
+fn a_line_is_whole_even_if_only_its_end_is_wanted() {
+    let long = "中y".repeat(BLOCK);
+    let text = format!("one\n{long}x\nend");
+    let wide: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    for (data, encoding, at) in [
+        (text.as_bytes(), "utf-8", 4 + long.len()),
+        (&wide, "utf-16le", 2 * (4 + 2 * BLOCK)),
+    ] {
+        sample(data, |path| {
+            let snapshot = open(path, encoding).now();
+            let mut found = Vec::new();
+            let never = AtomicBool::new(false);
+            let read = snapshot.lines([at as u64], &never, |line, part| {
+                assert_eq!(line, if found.is_empty() { 2 } else { 0 });
+                found.extend_from_slice(part);
+                Ok(())
+            });
+            read.unwrap();
+            assert!(found == format!("{long}x").as_bytes(), "{encoding}");
+        });
+    }
+}
+
+#[test]
+fn text_around_a_position_starts_with_a_character() {
+    let wide: Vec<u8> = "中😀文".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    sample(&wide, |path| {
+        let mut buffer = open(path, "utf-16le");
+        buffer.edit(2..2, "a中é", crate::Edit::Other, 0..0).unwrap();
+        let whole = "中a中é😀文";
+        assert_eq!(all(&buffer), whole);
+        let row = buffer.row(1).unwrap();
+        for before in 0..=buffer.len() {
+            let part = buffer.around(row, buffer.len(), before, 0).unwrap();
+            assert!(whole.ends_with(part.text()), "{before}: {}", part.text());
+            assert!(buffer.len() - part.offset(0) <= before);
+        }
     });
 }
 

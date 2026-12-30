@@ -239,6 +239,9 @@ fn the_list_is_exported_with_line_numbers() {
     let end = platform::newline();
     let expected = format!("1\tab ab{end}3\t中ab{end}");
     assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+    desk.doc.finder.state = State::Failed("");
+    let told = desk.run(Command::Export(path)).notice.unwrap();
+    assert!(told.contains("搜尋沒有完成"), "{told}");
     let nowhere = desk.dir.path().join("gone/out.txt");
     let told = desk.run(Command::Export(nowhere)).notice.unwrap();
     assert!(told.contains("沒有匯出") && told.contains("找不到存放位置"));
@@ -330,4 +333,99 @@ fn a_reader_without_a_caret_goes_on_from_the_page() {
     assert!(desk.frame().found.note.starts_with("已停止"));
     desk.run(at(52));
     assert_eq!(desk.doc.caret.range(), 154..155);
+}
+
+#[test]
+fn a_file_that_changed_ends_what_reads_it() {
+    let mut desk = Desk::new("ab\n".repeat(100_000));
+    desk.look("ab", Options::default());
+    let path = desk.dir.path().join("out.txt");
+    let file = desk.doc.path().to_owned();
+    let change = |desk: &mut Desk, text: &str| {
+        fs::write(&file, text).unwrap();
+        assert!(desk.doc.changed(true));
+        // Nothing is left that would have to be asked for again and again.
+        assert!(desk.doc.interval(false) > Duration::from_secs(1));
+        assert!(!desk.doc.finder.busy());
+        desk.doc.take_notice().unwrap_or_default()
+    };
+    desk.doc
+        .run(vec![Command::Export(path.clone())], false)
+        .unwrap();
+    let told = change(&mut desk, "ab");
+    // It can have been faster.
+    assert!(told.contains("已停止匯出") != path.exists(), "{told}");
+    let mut desk = Desk::new("ab\n".repeat(100_000));
+    let file = desk.doc.path().to_owned();
+    desk.look("ab", Options::default());
+    let all = Command::ReplaceAll("x".into());
+    desk.doc.run(vec![Command::StopSearch, all], false).unwrap();
+    fs::write(&file, "ab").unwrap();
+    assert!(desk.doc.changed(true));
+    assert!(desk.doc.interval(false) > Duration::from_secs(1));
+    let told = desk.doc.take_notice().unwrap();
+    assert!(told.contains("內容沒有變更"), "{told}");
+}
+
+#[test]
+fn the_last_request_for_a_match_counts() {
+    let mut desk = Desk::new("ab ".repeat(200_000));
+    desk.look("ab", Options::default());
+    let find = |forward| Command::FindNext {
+        forward,
+        rows: ROWS,
+    };
+    desk.run(find(true));
+    // Without a list each step reads the text.
+    desk.look("b ", Options::default());
+    let caret = Command::Word { line: 1, column: 4 };
+    desk.run(caret.clone());
+    desk.doc.finder.state = State::Stopped;
+    desk.doc.finder.hits = Arc::default();
+    desk.doc.run(vec![find(true), find(false)], false).unwrap();
+    desk.settle();
+    assert_eq!(desk.doc.caret.range(), 1..3);
+    desk.run(caret);
+    desk.doc.run(vec![find(true)], false).unwrap();
+    let away = Command::Word { line: 1, column: 7 };
+    desk.doc.run(vec![away], false).unwrap();
+    desk.settle();
+    assert_eq!(desk.doc.caret.range(), 6..8);
+}
+
+#[test]
+fn undoing_everything_does_not_claim_that_nothing_matches() {
+    let mut desk = Desk::new("ab ab\nab");
+    desk.look("ab", Options::default());
+    let frame = desk.run(Command::ReplaceAll("x".into()));
+    assert!(frame.notice.unwrap().contains("已取代 3 筆"));
+    assert_eq!(desk.frame().found.note, "沒有符合");
+    desk.doc.run(vec![Command::Undo], false).unwrap();
+    assert_eq!(desk.frame().found.note, "等候搜尋…");
+    // Nobody who asks for a match has to wait until the text rests.
+    let next = Command::FindNext {
+        forward: true,
+        rows: ROWS,
+    };
+    desk.doc.run(vec![next], false).unwrap();
+    let start = Instant::now();
+    desk.settle();
+    assert!(start.elapsed() < REST / 2);
+    assert_eq!(desk.doc.caret.range(), 0..2);
+}
+
+#[test]
+fn a_match_far_behind_the_start_of_its_line_is_replaced_only_if_it_is_one() {
+    // Nothing tells where a character starts in Big5, so the line is read.
+    let mut text = b"a".repeat(3000);
+    text.extend(b"b \xa4\xa4b");
+    let mut desk = Desk::new(&text);
+    desk.doc = Document::open(desk.doc.path(), Some("big5"), desk.doc.wake.clone()).unwrap();
+    desk.look(r"\bb", regex());
+    let b = desk.doc.index.as_ref().unwrap().len() - 1;
+    for at in [3000, b] {
+        assert!(desk.doc.select(at..at + 1));
+        desk.run(Command::ReplaceNext("x".into(), ROWS));
+        assert!(!desk.text().contains('x'));
+    }
 }

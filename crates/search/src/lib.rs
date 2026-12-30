@@ -18,6 +18,9 @@ pub use matches::Matches;
 /// This many matches are kept. Further ones only count.
 pub const KEPT: usize = 1_000_000;
 
+/// A longer text could match more than is looked at behind a cut in a line.
+const SHORT: usize = 16_000;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Options {
     /// Tell upper and lower case apart.
@@ -43,6 +46,9 @@ pub enum QueryError {
 pub enum ReplaceError {
     #[error("more than {KEPT} matches")]
     TooMany,
+    /// Nobody can tell how far a match reaches in there.
+    #[error("the line at {0} is too long for this pattern")]
+    LongLine(u64),
     /// A group holds bytes that are no text.
     #[error("damaged text at {0}")]
     Damaged(u64),
@@ -56,6 +62,8 @@ pub struct Query {
     /// would do without its fast search for that text.
     sign: Option<RegexMatcher>,
     regex: bool,
+    /// A match can be of any length.
+    open: bool,
 }
 
 /// What comes in place of a match.
@@ -84,6 +92,27 @@ pub struct Hit {
     pub nth: u64,
     pub start: u64,
     pub len: u32,
+}
+
+/// Goes on from one part of the text to the next.
+struct Walk<'a> {
+    query: &'a Query,
+    /// Where the last match ends.
+    end: Option<u64>,
+}
+
+impl Walk<'_> {
+    /// Report the matches of a part. Return up to where it is done.
+    fn scan(&mut self, chunk: &Chunk, each: impl FnMut(Range<usize>) -> bool) -> usize {
+        let start = chunk.range.start;
+        let last = (self.end == Some(chunk.offset(start))).then_some(start);
+        let range = chunk.range.clone();
+        let Some(end) = self.query.scan(chunk.text, range, last, each) else {
+            return start;
+        };
+        self.end = Some(chunk.offset(end));
+        end
+    }
 }
 
 /// The start of the next character. Damaged text has none, so go on by bytes.
@@ -122,7 +151,15 @@ impl Query {
             matcher,
             sign,
             regex: options.regex,
+            open: options.regex && text.contains(['*', '+', '{']) || text.len() > SHORT,
         })
+    }
+
+    fn walk(&self) -> Walk<'_> {
+        Walk {
+            query: self,
+            end: None,
+        }
     }
 
     /// Prepare the text for a replacement. In a pattern `$1` and `${name}`
@@ -159,6 +196,12 @@ impl Query {
     fn find_at(&self, text: &[u8], mut at: usize) -> Option<Match> {
         loop {
             let found = self.matcher.find_at(text, at).ok()??;
+            // A pattern can ask for single bytes, also those within a character.
+            let splits = |at: usize| text.get(at).is_some_and(|b| b & 0xc0 == 0x80);
+            if splits(found.start()) || splits(found.end()) {
+                at = next_char(text, found.start());
+                continue;
+            }
             let Some(sign) = &self.sign else {
                 return Some(found);
             };
@@ -178,21 +221,21 @@ impl Query {
         }
     }
 
-    /// Report each match that starts in the range, with the position where the
-    /// search for it began. Return where the last one ends.
+    /// Report each match that starts in the range. `last` is where the one
+    /// before ends. Return the same for the next part.
     fn scan(
         &self,
         text: &[u8],
         range: Range<usize>,
-        mut each: impl FnMut(usize, Range<usize>) -> bool,
-    ) -> usize {
-        let (mut at, mut done, mut last) = (range.start, range.start, None);
+        mut last: Option<usize>,
+        mut each: impl FnMut(Range<usize>) -> bool,
+    ) -> Option<usize> {
+        let mut at = range.start;
         while at <= text.len()
             && let Some(m) = self.find_at(text, at)
             && m.start() < range.end
         {
             let (start, end) = (m.start(), m.end());
-            let from = at;
             at = end;
             if m.is_empty() {
                 at = next_char(text, start);
@@ -201,18 +244,18 @@ impl Query {
                     continue;
                 }
             }
-            (last, done) = (Some(end), end);
-            if !each(from, start..end) {
+            last = Some(end);
+            if !each(start..end) {
                 break;
             }
         }
-        done
+        last
     }
 
     /// The matches in a part of a line.
     pub fn find(&self, text: &str) -> Vec<Range<usize>> {
         let mut found = Vec::new();
-        self.scan(text.as_bytes(), 0..text.len() + 1, |_, m| {
+        self.scan(text.as_bytes(), 0..text.len() + 1, None, |m| {
             found.push(m);
             true
         });
@@ -234,7 +277,7 @@ impl Query {
     fn fill(
         &self,
         text: &[u8],
-        from: usize,
+        start: usize,
         new: &Template,
         groups: &mut Option<RegexCaptures>,
         out: &mut Vec<u8>,
@@ -247,7 +290,7 @@ impl Query {
         let fresh = || self.matcher.new_captures().expect("groups");
         let groups = groups.get_or_insert_with(fresh);
         self.matcher
-            .captures_at(text, from, groups)
+            .captures_at(text, start, groups)
             .expect("groups");
         let name = |name: &str| self.matcher.capture_index(name);
         groups.interpolate(name, text, new.text.as_bytes(), out);
@@ -263,18 +306,20 @@ impl Query {
     ) -> io::Result<()> {
         // Whether the last match is on the line that goes on in this part.
         let mut same = false;
-        let mut batch = Vec::new();
-        document.read(cancel, |chunk| {
+        let (mut batch, mut walk) = (Vec::new(), self.walk());
+        document.read(cancel, self.open, |chunk| {
             same &= chunk.inside;
             let mut before = chunk.range.start;
-            let done = self.scan(chunk.text, chunk.range.clone(), |_, m| {
+            let done = walk.scan(chunk, |m| {
                 let joined = same && !line_ending(&chunk.text[before..m.start]);
                 (same, before) = (true, m.start);
                 batch.push((chunk.offset(m.start), length(chunk, &m), joined));
                 true
             });
-            if !batch.is_empty() {
+            let rough = self.open && chunk.cut;
+            if rough || !batch.is_empty() {
                 let mut found = found.lock().expect("matches");
+                found.rough |= rough;
                 batch
                     .drain(..)
                     .for_each(|(start, len, joined)| found.push(start, len, joined));
@@ -292,10 +337,10 @@ impl Query {
         forward: bool,
         cancel: &AtomicBool,
     ) -> io::Result<Option<Hit>> {
-        let (mut nth, mut hit) = (0, None);
-        document.read(cancel, |chunk| {
+        let (mut nth, mut hit, mut walk) = (0, None, self.walk());
+        document.read(cancel, self.open, |chunk| {
             let mut over = false;
-            let done = self.scan(chunk.text, chunk.range.clone(), |_, m| {
+            let done = walk.scan(chunk, |m| {
                 let start = chunk.offset(m.start);
                 over = start >= at;
                 if forward == over {
@@ -323,11 +368,15 @@ impl Query {
         progress: &AtomicU64,
     ) -> Result<(Replacement, usize), ReplaceError> {
         let (mut spots, mut text) = (Vec::new(), Vec::new());
-        let mut groups = None;
-        document.read(cancel, |chunk| {
-            let done = self.scan(chunk.text, chunk.range.clone(), |from, m| {
+        let (mut groups, mut walk, mut long) = (None, self.walk(), None);
+        document.read(cancel, self.open, |chunk| {
+            if self.open && chunk.cut {
+                long = Some(chunk.offset(chunk.range.start));
+                return ControlFlow::Break(());
+            }
+            let done = walk.scan(chunk, |m| {
                 let before = text.len();
-                self.fill(chunk.text, from, new, &mut groups, &mut text);
+                self.fill(chunk.text, m.start, new, &mut groups, &mut text);
                 spots.push(Spot {
                     start: chunk.offset(m.start),
                     len: length(chunk, &m),
@@ -344,6 +393,9 @@ impl Query {
                 ControlFlow::Continue(done)
             }
         })?;
+        if let Some(at) = long {
+            return Err(ReplaceError::LongLine(at));
+        }
         if spots.len() > KEPT {
             return Err(ReplaceError::TooMany);
         }
