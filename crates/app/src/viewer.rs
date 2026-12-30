@@ -776,10 +776,11 @@ impl Document {
                     (Ok(_), Ok(Some(Kept::Binary))) => {
                         Some("已儲存。原檔含有二進位資料，所以沒有保留舊版。".into())
                     }
-                    (Ok(_), Err(e)) => Some(format!(
-                        "已儲存，但舊版無法保留到本機歷史。{}",
-                        platform::save_error(&e)
-                    )),
+                    (Ok(_), Err(e)) => {
+                        tracing::warn!("cannot keep the former version: {e}");
+                        let why = platform::save_error(&e);
+                        Some(format!("已儲存，但舊版無法保留到本機歷史。{why}"))
+                    }
                     // The file still is what this version was copied from.
                     (Err(e), Ok(Some(Kept::Yes(version)))) if !lost(e) => {
                         discard(&version);
@@ -925,6 +926,7 @@ impl Document {
                 (Ended::Saved, String::new())
             }
             Err(e) => {
+                tracing::warn!("cannot save the document: {e}");
                 buffer.format = saving.before.unwrap_or(buffer.format);
                 trouble(&e, saving.cancel.load(Ordering::Relaxed))
             }
@@ -934,7 +936,13 @@ impl Document {
     fn finish_restoring(&mut self, result: Result<Saved, SaveError>, told: Option<String>) {
         told.iter().for_each(|told| self.tell(told));
         self.ended = Some((Ended::Cancelled, String::new()));
-        let Ok(saved) = result else { return };
+        let saved = match result {
+            Ok(saved) => saved,
+            Err(e) => {
+                tracing::warn!("cannot restore a former version: {e}");
+                return;
+            }
+        };
         self.ended = Some((Ended::Saved, String::new()));
         if let Some(left) = &saved.left {
             self.tell(&leftover(left, saved.foreign));
@@ -1318,18 +1326,21 @@ fn replace(
     cancel: &AtomicBool,
     progress: &AtomicU64,
 ) -> Result<Saved, (SaveError, String)> {
-    let failed = |e: io::Error, why: &str| {
-        let why = format!("{why}{}", platform::save_error(&e));
-        (SaveError::Io(e), why)
+    let failed = |e: SaveError, why: &str| {
+        let mut why = format!("{why}{}", trouble(&e, false).1);
+        if matches!(e, SaveError::Unencodable { .. }) {
+            why.push_str("請先以 UTF-8 儲存，或刪除這個字元後再還原。");
+        }
+        (e, why)
     };
-    let source = FileSource::open(version).map_err(|e| failed(e, "無法讀取這個版本。"))?;
+    let source = FileSource::open(version).map_err(|e| failed(e.into(), "無法讀取這個版本。"))?;
     let expected = match Stamp::of(path) {
         Ok(stamp) => Expected::Same(stamp),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Expected::Free,
-        Err(e) => return Err(failed(e, "無法讀取目前的檔案。")),
+        Err(e) => return Err(failed(e.into(), "無法讀取目前的檔案。")),
     };
     let encoding = mine.as_ref().map_or("UTF-8", |mine| mine.encoding);
-    let mut protect = |result: io::Result<Option<Kept>>| {
+    let mut protect = |result: Result<Option<Kept>, SaveError>| {
         let why = match result {
             Ok(Some(Kept::Yes(version))) => {
                 kept.push(version);
@@ -1346,7 +1357,7 @@ fn replace(
     };
     // The unsaved text is newer than the file, and the list goes by this order.
     if expected != Expected::Free {
-        protect(shelf.keep(path, encoding))?;
+        protect(shelf.keep(path, encoding).map_err(SaveError::Io))?;
     }
     let there = match &expected {
         Expected::Same(stamp) => Some(stamp),
@@ -1605,6 +1616,35 @@ mod tests {
         let texts: Vec<_> = versions.iter().map(text).collect();
         assert_eq!(texts, ["unsaved new\r\n", "new\r\n"]);
         assert!(versions[0].written >= versions[1].written);
+    }
+
+    #[test]
+    fn a_restore_names_the_character_that_cannot_be_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        let old = dir.path().join("old");
+        let text = b"\xb3o\xacO\xb4\xfa\xb8\xd5\xc0\xc9\xae\xd7\xa1A\xa4\xba\xaee\xacO\xa4\xa4\xa4\xe5\xa1C\n";
+        fs::write(&path, text).unwrap();
+        fs::write(&old, text).unwrap();
+        let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+        let mut doc = Document::open(&path, None, tx).unwrap();
+        let (shelf, history) = shelf(dir.path(), Default::default());
+        doc.resume(Before {
+            caret: (1, 0),
+            shelf,
+            ..Before::default()
+        });
+        doc.run(vec![insert("😀")], false).unwrap();
+        doc.run(vec![Command::Restore(old)], false).unwrap();
+        let (ended, told) = wait(&mut doc);
+        assert_eq!(ended, Ended::Cancelled);
+        let told = told.unwrap();
+        for part in ["第 1 行", "😀", "Big5", "UTF-8", "沒有變更"] {
+            assert!(told.contains(part), "{told}");
+        }
+        assert!(!told.contains("磁碟"), "{told}");
+        assert!(doc.dirty() && history.versions(&path).unwrap().is_empty());
+        assert_eq!(fs::read(&path).unwrap(), text);
     }
 
     fn texts(history: &History, path: &Path) -> Vec<String> {

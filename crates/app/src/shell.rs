@@ -229,7 +229,7 @@ fn read(store: Store) -> Loaded {
     let (settings, bad) = store.settings();
     if bad.is_some() {
         trouble.push(
-            "設定檔無法讀取，所以暫停保留舊版。請到「檔案 → 資料與隱私」確認設定。".to_owned(),
+            "設定檔無法讀取，所以暫停保留舊版。請到「設定 → 資料與隱私」確認設定。".to_owned(),
         );
     }
     let mut lock = match store.lock() {
@@ -1338,7 +1338,7 @@ impl Shell {
                     found,
                     "還沒有舊版。儲存時會保留儲存前的內容，已排除的檔案除外。",
                 ),
-                Ok(found) if !kept => (found, "目前不保留舊版。可到「檔案 → 資料與隱私」開啟。"),
+                Ok(found) if !kept => (found, "目前不保留舊版。可到「設定 → 資料與隱私」開啟。"),
                 Ok(found) => (found, ""),
                 Err(e) => {
                     tracing::warn!("cannot list the versions: {e}");

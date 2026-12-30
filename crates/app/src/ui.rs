@@ -315,7 +315,6 @@ slint::slint! {
                 MenuItem { enabled: root.opened && root.free; title: "關閉全部分頁"; activated => { root.close-tabs(true); } }
                 MenuItem { enabled: root.free; title: "重新開啟關閉的分頁"; shortcut: @keys(Control + Shift + T); activated => { root.reopen-tab(); } }
                 MenuSeparator { }
-                MenuItem { enabled: root.free; title: "資料與隱私…"; activated => { root.privacy = true; } }
                 if !root.mac: MenuItem { enabled: root.free; title: "結束"; activated => { root.close-window(); } }
                 // The system's own item would quit without asking about unsaved changes.
                 if root.mac: MenuItem { role: quit; title: "結束 Stratapad"; activated => { root.close-window(); } }
@@ -366,6 +365,10 @@ slint::slint! {
                 MenuItem { enabled: root.opened && root.free; title: "GB18030"; activated => { root.reload("GB18030"); } }
                 MenuItem { enabled: root.opened && root.free; title: "Shift_JIS"; activated => { root.reload("Shift_JIS"); } }
                 MenuItem { enabled: root.opened && root.free; title: "windows-1252"; activated => { root.reload("windows-1252"); } }
+            }
+            Menu {
+                title: "設定";
+                MenuItem { enabled: root.free; title: "資料與隱私…"; activated => { root.privacy = true; } }
             }
             Menu {
                 title: "說明";
@@ -460,14 +463,30 @@ slint::slint! {
                 }
             }
             if root.read-error != "": Rectangle {
-                height: 62px; background: Palette.background;
+                // A longer message scrolls instead of losing its ends.
+                height: clamp(message.preferred-height + 20px, 62px, 160px); background: Palette.background;
                 // Tinting the theme keeps the text and buttons readable in both.
                 Rectangle { background: #ff8c1a33; }
                 HorizontalLayout {
                     padding: 10px; spacing: 8px;
-                    Text { text: root.read-error; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
-                    if root.opened: Button { text: "重新載入"; clicked => { root.reload(""); } }
-                    Button { text: "關閉提示"; clicked => { root.read-error = ""; root.focus-document(); } }
+                    messages := ScrollView {
+                        horizontal-stretch: 1; min-height: 0px;
+                        content-width: self.width; content-height: max(self.height, message.preferred-height);
+                        message := Text {
+                            // The rest is for the scroll bar.
+                            width: messages.width - 14px; height: messages.content-height;
+                            text: root.read-error; wrap: word-wrap; vertical-alignment: center;
+                            changed text => { messages.content-y = 0px; }
+                        }
+                    }
+                    if root.opened: VerticalLayout {
+                        alignment: start;
+                        Button { height: 42px; text: "重新載入"; clicked => { root.reload(""); } }
+                    }
+                    VerticalLayout {
+                        alignment: start;
+                        Button { height: 42px; text: "關閉提示"; clicked => { root.read-error = ""; root.focus-document(); } }
+                    }
                 }
             }
             HorizontalLayout {
@@ -801,19 +820,29 @@ slint::slint! {
                 if (ev.text == Key.Return || ev.text == Key.Space) { root.answer(root.choice); return accept; }
                 if (ev.text == Key.RightArrow || ev.text == Key.Tab) { root.choice = root.choice >= last ? 0 : root.choice + 1; }
                 if (ev.text == Key.LeftArrow || ev.text == Key.Backtab) { root.choice = root.choice <= 0 ? last : root.choice - 1; }
+                if (ev.text == Key.DownArrow) { asked.content-y = min(0px, max(asked.height - asked.content-height, asked.content-y - 60px)); }
+                if (ev.text == Key.UpArrow) { asked.content-y = min(0px, asked.content-y + 60px); }
                 accept
             }
             Rectangle { background: #00000066; TouchArea { } }
             Rectangle {
                 x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
-                width: min(520px, parent.width - 40px); height: question.preferred-height;
+                width: min(520px, parent.width - 40px); height: min(question.preferred-height, parent.height - 40px);
                 background: Palette.background; border-radius: 8px;
                 border-width: 1px; border-color: Palette.border;
                 question := VerticalLayout {
-                    padding: 24px; spacing: 20px;
-                    Text { text: root.question; wrap: word-wrap; font-size: 15px; }
+                    padding: 24px; padding-right: 8px; spacing: 20px;
+                    asked := ScrollView {
+                        min-height: 0px; preferred-height: words.preferred-height;
+                        content-width: self.width; content-height: words.preferred-height;
+                        words := Text {
+                            width: asked.width - 16px;
+                            text: root.question; wrap: word-wrap; font-size: 15px;
+                            changed text => { asked.content-y = 0px; }
+                        }
+                    }
                     HorizontalLayout {
-                        alignment: end; spacing: 8px;
+                        alignment: end; spacing: 8px; padding-right: 16px;
                         for label[i] in root.choices: Button {
                             text: label; primary: i == root.choice; clicked => { root.answer(i); }
                         }

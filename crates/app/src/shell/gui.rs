@@ -152,7 +152,7 @@ const DISCARD: usize = 1;
 fn windows() {
     let (tx, events) = mpsc::channel();
     slint::platform::set_platform(Box::new(Screen(tx))).unwrap();
-    let scenes: [(&str, Scene); 24] = [
+    let scenes: [(&str, Scene); 25] = [
         ("messages stay", messages_stay_until_the_reader_goes_on),
         ("undo", undoing_everything_is_no_unsaved_change),
         ("quit", quitting_asks_about_what_was_typed_meanwhile),
@@ -189,6 +189,7 @@ fn windows() {
         ("composing", a_question_waits_while_text_is_composed),
         ("stay", staying_leaves_no_question_behind),
         ("blocked: stay", staying_does_not_hold_back_a_message),
+        ("long", a_long_question_leaves_its_buttons_in_reach),
     ];
     let mut failed = Vec::new();
     for (name, scene) in scenes {
@@ -327,6 +328,28 @@ fn a_save_says_what_went_wrong_from_behind(desk: &Desk) {
         told.contains("a.txt") && told.contains("舊版無法保留"),
         "{told}"
     );
+}
+
+fn a_long_question_leaves_its_buttons_in_reach(desk: &Desk) {
+    let window = desk.ui.window();
+    window.set_size(PhysicalSize::new(650, 336));
+    let id = desk.open("a.txt");
+    desk.edit(id);
+    desk.until(|desk| desk.dirty(id));
+    desk.shell.close(vec![id], false);
+    desk.until(|desk| desk.asks("a.txt"));
+    let long = "這一行說明一個檔案。\n".repeat(40);
+    desk.ui.set_question(long.into());
+    desk.rest();
+    // The last button, which goes back, is in the lower right corner.
+    let position = slint::LogicalPosition::new(540.0, 336.0 - 20.0 - 24.0 - 14.0);
+    let button = slint::platform::PointerEventButton::Left;
+    use slint::platform::WindowEvent::{PointerPressed, PointerReleased};
+    window.dispatch_event(PointerPressed { position, button });
+    window.dispatch_event(PointerReleased { position, button });
+    desk.rest();
+    assert_eq!(desk.ui.get_choices().row_count(), 0);
+    assert!(desk.dirty(id));
 }
 
 fn quitting_waits_until_a_message_was_seen(desk: &Desk) {

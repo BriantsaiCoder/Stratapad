@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::SystemTime,
 };
-use stratapad_core::Snapshot;
+use stratapad_core::{SaveError, Snapshot};
 use stratapad_session::{History, Kept, Rules, Settings, Store};
 
 #[derive(Default)]
@@ -46,13 +46,13 @@ impl Shelf {
     }
 
     /// Run `keep` unless the reader turned the history off.
-    fn with(
+    fn with<E: From<io::Error>>(
         &self,
-        keep: impl FnOnce(&History, &Rules) -> io::Result<Kept>,
-    ) -> io::Result<Option<Kept>> {
+        keep: impl FnOnce(&History, &Rules) -> Result<Kept, E>,
+    ) -> Result<Option<Kept>, E> {
         let (store, settings) = match &*lock(&self.0.state) {
             State::Unused => return Ok(None),
-            State::Missing => return Err(io::Error::other("no folder for former versions")),
+            State::Missing => return Err(io::Error::other("no folder for former versions").into()),
             State::Ready(store, settings) => (store.clone(), settings.clone()),
         };
         if !settings.history {
@@ -62,7 +62,7 @@ impl Shelf {
         // nothing may be kept.
         let (saved, error) = store.settings();
         if let Some(e) = error {
-            return Err(e);
+            return Err(e.into());
         }
         let settings = settings.stricter(saved);
         if !settings.history {
@@ -89,7 +89,7 @@ impl Shelf {
         path: &Path,
         text: &Snapshot,
         encoding: &str,
-    ) -> io::Result<Option<Kept>> {
+    ) -> Result<Option<Kept>, SaveError> {
         self.with(|history, rules| history.keep_text(path, text, rules, Some(encoding)))
     }
 

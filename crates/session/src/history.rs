@@ -8,7 +8,7 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use stratapad_core::{FileSource, Snapshot};
+use stratapad_core::{FileSource, SaveError, Snapshot};
 
 const DAYS: u64 = 30;
 const VERSIONS: usize = 50;
@@ -233,7 +233,7 @@ impl History {
         text: &Snapshot,
         rules: &Rules,
         encoding: Option<&str>,
-    ) -> io::Result<Kept> {
+    ) -> Result<Kept, SaveError> {
         let whole = whole(path);
         if rules.excluded(path) || rules.excluded(&whole) {
             return Ok(Kept::Excluded);
@@ -242,8 +242,8 @@ impl History {
             return Ok(Kept::TooLarge);
         }
         let mut draft = self.draft(&whole)?;
-        text.copy(&mut draft).map_err(io::Error::other)?;
-        publish(draft, encoding)
+        text.copy(&mut draft)?;
+        Ok(publish(draft, encoding)?)
     }
 
     fn draft(&self, path: &Path) -> io::Result<tempfile::NamedTempFile> {
