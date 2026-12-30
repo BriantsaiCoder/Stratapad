@@ -266,7 +266,7 @@ fn read(store: Store) -> Loaded {
         settings,
         session,
         lock,
-        trouble: (!trouble.is_empty()).then(|| trouble.concat()),
+        trouble: (!trouble.is_empty()).then(|| trouble.join("\n")),
     }
 }
 
@@ -1670,6 +1670,12 @@ impl Shell {
                 }
             }
             state.settings = now;
+            if saved && let Some(ui) = self.ui() {
+                // They can be read and written again.
+                let old = [UNSET, STUCK, UNSAVED];
+                state.tabs.iter().for_each(|tab| tab.request().forget(&old));
+                unsay(&ui, &old);
+            }
         }
         self.show_settings();
         self.list_versions();

@@ -711,12 +711,15 @@ proptest! {
         marks in vec(1..9u64, 0..6),
         ending in prop_oneof![Just("\n"), Just("\r\n"), Just("\r")],
         actions in vec((any::<Index>(), any::<Index>(), "[x\n]{0,4}"), 1..8),
+        undone in any::<Index>(),
     ) {
         let rows: Vec<String> = (1..9).map(|n| format!("row{n}")).collect();
         sample(rows.join(ending).as_bytes(), |path| {
             let mut buffer = open(path, "UTF-8");
             buffer.marks.extend(marks.iter().copied());
             let first = marked(&buffer);
+            // The same edits, but the bookmarks come later.
+            let mut late = open(path, "UTF-8");
             let mut text = rows.join(ending);
             // The bookmark of each row, for as long as no edit reaches into the row.
             let mut kept: Vec<bool> = (1..9).map(|n| first.contains(&n)).collect();
@@ -739,7 +742,9 @@ proptest! {
                     *rows.last_mut().unwrap() |= kept[last];
                 }
                 kept.splice(top..=last, rows);
-                buffer.edit(range.start as u64..range.end as u64, &new, Edit::Other, 0..0).unwrap();
+                for buffer in [&mut buffer, &mut late] {
+                    buffer.edit(range.start as u64..range.end as u64, &new, Edit::Other, 0..0).unwrap();
+                }
                 text.replace_range(range, &new);
             }
             for (_, line) in kept.iter().zip(1..).filter(|(kept, _)| **kept) {
@@ -747,10 +752,20 @@ proptest! {
             }
             prop_assert!(marked(&buffer).iter().all(|&line| line <= buffer.lines()));
             let last = marked(&buffer);
-            // Bookmarks that come late end up where they would be by now.
-            buffer.marks.clear();
-            buffer.late_marks(BTreeSet::from_iter(first.clone()));
-            prop_assert_eq!(&marked(&buffer), &last);
+            // They end up where they would be by now, also in the text that was
+            // saved before some edits were undone.
+            late.saved = Some(late.undo.len());
+            for _ in 0..undone.index(late.undo.len() + 1) {
+                late.undo();
+                buffer.undo();
+            }
+            let [saved, _] = late.late_marks(BTreeSet::from_iter(first.clone()));
+            prop_assert_eq!(Vec::from_iter(saved), last.clone());
+            prop_assert_eq!(marked(&late), marked(&buffer));
+            while late.undo().is_some() {}
+            prop_assert_eq!(&marked(&late), &first);
+            while late.redo().is_some() {}
+            prop_assert_eq!(&marked(&late), &last);
             while buffer.undo().is_some() {}
             prop_assert_eq!(marked(&buffer), first);
             while buffer.redo().is_some() {}

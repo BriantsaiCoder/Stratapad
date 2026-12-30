@@ -23,6 +23,18 @@ impl Move {
         marks.extend(&self.after);
     }
 
+    /// Take in marks that were there before the edit, but are known only now.
+    pub fn join(&mut self, marks: &mut BTreeSet<u64>) {
+        let found = self.take(marks, self.removed, self.added);
+        let placed: Vec<_> = found.iter().filter_map(|&line| self.place(line)).collect();
+        marks.extend(&placed);
+        for (known, more) in [(&mut self.before, found), (&mut self.after, placed)] {
+            known.extend(more);
+            known.sort_unstable();
+            known.dedup();
+        }
+    }
+
     pub fn again(&self, marks: &mut BTreeSet<u64>) {
         let found = self.take(marks, self.removed, self.added);
         if found == self.before {

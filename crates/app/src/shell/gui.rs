@@ -352,6 +352,8 @@ fn damaged_settings_are_told_wherever_they_matter(desk: &Desk) {
     // The next change writes what this window knows, and keeps what was there.
     desk.shell.change(|now| now.restore = false);
     desk.until(|desk| desk.ui.get_versions_note().contains("還沒有舊版"));
+    // It worked, so the page may not say anything else.
+    assert_eq!(desk.told(), "");
     let store = desk.shell.state.borrow().store.clone().unwrap();
     let (now, bad) = store.settings();
     assert!(bad.is_none() && now.history && !now.restore);
@@ -1250,15 +1252,24 @@ fn two_windows_do_not_undo_each_others_settings(desk: &Desk) {
     let versions = store.history().versions(&desk.dir.join("a.one")).unwrap();
     assert!(versions.is_empty());
     // Once the other one keeps them again, so does this one.
-    let id = second.open("a.two");
-    assert_eq!(second.shell.exclude("*.five"), "");
-    desk.shell.include(1);
-    desk.shell.flush();
-    second.edit(id);
-    second.shell.save();
-    second.until(|desk| !desk.ui.get_saving() && !desk.dirty(id));
-    let versions = store.history().versions(&desk.dir.join("a.two")).unwrap();
-    assert_eq!(versions.len(), 1);
+    assert!(!second.ui.get_history());
+    let kept = |name: &str| {
+        let id = second.open(name);
+        second.edit(id);
+        second.shell.save();
+        second.until(|desk| !desk.ui.get_saving() && !desk.dirty(id));
+        let versions = store.history().versions(&desk.dir.join(name));
+        versions.unwrap().len()
+    };
+    assert_eq!(kept("a.six"), 1);
+    // What this one shows as kept out stays out, even if a damaged file made
+    // the other one write settings without it.
+    second.shell.read_settings();
+    second.until(|desk| desk.ui.get_exclude().row_count() == 4);
+    let mut fewer = store.settings().0;
+    fewer.exclude.clear();
+    store.save_settings(&fewer).unwrap();
+    assert_eq!(kept("b.four"), 0);
     // Nor anything while nobody knows what is kept out.
     fs::write(config.join("settings.json"), "{\"excl").unwrap();
     let id = second.open("b.txt");

@@ -28,7 +28,7 @@ fn halted(told: &'static str, why: String) -> io::Error {
     io::Error::other(Halted { told, why })
 }
 
-pub const UNSET: &str = "設定檔無法讀取，所以暫停保留舊版。請到「設定 → 資料與隱私」確認設定。若檔案已損壞，變更任一項設定就會重新寫入。";
+pub const UNSET: &str = "設定檔無法讀取，所以暫停保留舊版。請到「設定 → 資料與隱私」確認設定。若檔案已損壞，變更任一項設定就會重新寫入，請一併確認排除清單。";
 const MISSING: &str =
     "本機歷史還沒有準備好。請稍後再試；若仍出現這個訊息，請確認帳戶的資料位置可以使用。";
 
@@ -70,7 +70,8 @@ impl Shelf {
         *lock(&self.0.state) = State::Ready(store, settings, false);
     }
 
-    /// What was set last is on disk. From now on what any window saves counts.
+    /// What was set last is on disk. From now on another window can turn the
+    /// history on again.
     pub fn saved(&self) {
         if let State::Ready(_, _, saved) = &mut *lock(&self.0.state) {
             *saved = true;
@@ -87,10 +88,14 @@ impl Shelf {
             State::Ready(store, settings, all) => (store.clone(), settings.clone(), *all),
         };
         // Another window may have changed them since. Without knowing its wishes
-        // nothing may be kept.
+        // nothing may be kept. What this window shows as kept out stays out, for
+        // the other one can have replaced a damaged file without knowing it.
         let settings = match store.saved_settings() {
-            Ok(Some(saved)) if all => saved,
-            Ok(Some(saved)) => settings.stricter(saved),
+            Ok(Some(saved)) => Settings {
+                history: all || settings.history,
+                ..settings
+            }
+            .stricter(saved),
             Ok(None) => settings,
             Err(e) => return Err(halted(UNSET, format!("the settings cannot be read: {e}"))),
         };
