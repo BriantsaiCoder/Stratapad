@@ -441,6 +441,9 @@ fn settings_damaged_from_the_start_are_told_with_every_save(desk: &Desk) {
     assert!(again.told().contains("是否保留舊版"), "{}", again.told());
     let id = again.open("a.txt");
     for _ in 0..2 {
+        // The page after a save brings its message once more.
+        let shown = |desk: &Desk| desk.shell.with(id, |tab| tab.request().notice.is_none());
+        again.until(|desk| shown(desk) == Some(true));
         again.edit(id);
         again.until(|desk| desk.dirty(id) && !desk.told().contains("舊版"));
         again.shell.save();
