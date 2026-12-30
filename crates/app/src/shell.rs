@@ -403,16 +403,20 @@ impl Shell {
     pub fn open(&self, path: PathBuf) {
         let path = std::path::absolute(&path).unwrap_or(path);
         let front = self.active();
-        let again = self.find(&path) == Some(front) && !self.busy(front);
+        // What could not be read before may be there now. A text that somebody
+        // edited stays, because it may exist nowhere else.
+        let failed = |tab: &mut Tab| {
+            let req = tab.request();
+            req.told.is_some() && req.typed == 0
+        };
+        let again = self.find(&path) == Some(front) && self.with(front, failed) == Some(true);
         self.open_entry(Entry {
             path,
             top: 1,
             caret: (1, 0),
             ..Entry::default()
         });
-        // What could not be read before may be there now. A text that another
-        // program wrote over stays, because it may exist nowhere else.
-        if again && self.with(front, |tab| tab.request().told.is_some()) == Some(true) {
+        if again {
             self.reload(String::new());
         }
     }

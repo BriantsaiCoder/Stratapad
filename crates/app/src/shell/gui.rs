@@ -300,6 +300,11 @@ fn opening_a_file_again_reads_it_again(desk: &Desk) {
     desk.shell.open(path.clone());
     desk.rest();
     assert!(former(desk), "{}", desk.told());
+    // Not even if the file cannot be read right now.
+    desk.shell.with(id, |tab| tab.request().told = Some("gone"));
+    desk.shell.open(path.clone());
+    desk.rest();
+    assert!(former(desk), "{}", desk.told());
     // What was typed is not given up either, and nobody asks.
     desk.edit(id);
     desk.until(|desk| desk.dirty(id));
