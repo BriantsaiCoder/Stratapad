@@ -94,7 +94,7 @@ pub fn search(
     mut out: impl io::Write,
 ) -> io::Result<()> {
     #[cfg(not(windows))]
-    let private_bytes = || io::Result::Ok(0);
+    let private_bytes = || io::Result::Ok(0_usize);
     let doc = FileSource::open(path).map_err(|e| file_error("open", path, e))?;
     let bad = |e| io::Error::new(io::ErrorKind::InvalidInput, e);
     let query = Query::new(text, options).map_err(bad)?;
@@ -128,8 +128,11 @@ pub fn search(
     )
 }
 
-/// Save a copy with a few edits next to the file, then replace that copy.
-pub fn save(path: &Path, mut out: impl io::Write) -> io::Result<()> {
+/// Work with an open document and a copy next to it that does not stay.
+fn copied(
+    path: &Path,
+    work: impl FnOnce(&FileSource, Buffer, &Path) -> io::Result<()>,
+) -> io::Result<()> {
     let copy = path.with_extension("bench-save");
     if copy.try_exists()? {
         return Err(file_error(
@@ -143,36 +146,81 @@ pub fn save(path: &Path, mut out: impl io::Write) -> io::Result<()> {
         .start_index()
         .and_then(|job| job.finish(&doc))
         .map_err(|e| file_error("index", path, e))?;
-    let mut buffer = Buffer::new(index)?;
-    let result = (|| {
+    let result = work(&doc, Buffer::new(index)?, &copy);
+    // It can be missing after an error.
+    match (result, std::fs::remove_file(&copy)) {
+        (Ok(()), removed) => removed,
+        (Err(e), _) => Err(e),
+    }
+}
+
+/// Tell the size of the copy and how long it took.
+fn write_copy(buffer: &mut Buffer, copy: &Path) -> io::Result<(u64, f64)> {
+    let start = Instant::now();
+    let (cancel, progress) = Default::default();
+    let saved = buffer
+        .snapshot()
+        .save(copy, &Expected::Any, &cancel, &progress)
+        .map_err(|e| file_error("save", copy, io::Error::other(e)))?;
+    Ok((saved.stamp.bytes, start.elapsed().as_secs_f64() * 1000.))
+}
+
+/// Save a copy with a few edits next to the file, then replace that copy.
+pub fn save(path: &Path, mut out: impl io::Write) -> io::Result<()> {
+    copied(path, |doc, mut buffer, copy| {
         for (round, name) in ["create", "replace"].into_iter().enumerate() {
             for part in 1..=3 {
                 let line = (buffer.lines() * part / 4).max(1);
                 let at = buffer.at(line, 0)?;
                 buffer.edit(at..at, "edited\n", Edit::Other, at..at)?;
             }
-            let start = Instant::now();
-            let stamp = buffer
-                .snapshot()
-                .save(
-                    &copy,
-                    &Expected::Any,
-                    &Default::default(),
-                    &Default::default(),
-                )
-                .map_err(|e| file_error("save", &copy, io::Error::other(e)))?
-                .stamp;
-            let elapsed = start.elapsed().as_secs_f64() * 1000.;
-            if stamp.bytes != doc.bytes() + 21 * (round as u64 + 1) {
+            let (bytes, elapsed) = write_copy(&mut buffer, copy)?;
+            if bytes != doc.bytes() + 21 * (round as u64 + 1) {
                 return Err(io::Error::other("the copy has a wrong size"));
             }
-            writeln!(out, "{name} bytes={} save_ms={elapsed:.1}", stamp.bytes)?;
+            writeln!(out, "{name} bytes={bytes} save_ms={elapsed:.1}")?;
         }
         Ok(())
-    })();
-    // The source stays open until here, and the copy is ours.
-    let removed = std::fs::remove_file(&copy);
-    result.and(removed)
+    })
+}
+
+/// Replace every match, save a copy of the result, and take it all back.
+pub fn replace(
+    path: &Path,
+    (text, new): (&str, &str),
+    options: Options,
+    mut out: impl io::Write,
+) -> io::Result<()> {
+    #[cfg(not(windows))]
+    let private_bytes = || io::Result::Ok(0_usize);
+    let bad = |e| io::Error::new(io::ErrorKind::InvalidInput, e);
+    let query = Query::new(text, options).map_err(bad)?;
+    let new = query.template(new).map_err(bad)?;
+    copied(path, |doc, mut buffer, copy| {
+        let clock = |start: Instant| start.elapsed().as_secs_f64() * 1000.;
+        let (cancel, progress) = Default::default();
+        let before = private_bytes()?;
+        let start = Instant::now();
+        let (pieces, count) = query
+            .replace(&buffer.snapshot(), &new, &cancel, &progress)
+            .map_err(|e| file_error("replace in", path, io::Error::other(e)))?;
+        let ready = clock(start);
+        let start = Instant::now();
+        buffer.replace(pieces, 0..0, (1, 0))?;
+        let apply = clock(start);
+        let kept = private_bytes()?.saturating_sub(before);
+        let (bytes, save) = write_copy(&mut buffer, copy)?;
+        let start = Instant::now();
+        let undone = buffer.undo().is_some();
+        let undo = clock(start);
+        if count > 0 && (!undone || buffer.len() != doc.bytes()) {
+            return Err(io::Error::other("the text did not come back"));
+        }
+        writeln!(
+            out,
+            "matches={count} replace_ms={ready:.1} apply_ms={apply:.3} kept_bytes={kept} bytes={bytes} save_ms={save:.1} undo_ms={undo:.3}"
+        )
+    })
 }
 
 #[cfg(test)]
@@ -188,6 +236,23 @@ mod tests {
         save(&path, &mut result).unwrap();
         let report = String::from_utf8(result).unwrap();
         assert!(report.contains("create bytes=40 ") && report.contains("replace bytes=61 "));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn replacing_everything_is_timed_and_taken_back() {
+        let dir = std::env::temp_dir().join(format!("stratapad-swap-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("sample.txt");
+        std::fs::write(&path, "one\ntwo one\n").unwrap();
+        let mut result = Vec::new();
+        replace(&path, ("one", "three"), Options::default(), &mut result).unwrap();
+        let report = String::from_utf8(result).unwrap();
+        assert!(
+            report.starts_with("matches=2 ") && report.contains(" bytes=16 "),
+            "{report}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"one\ntwo one\n");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
