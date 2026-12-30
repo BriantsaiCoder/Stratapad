@@ -4,7 +4,7 @@ use crate::{
     editor::{Command, Go, Rows, Save},
     leave::{After, Ended, Leave, Step},
     platform::{self, text},
-    shelf::Shelf,
+    shelf::{Shelf, UNSET},
     show_page,
     ui::{self, Pad},
     viewer::{BUSY, Spot},
@@ -228,9 +228,7 @@ fn read(store: Store) -> Loaded {
     let mut trouble = Vec::new();
     let (settings, bad) = store.settings();
     if bad.is_some() {
-        trouble.push(
-            "設定檔無法讀取，所以暫停保留舊版。請到「設定 → 資料與隱私」確認設定。".to_owned(),
-        );
+        trouble.push(UNSET.to_owned());
     }
     let mut lock = match store.lock() {
         Ok(lock) => {

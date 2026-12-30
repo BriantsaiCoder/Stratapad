@@ -37,49 +37,53 @@ pub fn benchmark_line(line: std::fmt::Arguments<'_>) {
     }
 }
 
-// Install only on diagnostic threads. The UI and reader must not inherit a
-// synchronous stderr writer for third-party events.
-fn diagnostics() -> tracing::subscriber::DefaultGuard {
+/// Hands every line to the thread that writes, or drops it.
+struct Lines(std::sync::mpsc::SyncSender<Vec<u8>>);
+
+impl std::io::Write for Lines {
+    fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+        let _ = self.0.try_send(line.into());
+        Ok(line.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Write the events of all threads to stderr. Diagnostics are best effort:
+/// neither drawing nor file work may wait for a terminal or a pipe consumer,
+/// even during shutdown.
+fn diagnostics() {
     let level = std::env::var("STRATAPAD_LOG")
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(tracing::level_filters::LevelFilter::INFO);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
     let sink = tracing_subscriber::fmt()
         .without_time()
         .with_target(false)
-        .with_writer(std::io::stderr)
+        .with_writer(move || Lines(tx.clone()))
         .with_max_level(level)
         .finish();
-    tracing::subscriber::set_default(sink)
-}
-
-fn diagnostic(stage: &'static str, line: &str) {
-    if stage == "error" {
-        tracing::error!(stage, message = %line);
-    } else {
-        tracing::info!(stage, message = %line);
+    // Only tests get here twice, and the first one serves all of them.
+    if tracing::subscriber::set_global_default(sink).is_ok() {
+        std::thread::spawn(move || {
+            use std::io::Write;
+            for line in rx {
+                let _ = std::io::stderr().write_all(&line);
+            }
+        });
     }
 }
 
 pub fn reporter(probe: bool) -> impl Fn(&'static str, String) + Clone {
-    // Ordinary diagnostics are best effort. Neither rendering nor file reads
-    // may wait for a terminal or a pipe consumer, even during shutdown.
-    let queue = (!probe).then(|| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<(&'static str, String)>(4);
-        std::thread::spawn(move || {
-            let _guard = diagnostics();
-            for (stage, line) in rx {
-                diagnostic(stage, &line);
-            }
-        });
-        tx
-    });
-    move |stage, line| {
-        if let Some(tx) = &queue {
-            let _ = tx.try_send((stage, line));
-        } else {
-            benchmark_line(format_args!("{line}"));
-        }
+    if !probe {
+        diagnostics();
+    }
+    move |stage, line| match stage {
+        _ if probe => benchmark_line(format_args!("{line}")),
+        "error" => tracing::error!(stage, message = %line),
+        _ => tracing::info!(stage, message = %line),
     }
 }
 
@@ -87,9 +91,13 @@ pub fn reporter(probe: bool) -> impl Fn(&'static str, String) + Clone {
 fn diagnostics_respect_the_configured_level() {
     const CHILD: &str = "STRATAPAD_DIAGNOSTIC_TEST_CHILD";
     if std::env::var_os(CHILD).is_some() {
-        let _guard = diagnostics();
-        diagnostic("open", "sample-open");
-        diagnostic("error", "sample-failure");
+        let report = reporter(false);
+        report("open", "sample-open".into());
+        report("error", "sample-failure".into());
+        // Saving, reading and drawing happen on other threads.
+        let other = std::thread::spawn(|| tracing::warn!("sample-warning"));
+        other.join().unwrap();
+        std::thread::sleep(Duration::from_millis(500));
         return;
     }
     for (level, visible) in [("info", true), ("warn", false)] {
@@ -107,6 +115,7 @@ fn diagnostics_respect_the_configured_level() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(stderr.contains("sample-open"), visible, "{stderr}");
         assert!(stderr.contains("sample-failure"), "{stderr}");
+        assert!(stderr.contains("sample-warning"), "{stderr}");
     }
 }
 

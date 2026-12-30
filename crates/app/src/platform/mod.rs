@@ -1,6 +1,8 @@
 mod clipboard;
 pub mod text;
 
+use crate::shelf::{UNSET, Unset};
+
 pub use clipboard::{copy, paste};
 
 /// The line ending for documents that have none yet.
@@ -23,6 +25,9 @@ pub fn edit_error(e: &std::io::Error) -> &'static str {
 /// Why a save failed and what helps.
 pub fn save_error(e: &std::io::Error) -> &'static str {
     use std::io::ErrorKind;
+    if e.get_ref().is_some_and(|e| e.is::<Unset>()) {
+        return UNSET;
+    }
     if in_use(e) {
         return "檔案正由其他程式使用。請關閉該程式後重試，或另存新檔。";
     }

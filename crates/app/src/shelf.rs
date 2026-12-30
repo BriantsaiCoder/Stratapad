@@ -8,6 +8,21 @@ use std::{
 use stratapad_core::{SaveError, Snapshot};
 use stratapad_session::{History, Kept, Rules, Settings, Store};
 
+/// Nobody knows whether the reader wants former versions. This is no error of
+/// the file that is saved.
+#[derive(Debug)]
+pub struct Unset(io::Error);
+
+impl std::fmt::Display for Unset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the settings cannot be read: {}", self.0)
+    }
+}
+
+impl std::error::Error for Unset {}
+
+pub const UNSET: &str = "設定檔無法讀取，所以暫停保留舊版。請到「設定 → 資料與隱私」確認設定。";
+
 #[derive(Default)]
 enum State {
     /// Measurements and tests leave no versions behind.
@@ -62,7 +77,7 @@ impl Shelf {
         // nothing may be kept.
         let (saved, error) = store.settings();
         if let Some(e) = error {
-            return Err(e.into());
+            return Err(io::Error::other(Unset(e)).into());
         }
         let settings = settings.stricter(saved);
         if !settings.history {

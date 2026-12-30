@@ -474,7 +474,7 @@ slint::slint! {
                         content-width: self.width; content-height: max(self.height, message.preferred-height);
                         message := Text {
                             // The rest is for the scroll bar.
-                            width: messages.width - 14px; height: messages.content-height;
+                            x: 0px; width: messages.width - 14px; height: messages.content-height;
                             text: root.read-error; wrap: word-wrap; vertical-alignment: center;
                             changed text => { messages.content-y = 0px; }
                         }
@@ -836,7 +836,7 @@ slint::slint! {
                         min-height: 0px; preferred-height: words.preferred-height;
                         content-width: self.width; content-height: words.preferred-height;
                         words := Text {
-                            width: asked.width - 16px;
+                            x: 0px; width: asked.width - 16px;
                             text: root.question; wrap: word-wrap; font-size: 15px;
                             changed text => { asked.content-y = 0px; }
                         }

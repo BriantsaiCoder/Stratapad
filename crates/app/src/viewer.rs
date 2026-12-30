@@ -893,6 +893,11 @@ impl Document {
             let stopped = io::Error::other("the save stopped unexpectedly");
             (Err(SaveError::Io(stopped)), None)
         });
+        if let Err(e) = &result
+            && !saving.cancel.load(Ordering::Relaxed)
+        {
+            tracing::warn!("cannot write {}: {e}", saving.path.display());
+        }
         let Some(snapshot) = &saving.snapshot else {
             return self.finish_restoring(result, told);
         };
@@ -926,7 +931,6 @@ impl Document {
                 (Ended::Saved, String::new())
             }
             Err(e) => {
-                tracing::warn!("cannot save the document: {e}");
                 buffer.format = saving.before.unwrap_or(buffer.format);
                 trouble(&e, saving.cancel.load(Ordering::Relaxed))
             }
@@ -936,13 +940,7 @@ impl Document {
     fn finish_restoring(&mut self, result: Result<Saved, SaveError>, told: Option<String>) {
         told.iter().for_each(|told| self.tell(told));
         self.ended = Some((Ended::Cancelled, String::new()));
-        let saved = match result {
-            Ok(saved) => saved,
-            Err(e) => {
-                tracing::warn!("cannot restore a former version: {e}");
-                return;
-            }
-        };
+        let Ok(saved) = result else { return };
         self.ended = Some((Ended::Saved, String::new()));
         if let Some(left) = &saved.left {
             self.tell(&leftover(left, saved.foreign));
@@ -1326,6 +1324,10 @@ fn replace(
     cancel: &AtomicBool,
     progress: &AtomicU64,
 ) -> Result<Saved, (SaveError, String)> {
+    let unread = |e: io::Error, why: &str| {
+        let why = format!("{why}{}", platform::read_error(&e));
+        (SaveError::Io(e), why)
+    };
     let failed = |e: SaveError, why: &str| {
         let mut why = format!("{why}{}", trouble(&e, false).1);
         if matches!(e, SaveError::Unencodable { .. }) {
@@ -1333,11 +1335,11 @@ fn replace(
         }
         (e, why)
     };
-    let source = FileSource::open(version).map_err(|e| failed(e.into(), "無法讀取這個版本。"))?;
+    let source = FileSource::open(version).map_err(|e| unread(e, "無法讀取這個版本。"))?;
     let expected = match Stamp::of(path) {
         Ok(stamp) => Expected::Same(stamp),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Expected::Free,
-        Err(e) => return Err(failed(e.into(), "無法讀取目前的檔案。")),
+        Err(e) => return Err(unread(e, "無法讀取目前的檔案。")),
     };
     let encoding = mine.as_ref().map_or("UTF-8", |mine| mine.encoding);
     let mut protect = |result: Result<Option<Kept>, SaveError>| {
@@ -1866,6 +1868,14 @@ mod tests {
         assert_eq!(edit(), None);
         blocked();
         assert!(edit().unwrap().contains("舊版無法保留"));
+        // Damaged settings are not an error of the file or the disk.
+        kept.set(store(dir.path()), Default::default());
+        fs::create_dir_all(store(dir.path()).config).unwrap();
+        fs::write(store(dir.path()).config.join("settings.json"), "{\"rest").unwrap();
+        for _ in 0..2 {
+            let told = edit().unwrap();
+            assert!(told.contains("設定檔無法讀取"), "{told}");
+        }
     }
 
     #[test]

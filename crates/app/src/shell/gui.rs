@@ -152,7 +152,7 @@ const DISCARD: usize = 1;
 fn windows() {
     let (tx, events) = mpsc::channel();
     slint::platform::set_platform(Box::new(Screen(tx))).unwrap();
-    let scenes: [(&str, Scene); 25] = [
+    let scenes: [(&str, Scene); 26] = [
         ("messages stay", messages_stay_until_the_reader_goes_on),
         ("undo", undoing_everything_is_no_unsaved_change),
         ("quit", quitting_asks_about_what_was_typed_meanwhile),
@@ -190,6 +190,7 @@ fn windows() {
         ("stay", staying_leaves_no_question_behind),
         ("blocked: stay", staying_does_not_hold_back_a_message),
         ("long", a_long_question_leaves_its_buttons_in_reach),
+        ("many", many_messages_make_room_and_scroll),
     ];
     let mut failed = Vec::new();
     for (name, scene) in scenes {
@@ -350,6 +351,38 @@ fn a_long_question_leaves_its_buttons_in_reach(desk: &Desk) {
     desk.rest();
     assert_eq!(desk.ui.get_choices().row_count(), 0);
     assert!(desk.dirty(id));
+}
+
+fn many_messages_make_room_and_scroll(desk: &Desk) {
+    let window = desk.ui.window();
+    desk.open("a.txt");
+    let look = |lines: i32| {
+        let told: Vec<_> = (1..=lines)
+            .map(|n| format!("檔案 {n} 沒有舊版。"))
+            .collect();
+        desk.ui.set_read_error(told.join("\n").into());
+        desk.rest();
+        window.take_snapshot().unwrap()
+    };
+    // The strip is as high as its color goes at the left edge.
+    let height = |image: &slint::SharedPixelBuffer<slint::Rgba8Pixel>| {
+        let column = image.as_slice().iter().step_by(image.width() as usize);
+        column
+            .filter(|pixel| i32::from(pixel.r) > i32::from(pixel.b) + 20)
+            .count()
+    };
+    let (one, many) = (look(1), look(30));
+    assert_eq!((height(&one), height(&many)), (62, 160));
+    let position = slint::LogicalPosition::new(200.0, 200.0);
+    let (delta_x, delta_y) = (0.0, -100.0);
+    window.dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+        position,
+        delta_x,
+        delta_y,
+    });
+    desk.rest();
+    let further = window.take_snapshot().unwrap();
+    assert!(height(&further) == 160 && further.as_bytes() != many.as_bytes());
 }
 
 fn quitting_waits_until_a_message_was_seen(desk: &Desk) {
