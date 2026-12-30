@@ -401,9 +401,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     connect(&ui, &shell, typing);
     if !probe && !ci {
         ui.set_starting(true);
-        let last = shell::load(ui.as_weak());
-        let shell = shell.clone();
-        ui.on_loaded(move || shell.loaded(last.lock().expect("session slot").take()));
     }
     ui.show()?;
     let (dropped, weak) = (shell.clone(), ui.as_weak());
@@ -447,8 +444,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         platform::hold_sign_out(ui.window(), move || {
             holds.upgrade().is_some_and(|shell| shell.holds())
         });
-        if let (Some(shell), Some(path)) = (first.upgrade(), path) {
+        let Some(shell) = first.upgrade() else { return };
+        if let Some(path) = path {
             shell.open(path);
+        }
+        if !probe && !ci {
+            // Opening a file clears the messages, and this can have some to tell.
+            let last = shell::load(ui.as_weak());
+            ui.on_loaded(move || shell.loaded(last.lock().expect("session slot").take()));
         }
     })?;
     let result = slint::run_event_loop();
