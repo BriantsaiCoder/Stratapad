@@ -1186,6 +1186,9 @@ impl Shell {
             Action::Reload(label) => {
                 if !label.is_empty() {
                     req.encoding = (label != "auto").then_some(label);
+                    if let Some(origin) = &mut req.origin {
+                        origin.encoding = None;
+                    }
                     // Lines can end elsewhere in another encoding.
                     req.near = None;
                 }
@@ -1474,7 +1477,10 @@ impl Shell {
     fn view(&self, origin: Origin) {
         let known = {
             let state = self.state.borrow();
-            let same = |tab: &&Tab| tab.request().origin.as_ref() == Some(&origin);
+            let same = |tab: &&Tab| {
+                let shown = &tab.request().origin;
+                shown.as_ref().is_some_and(|o| o.version == origin.version)
+            };
             state.tabs.iter().find(same).map(|tab| tab.id)
         };
         let id = known.unwrap_or_else(|| {

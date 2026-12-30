@@ -314,12 +314,14 @@ impl Request {
     }
     /// Saving can give the document another name or encoding.
     pub fn saved(&mut self, path: &Path, encoding: &str) {
+        let mut chosen = self.encoding.take();
         if self.path.as_deref() != Some(path) {
-            (self.origin, self.blank) = (None, None);
+            chosen = chosen.or(self.origin.take().and_then(|origin| origin.encoding));
+            self.blank = None;
         }
         self.path = Some(path.into());
         let same = |label: &String| label.eq_ignore_ascii_case(encoding);
-        self.encoding = self.encoding.take().filter(same);
+        self.encoding = chosen.filter(same);
         self.shown.2 = self.encoding.clone();
     }
     pub fn scroll(&mut self, delta: i32) {
@@ -945,6 +947,19 @@ mod tests {
                 (req.encoding.as_deref(), &req.shown.2),
                 (kept, &req.encoding)
             );
+        }
+        // A former version got its encoding from the file it belongs to.
+        for (written, kept) in [("Big5", Some("big5")), ("UTF-8", None)] {
+            let mut req = Request::initial(Instant::now());
+            req.open("version".into());
+            req.origin = Some(Origin {
+                path: "c.txt".into(),
+                version: "version".into(),
+                when: String::new(),
+                encoding: Some("big5".into()),
+            });
+            req.saved(Path::new("c.txt"), written);
+            assert_eq!(req.encoding.as_deref(), kept);
         }
     }
 

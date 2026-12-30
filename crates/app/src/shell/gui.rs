@@ -468,6 +468,9 @@ fn a_former_version_opens_in_the_encoding_that_was_chosen(desk: &Desk) {
     desk.until(|desk| desk.ui.get_old() && !desk.ui.get_status().is_empty());
     let status = desk.ui.get_status();
     assert!(status.contains("windows-1252"), "{status}");
+    // Another choice counts from here on, also none at all.
+    desk.shell.reload("auto".into());
+    desk.until(|desk| desk.ui.get_status().contains("Big5"));
 }
 
 fn the_tab_in_front_comes_back_even_twice(desk: &Desk) {
