@@ -111,17 +111,32 @@ impl Store {
     /// This lasts until settings are saved again.
     pub fn settings(&self) -> (Settings, Option<io::Error>) {
         let path = self.config.join("settings.json");
-        let (mut settings, mut error) = load::<Settings>(&path);
-        if error.is_none() && !path.exists() && path.with_extension("bad").exists() {
-            error = Some(io::Error::other("the settings are damaged"));
-        }
-        settings.history &= error.is_none();
-        (settings, error)
+        let error = match load(&path) {
+            Ok(Some(settings)) => return (settings, None),
+            Ok(None) if path.with_extension("bad").exists() => {
+                io::Error::other("the settings are damaged")
+            }
+            Ok(None) => return (Settings::default(), None),
+            Err(e) => e,
+        };
+        let settings = Settings {
+            history: false,
+            ..Settings::default()
+        };
+        (settings, Some(error))
     }
 
     /// Return an empty session and why, if the file cannot be used.
     pub fn session(&self) -> (Session, Option<io::Error>) {
-        load(&self.data.join("session.json"))
+        match load(&self.data.join("session.json")) {
+            Ok(session) => (session.unwrap_or_default(), None),
+            Err(e) => (Session::default(), Some(e)),
+        }
+    }
+
+    /// What somebody chose, unless it cannot be read or there is nothing yet.
+    pub fn saved_settings(&self) -> Option<Settings> {
+        load(&self.config.join("settings.json")).ok().flatten()
     }
 
     pub fn save_settings(&self, settings: &Settings) -> io::Result<()> {
@@ -129,8 +144,8 @@ impl Store {
     }
 
     /// Change what is saved now, which another window may have written. If that
-    /// is damaged, `before` has to do. What is still there is not replaced,
-    /// because it may be fine next time.
+    /// is damaged or gone, `before` has to do. What is still there is not
+    /// replaced, because it may be fine next time.
     pub fn change_settings(
         &self,
         before: Settings,
@@ -141,12 +156,12 @@ impl Store {
         let options = options.create(true).truncate(false).write(true);
         let lock = options.open(self.config.join("settings.lock"))?;
         lock.lock()?;
-        let (saved, error) = self.settings();
-        let mut settings = match error {
+        let path = self.config.join("settings.json");
+        let mut settings = match load(&path) {
+            Ok(saved) => saved.unwrap_or(before),
             // Reading them again could work by now, but `before` is still old.
-            Some(e) if self.config.join("settings.json").exists() => return Err(e),
-            Some(_) => before,
-            None => saved,
+            Err(e) if path.exists() => return Err(e),
+            Err(_) => before,
         };
         change(&mut settings);
         self.save_settings(&settings)
@@ -192,25 +207,22 @@ impl Store {
     }
 }
 
-fn load<T: Default + DeserializeOwned>(path: &Path) -> (T, Option<io::Error>) {
-    let read = || -> io::Result<Vec<u8>> {
-        let mut data = Vec::new();
-        fs::File::open(path)?.take(LIMIT).read_to_end(&mut data)?;
-        Ok(data)
+/// Return nothing if there is no file.
+fn load<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
+    let mut data = Vec::new();
+    match fs::File::open(path) {
+        Ok(file) => file.take(LIMIT).read_to_end(&mut data)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
     };
-    let error = match read() {
-        Ok(data) => match serde_json::from_slice(&data) {
-            Ok(value) => return (value, None),
+    match serde_json::from_slice(&data) {
+        Ok(value) => Ok(Some(value)),
+        Err(e) => {
             // Keep what is there, because the next save would replace it.
-            Err(e) => match fs::rename(path, path.with_extension("bad")) {
-                Ok(()) => e.into(),
-                Err(e) => e,
-            },
-        },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return (T::default(), None),
-        Err(e) => e,
-    };
-    (T::default(), Some(error))
+            fs::rename(path, path.with_extension("bad"))?;
+            Err(e.into())
+        }
+    }
 }
 
 fn save(path: &Path, value: &impl Serialize) -> io::Result<()> {
@@ -322,6 +334,25 @@ mod tests {
         store.save_settings(&Settings::default()).unwrap();
         let (settings, error) = store.settings();
         assert!(settings.history && error.is_none());
+    }
+
+    #[test]
+    fn a_change_after_the_file_is_gone_keeps_what_was_known() {
+        let (_dir, store) = store();
+        let before = Settings {
+            history: false,
+            exclude: vec!["*.sql".into()],
+            ..Settings::default()
+        };
+        store.save_settings(&before).unwrap();
+        assert_eq!(store.saved_settings(), Some(before.clone()));
+        fs::remove_dir_all(&store.config).unwrap();
+        assert_eq!(store.saved_settings(), None);
+        let change = |now: &mut Settings| now.restore = false;
+        store.change_settings(before, change).unwrap();
+        let (settings, error) = store.settings();
+        assert!(error.is_none() && !settings.restore && !settings.history);
+        assert_eq!(settings.exclude, ["*.sql"]);
     }
 
     #[test]

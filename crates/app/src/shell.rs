@@ -92,8 +92,8 @@ enum Note {
     Session,
     /// A change, and the settings that this window had before.
     Settings(Change, Settings),
-    /// Tell the window what is saved.
-    Look,
+    /// Tell the window what is saved. The number tells which look it is.
+    Look(i32),
     Flush(mpsc::Sender<()>),
 }
 
@@ -120,8 +120,8 @@ struct State {
     closed: Vec<Entry>,
     recent: Vec<PathBuf>,
     settings: Settings,
-    /// Whether the page for the settings waits for the saved ones.
-    looking: bool,
+    /// The newest look at the saved settings, or a change after it.
+    looks: i32,
     store: Option<Store>,
     notes: Option<mpsc::Sender<Note>>,
     /// Only the newest one counts, however long the disk takes.
@@ -242,7 +242,8 @@ fn read(store: Store) -> Loaded {
             lock
         }
         Err(e) => {
-            trouble.push(unwritable(&e));
+            tracing::warn!("cannot write to {}: {e}", store.data.display());
+            trouble.push(UNKEPT.into());
             None
         }
     };
@@ -269,15 +270,9 @@ fn read(store: Store) -> Loaded {
 }
 
 const STUCK: &str = "設定檔無法讀取，所以這次的變更沒有儲存，也暫停保留舊版。請確認 settings.json 的權限，再變更一次。";
-const UNSAVED: &str = "無法寫入設定的資料夾，所以這次的變更沒有儲存。閱讀和編輯不受影響。";
+const UNSAVED: &str = "無法寫入設定的資料夾，所以這次的變更沒有儲存。閱讀和編輯不受影響。請確認資料夾的權限和磁碟空間，再變更一次。";
+const UNKEPT: &str = "無法寫入資料位置，開啟的檔案、書籤和最近開啟清單不會保留，也可能無法保留舊版。閱讀和編輯不受影響。請確認資料夾的權限和磁碟空間。";
 const FORGETS: &str = "這個視窗的分頁、書籤和最近開啟清單不會保留。";
-
-fn unwritable(e: &io::Error) -> String {
-    format!(
-        "無法寫入資料位置，開啟的檔案、書籤和最近開啟清單不會保留，也可能無法保留舊版。閱讀和編輯不受影響。{}",
-        platform::save_error(e)
-    )
-}
 
 /// Write settings and sessions away from the window, in order.
 fn keeper(
@@ -289,7 +284,7 @@ fn keeper(
     let (notes, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let _lock = lock;
-        let tell = |why: String| {
+        let tell = |why: &'static str| {
             let _ = window.upgrade_in_event_loop(move |ui| ui.invoke_trouble(why.into()));
         };
         let (mut last, mut told) = (None, false);
@@ -307,7 +302,8 @@ fn keeper(
                     if let Err(e) = result
                         && !std::mem::replace(&mut told, true)
                     {
-                        tell(unwritable(&e));
+                        tracing::warn!("cannot write to {}: {e}", store.data.display());
+                        tell(UNKEPT);
                     }
                 }
                 Note::Settings(change, before) => {
@@ -315,20 +311,26 @@ fn keeper(
                     let all = |now: &mut Settings| changes.iter().for_each(|change| change(now));
                     match store.change_settings(before, all) {
                         Ok(()) => changes.clear(),
-                        Err(_) if store.settings_stuck() => tell(STUCK.into()),
-                        Err(e) => tell(format!("{UNSAVED}{}", platform::save_error(&e))),
+                        Err(e) => {
+                            tracing::warn!("cannot change the settings: {e}");
+                            tell(if store.settings_stuck() {
+                                STUCK
+                            } else {
+                                UNSAVED
+                            });
+                        }
                     }
                 }
-                Note::Look => {
-                    let (mut now, error) = store.settings();
-                    if error.is_some() {
+                Note::Look(look) => {
+                    let Some(mut now) = store.saved_settings() else {
+                        // What this window knows is better than the defaults.
                         continue;
-                    }
+                    };
                     changes.iter().for_each(|change| change(&mut now));
                     let _ = window.upgrade_in_event_loop(move |ui| {
                         let rules: Vec<_> = now.exclude.into_iter().map(Into::into).collect();
                         let rules = ModelRc::new(VecModel::from(rules));
-                        ui.invoke_settings_read(now.restore, now.history, rules);
+                        ui.invoke_settings_read(look, now.restore, now.history, rules);
                     });
                 }
                 Note::Flush(done) => {
@@ -1600,15 +1602,15 @@ impl Shell {
     /// Another window may have changed them.
     pub fn read_settings(&self) {
         let mut state = self.state.borrow_mut();
-        state.looking = true;
-        self.note(&state, Note::Look);
+        state.looks += 1;
+        self.note(&state, Note::Look(state.looks));
     }
 
-    pub fn settings_read(&self, now: Settings) {
+    pub fn settings_read(&self, look: i32, now: Settings) {
         {
             let mut state = self.state.borrow_mut();
-            if !std::mem::take(&mut state.looking) {
-                // This window has changed them since.
+            if look != state.looks {
+                // This window has changed them since, or looks again.
                 return;
             }
             if let Some(store) = &state.store {
@@ -1617,6 +1619,7 @@ impl Shell {
             state.settings = now;
         }
         self.show_settings();
+        self.list_versions();
     }
 
     fn show_settings(&self) {
@@ -1632,7 +1635,7 @@ impl Shell {
         {
             let mut state = self.state.borrow_mut();
             let before = state.settings.clone();
-            state.looking = false;
+            state.looks += 1;
             change(&mut state.settings);
             let settings = state.settings.clone();
             if let Some(store) = &state.store {
@@ -1700,7 +1703,8 @@ impl Shell {
         // Nothing may have been written yet.
         let shown = fs::create_dir_all(&folder).and_then(|()| platform::show_folder(&folder));
         if let Err(e) = shown {
-            self.tell(&format!("無法開啟資料夾。{}", platform::save_error(&e)));
+            tracing::warn!("cannot open {}: {e}", folder.display());
+            self.tell("無法開啟資料夾。請確認資料夾的權限和磁碟空間。");
         }
     }
 }

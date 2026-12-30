@@ -232,6 +232,34 @@ fn settings_show_what_the_other_window_changed(desk: &Desk) {
     second.shell.flush();
     second.rest();
     assert!(second.ui.get_history() && store.settings().0.history);
+    // Nor by an answer that comes after the next look has begun.
+    second.shell.read_settings();
+    second.shell.change(|now| now.history = false);
+    second.shell.read_settings();
+    second.shell.settings_read(1, Settings::default());
+    assert!(!second.ui.get_history());
+    second.shell.flush();
+    second.rest();
+    assert!(!second.ui.get_history());
+    // The side bar goes along with what is shown.
+    second.open("a.txt");
+    second.ui.set_panel(HISTORY);
+    second.shell.panel_changed();
+    let keeps = |desk: &Desk| desk.ui.get_versions_note().contains("還沒有舊版");
+    second.until(|desk| !desk.ui.get_versions_note().is_empty());
+    assert!(!keeps(&second));
+    desk.shell.change(|now| now.history = true);
+    desk.shell.flush();
+    second.shell.read_settings();
+    second.until(keeps);
+    // Without a file there is nothing to go by, so the rules stay.
+    assert_eq!(second.shell.exclude("*.sql"), "");
+    second.shell.flush();
+    fs::remove_file(store.config.join("settings.json")).unwrap();
+    second.shell.read_settings();
+    second.shell.flush();
+    second.rest();
+    assert_eq!(second.ui.get_exclude().row_count(), 1);
 }
 
 const SAVE: usize = 0;

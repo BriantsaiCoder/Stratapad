@@ -184,7 +184,7 @@ slint::slint! {
             if (root.privacy) { root.read-settings(); }
         }
         callback read-settings();
-        callback settings-read(bool, bool, [string]);
+        callback settings-read(int, bool, bool, [string]);
         // Why the last rule was not taken.
         property <string> refusal;
         in property <string> settings-folder;

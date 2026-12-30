@@ -534,12 +534,15 @@ fn connect(ui: &Pad, shell: &Rc<Shell>, typing: bool) {
     on!(on_remove_exclude, |s, at| s.include(at.max(0) as usize));
     on!(on_original_found, |s| s.original_found());
     on!(on_read_settings, |s| s.read_settings());
-    on!(on_settings_read, |s, restore, history, exclude| s
-        .settings_read(Settings {
-            restore,
-            history,
-            exclude: exclude.iter().map(Into::into).collect(),
-        }));
+    on!(on_settings_read, |s, look, restore, history, exclude| s
+        .settings_read(
+            look,
+            Settings {
+                restore,
+                history,
+                exclude: exclude.iter().map(Into::into).collect(),
+            }
+        ));
     on!(on_clear_recent, |s| s.clear_recent());
     on!(on_show_folder, |s, data| s.show_folder(data));
     let rules = shell.clone();
