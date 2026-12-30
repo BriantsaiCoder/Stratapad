@@ -672,7 +672,7 @@ impl Document {
                 Command::ReplaceAll(text) => self.replace_all(&text, follow),
                 Command::GoMatch(row) => self.go_match(row),
                 Command::StopSearch => self.stop_search(),
-                Command::Export(path) => self.export(path),
+                Command::Export { path, replace } => self.export(path, replace),
                 command => self.apply(command, follow),
             }
         }

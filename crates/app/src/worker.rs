@@ -829,9 +829,9 @@ pub fn worker(
                         show_page(&ui, painter.as_deref(), 0, None);
                     }
                     say(&ui, platform::read_error(&e));
-                    if outdated(&e) && ui.get_find_busy() {
+                    if outdated(&e) && req.find.as_ref().is_some_and(|f| !f.text.is_empty()) {
                         ui.set_find_busy(false);
-                        ui.set_find_note("檔案已變更，搜尋沒有完成".into());
+                        ui.set_find_note("檔案已變更，請重新載入".into());
                     }
                     ui.set_progress(if req.fresh { "" } else { "畫面未更新" }.into());
                     ui.set_indexing(false);

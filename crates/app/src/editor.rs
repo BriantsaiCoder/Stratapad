@@ -76,7 +76,11 @@ pub enum Command {
     /// Stop searching, replacing or exporting.
     StopSearch,
     /// Write the lines with a match to a file.
-    Export(PathBuf),
+    /// To a file, which may be replaced only if the reader agreed to that.
+    Export {
+        path: PathBuf,
+        replace: bool,
+    },
 }
 
 /// The first line on screen and the number of rows, if the lines have numbers.

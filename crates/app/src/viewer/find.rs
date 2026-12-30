@@ -400,7 +400,7 @@ impl Finder {
         let hits = self.hits.lock().expect("matches");
         let total = grouped(hits.total());
         match (self.state, &self.job) {
-            (State::New, Some(job)) => {
+            (State::New | State::Stopped | State::Failed(_), Some(job)) => {
                 let done = job.done.load(Ordering::Relaxed).min(job.size);
                 format!("已找到 {total} 筆 · {}%", done * 100 / job.size.max(1))
             }
@@ -603,7 +603,11 @@ impl Document {
         if follow {
             self.tell("跟隨檔尾時無法跳到其他符合。請先停止跟隨。");
         } else if self.finder.query.is_some() {
-            if self.finder.going.is_some_and(|going| going.0 != forward) {
+            if self
+                .finder
+                .going
+                .is_some_and(|going| going != (forward, rows))
+            {
                 self.finder.stay();
             }
             self.finder.going = Some((forward, rows));
@@ -661,6 +665,10 @@ impl Document {
             Some(Err(why)) => return self.tell(&why),
             Some(Ok(both)) => both,
         };
+        let range = self.caret.range();
+        if range.end - range.start > LONGEST && self.on_match() {
+            return self.tell("這筆符合太長，無法單獨取代。請改用「全部取代」。");
+        }
         match self.replacement(&query, &new) {
             Ok(Some(new)) => {
                 self.apply(Command::Insert(new), follow);
@@ -724,7 +732,7 @@ impl Document {
     }
 
     /// Write the lines with a match to a text file.
-    pub(super) fn export(&mut self, path: PathBuf) {
+    pub(super) fn export(&mut self, path: PathBuf, replace: bool) {
         let finder = &mut self.finder;
         if finder.task.is_some() {
             return self.tell(WORKING);
@@ -757,7 +765,7 @@ impl Document {
         let thread = std::thread::spawn({
             let cancel = cancel.clone();
             move || {
-                let result = text.export(&to, platform::newline(), firsts, &cancel);
+                let result = text.export(&to, replace, platform::newline(), firsts, &cancel);
                 drop(text);
                 let _ = wake.try_send(());
                 result
@@ -817,6 +825,9 @@ impl Document {
                 self.tell(match e.kind() {
                     io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {
                         platform::read_error(&e)
+                    }
+                    io::ErrorKind::AlreadyExists => {
+                        "其他程式剛剛建立了同名檔案，沒有覆蓋它。請選擇其他檔名。"
                     }
                     _ => platform::save_error(&e),
                 });
@@ -914,7 +925,12 @@ impl Document {
         let row = |part: &stratapad_core::Excerpt| {
             let shown = |at: usize| at.saturating_sub(view.left).min(view.width);
             let spots = part.columns(&query.find(part.text())).into_iter();
-            let inside = spots.filter(|s| s.1 >= view.left && s.0 <= view.left + view.width);
+            let right = view.left + view.width;
+            // One without text is a line, which can be at either edge.
+            let inside = spots.filter(|s| match s.0 == s.1 {
+                true => (view.left..=right).contains(&s.0),
+                false => s.1 > view.left && s.0 < right,
+            });
             inside.map(|s| (shown(s.0), shown(s.1))).collect()
         };
         Ok(buffer.excerpts(view, cancel)?.iter().map(row).collect())

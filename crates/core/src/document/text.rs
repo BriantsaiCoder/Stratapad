@@ -252,6 +252,10 @@ impl Snapshot {
             let ControlFlow::Continue(done) = each(&chunk) else {
                 return Ok(());
             };
+            if cancel.load(Ordering::Relaxed) {
+                // The caller may have left something out.
+                return Err(cancelled());
+            }
             if over {
                 return Ok(());
             }
@@ -409,10 +413,11 @@ impl Snapshot {
 impl Snapshot {
     /// Write the lines that hold the given positions to a new file, each behind
     /// its number. Return how many there are. A file of that name stays as it
-    /// is until all of them are written.
+    /// is until all of them are written, or for good unless it may be replaced.
     pub fn export(
         &self,
         path: &Path,
+        replace: bool,
         ending: &str,
         spots: impl IntoIterator<Item = u64>,
         cancel: &AtomicBool,
@@ -437,7 +442,11 @@ impl Snapshot {
         out.flush()?;
         drop(out);
         file.as_file().sync_all()?;
-        file.persist(path)?;
+        if replace {
+            file.persist(path)?;
+        } else {
+            file.persist_noclobber(path)?;
+        }
         Ok(count)
     }
 }

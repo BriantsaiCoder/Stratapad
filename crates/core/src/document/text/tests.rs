@@ -125,9 +125,15 @@ fn wanted_lines_come_whole_and_with_their_number() {
         let out = path.with_extension("found");
         std::fs::write(&out, "before").unwrap();
         let stop = AtomicBool::new(true);
-        assert!(snapshot.export(&out, "\n", spots, &stop).is_err());
+        assert!(snapshot.export(&out, true, "\n", spots, &stop).is_err());
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "before");
-        assert_eq!(snapshot.export(&out, "\r\n", spots, &never).unwrap(), 3);
+        let kept = snapshot.export(&out, false, "\n", spots, &never);
+        assert_eq!(kept.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "before");
+        assert_eq!(
+            snapshot.export(&out, true, "\r\n", spots, &never).unwrap(),
+            3
+        );
         let expected = format!("2\ttwo\r\n4\t{long}\r\n6\tlast\r\n");
         assert!(std::fs::read_to_string(&out).unwrap() == expected);
         std::fs::remove_file(out).unwrap();

@@ -223,27 +223,57 @@ fn everything_is_replaced_and_restored_in_one_step() {
 }
 
 #[test]
+fn a_match_beside_the_page_leaves_no_mark() {
+    let mut desk = Desk::new(format!("{}ab{}ab", "x".repeat(38), "y".repeat(38)));
+    desk.look("ab", Options::default());
+    let marks = |desk: &mut Desk, left| {
+        let cancel = AtomicBool::new(false);
+        let view = Viewport { left, ..VIEW };
+        let frame = desk
+            .doc
+            .frame(view, Spot::Line(1), false, false, false, &cancel);
+        frame.unwrap().looks[0].found.clone()
+    };
+    assert_eq!(marks(&mut desk, 0), [(38, 40)]);
+    assert_eq!(marks(&mut desk, 39), [(0, 1), (39, 40)]);
+    assert_eq!(marks(&mut desk, 40), [(38, 40)]);
+    // The edge of a page belongs to it for a caret, and so it does for a match
+    // without text.
+    desk.look("$", regex());
+    assert_eq!(marks(&mut desk, 40), [(40, 40)]);
+}
+
+#[test]
 fn the_list_is_exported_with_line_numbers() {
     let mut desk = Desk::new("ab ab\nc\n中ab");
     let path = desk.dir.path().join("out.txt");
-    let export = Command::Export(path.clone());
+    let export = |path: &Path, replace| Command::Export {
+        path: path.into(),
+        replace,
+    };
     assert!(
-        desk.run(export.clone())
+        desk.run(export(&path, false))
             .notice
             .unwrap()
             .contains("沒有可以匯出")
     );
     desk.look("ab", Options::default());
-    let told = desk.run(export).notice.unwrap();
+    let told = desk.run(export(&path, false)).notice.unwrap();
     assert!(told.starts_with("已匯出 2 行到"), "{told}");
     let end = platform::newline();
     let expected = format!("1\tab ab{end}3\t中ab{end}");
     assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+    // It was not there when the reader chose the name.
+    let told = desk.run(export(&path, false)).notice.unwrap();
+    assert!(
+        told.contains("沒有匯出") && told.contains("同名檔案"),
+        "{told}"
+    );
     desk.doc.finder.state = State::Failed("");
-    let told = desk.run(Command::Export(path)).notice.unwrap();
+    let told = desk.run(export(&path, true)).notice.unwrap();
     assert!(told.contains("搜尋沒有完成"), "{told}");
     let nowhere = desk.dir.path().join("gone/out.txt");
-    let told = desk.run(Command::Export(nowhere)).notice.unwrap();
+    let told = desk.run(export(&nowhere, false)).notice.unwrap();
     assert!(told.contains("沒有匯出") && told.contains("找不到存放位置"));
 }
 
@@ -331,6 +361,11 @@ fn a_reader_without_a_caret_goes_on_from_the_page() {
         .look_for(&find("b", Options::default()), None, false);
     desk.doc.run(vec![Command::StopSearch], false).unwrap();
     assert!(desk.frame().found.note.starts_with("已停止"));
+    desk.doc.finder.due = Some(Instant::now());
+    desk.doc.step_search();
+    let note = desk.frame().found.note;
+    assert!(!note.starts_with("已停止") && note.contains('筆'), "{note}");
+    desk.doc.run(vec![Command::StopSearch], false).unwrap();
     desk.run(at(52));
     assert_eq!(desk.doc.caret.range(), 154..155);
 }
@@ -350,7 +385,13 @@ fn a_file_that_changed_ends_what_reads_it() {
         desk.doc.take_notice().unwrap_or_default()
     };
     desk.doc
-        .run(vec![Command::Export(path.clone())], false)
+        .run(
+            vec![Command::Export {
+                path: path.clone(),
+                replace: false,
+            }],
+            false,
+        )
         .unwrap();
     let told = change(&mut desk, "ab");
     // It can have been faster.
@@ -394,6 +435,18 @@ fn the_last_request_for_a_match_counts() {
 }
 
 #[test]
+fn a_very_long_match_is_not_replaced_without_a_word() {
+    let mut desk = Desk::new("a".repeat(LONGEST as usize + 1));
+    desk.look("a+", regex());
+    desk.next(true);
+    let one = Command::ReplaceNext("x".into(), ROWS);
+    assert!(desk.run(one).notice.unwrap().contains("全部取代"));
+    let told = desk.run(Command::ReplaceAll("x".into())).notice;
+    assert!(told.unwrap().contains("已取代 1 筆"));
+    assert_eq!(desk.text(), "x");
+}
+
+#[test]
 fn undoing_everything_does_not_claim_that_nothing_matches() {
     let mut desk = Desk::new("ab ab\nab");
     desk.look("ab", Options::default());
@@ -428,4 +481,21 @@ fn a_match_far_behind_the_start_of_its_line_is_replaced_only_if_it_is_one() {
         desk.run(Command::ReplaceNext("x".into(), ROWS));
         assert!(!desk.text().contains('x'));
     }
+}
+
+#[test]
+fn a_reader_who_scrolls_while_waiting_goes_on_from_the_new_page() {
+    let mut desk = Desk::new("ab\n".repeat(200_000));
+    desk.settle();
+    desk.run(Command::Allow(false));
+    desk.look("ab", Options::default());
+    desk.doc.finder.state = State::Stopped;
+    desk.doc.finder.hits = Arc::default();
+    let at = |line: u64| Command::FindNext {
+        forward: true,
+        rows: Some((line, 4)),
+    };
+    desk.doc.run(vec![at(1), at(100_000)], false).unwrap();
+    desk.settle();
+    assert_eq!(desk.doc.caret.at.0, 100_000);
 }

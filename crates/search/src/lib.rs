@@ -66,6 +66,9 @@ pub struct Query {
     open: bool,
 }
 
+/// For a short text.
+static NEVER: AtomicBool = AtomicBool::new(false);
+
 /// What comes in place of a match.
 pub struct Template {
     text: String,
@@ -97,6 +100,7 @@ pub struct Hit {
 /// Goes on from one part of the text to the next.
 struct Walk<'a> {
     query: &'a Query,
+    cancel: &'a AtomicBool,
     /// Where the last match ends.
     end: Option<u64>,
 }
@@ -107,7 +111,7 @@ impl Walk<'_> {
         let start = chunk.range.start;
         let last = (self.end == Some(chunk.offset(start))).then_some(start);
         let range = chunk.range.clone();
-        let Some(end) = self.query.scan(chunk.text, range, last, each) else {
+        let Some(end) = self.query.scan(chunk.text, range, last, self.cancel, each) else {
             return start;
         };
         self.end = Some(chunk.offset(end));
@@ -120,6 +124,23 @@ fn next_char(text: &[u8], at: usize) -> usize {
     let rest = text.get(at + 1..).unwrap_or_default();
     let inside = rest.iter().take(3).take_while(|b| **b & 0xc0 == 0x80);
     at + 1 + inside.count()
+}
+
+/// Whether a position is inside a character, or inside damaged bytes that are
+/// shown as one sign.
+fn splits(text: &[u8], at: usize) -> bool {
+    let goes_on = |i: usize| text.get(i).is_some_and(|b| b & 0xc0 == 0x80);
+    let first = |&i: &usize| !goes_on(i);
+    goes_on(at)
+        && (at.saturating_sub(3)..at)
+            .rev()
+            .find(first)
+            .is_some_and(|i| {
+                let mut parts = text[i..text.len().min(i + 4)].utf8_chunks();
+                let part = parts.next().expect("text after the start");
+                let size = part.valid().chars().next().map(char::len_utf8);
+                i + size.unwrap_or(part.invalid().len()) > at
+            })
 }
 
 fn line_ending(text: &[u8]) -> bool {
@@ -155,9 +176,10 @@ impl Query {
         })
     }
 
-    fn walk(&self) -> Walk<'_> {
+    fn walk<'a>(&'a self, cancel: &'a AtomicBool) -> Walk<'a> {
         Walk {
             query: self,
+            cancel,
             end: None,
         }
     }
@@ -193,12 +215,15 @@ impl Query {
         })
     }
 
-    fn find_at(&self, text: &[u8], mut at: usize) -> Option<Match> {
+    /// None also if it was cancelled.
+    fn find_at(&self, text: &[u8], mut at: usize, cancel: &AtomicBool) -> Option<Match> {
         loop {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
             let found = self.matcher.find_at(text, at).ok()??;
             // A pattern can ask for single bytes, also those within a character.
-            let splits = |at: usize| text.get(at).is_some_and(|b| b & 0xc0 == 0x80);
-            if splits(found.start()) || splits(found.end()) {
+            if splits(text, found.start()) || splits(text, found.end()) {
                 at = next_char(text, found.start());
                 continue;
             }
@@ -228,11 +253,12 @@ impl Query {
         text: &[u8],
         range: Range<usize>,
         mut last: Option<usize>,
+        cancel: &AtomicBool,
         mut each: impl FnMut(Range<usize>) -> bool,
     ) -> Option<usize> {
         let mut at = range.start;
         while at <= text.len()
-            && let Some(m) = self.find_at(text, at)
+            && let Some(m) = self.find_at(text, at, cancel)
             && m.start() < range.end
         {
             let (start, end) = (m.start(), m.end());
@@ -255,7 +281,7 @@ impl Query {
     /// The matches in a part of a line.
     pub fn find(&self, text: &str) -> Vec<Range<usize>> {
         let mut found = Vec::new();
-        self.scan(text.as_bytes(), 0..text.len() + 1, None, |m| {
+        self.scan(text.as_bytes(), 0..text.len() + 1, None, &NEVER, |m| {
             found.push(m);
             true
         });
@@ -265,7 +291,7 @@ impl Query {
     /// The text for a match that is in a part of a line, or None if there is
     /// no such match.
     pub fn expand(&self, text: &str, at: Range<usize>, new: &Template) -> Option<String> {
-        let found = self.find_at(text.as_bytes(), at.start)?;
+        let found = self.find_at(text.as_bytes(), at.start, &NEVER)?;
         if (found.start(), found.end()) != (at.start, at.end) {
             return None;
         }
@@ -306,7 +332,7 @@ impl Query {
     ) -> io::Result<()> {
         // Whether the last match is on the line that goes on in this part.
         let mut same = false;
-        let (mut batch, mut walk) = (Vec::new(), self.walk());
+        let (mut batch, mut walk) = (Vec::new(), self.walk(cancel));
         document.read(cancel, self.open, |chunk| {
             same &= chunk.inside;
             let mut before = chunk.range.start;
@@ -337,7 +363,7 @@ impl Query {
         forward: bool,
         cancel: &AtomicBool,
     ) -> io::Result<Option<Hit>> {
-        let (mut nth, mut hit, mut walk) = (0, None, self.walk());
+        let (mut nth, mut hit, mut walk) = (0, None, self.walk(cancel));
         document.read(cancel, self.open, |chunk| {
             let mut over = false;
             let done = walk.scan(chunk, |m| {
@@ -368,7 +394,7 @@ impl Query {
         progress: &AtomicU64,
     ) -> Result<(Replacement, usize), ReplaceError> {
         let (mut spots, mut text) = (Vec::new(), Vec::new());
-        let (mut groups, mut walk, mut long) = (None, self.walk(), None);
+        let (mut groups, mut walk, mut long) = (None, self.walk(cancel), None);
         document.read(cancel, self.open, |chunk| {
             if self.open && chunk.cut {
                 long = Some(chunk.offset(chunk.range.start));

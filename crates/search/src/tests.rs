@@ -3,8 +3,6 @@ use proptest::prelude::*;
 use std::path::Path;
 use stratapad_core::{Buffer, Edit, FileSource, Viewport};
 
-static NEVER: AtomicBool = AtomicBool::new(false);
-
 fn open(text: &[u8], label: &str, check: impl FnOnce(&mut Buffer)) {
     use std::sync::atomic::AtomicU32;
     static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -211,6 +209,66 @@ fn a_match_never_splits_a_character() {
         buffer.replace(all, 0..0, (1, 0)).unwrap();
         let text = buffer.text(0..buffer.len(), &NEVER).unwrap();
         assert_eq!((count, text.as_str()), (2, "中b!\nc!"));
+    });
+}
+
+#[test]
+fn damaged_bytes_hide_no_match_beside_them() {
+    // Such as text in another encoding that is read as UTF-8.
+    open(b"ab\x80ab\n\xe4\xb8ab\x80\x80", "utf-8", |buffer| {
+        let found = all(&search(&query("ab", PLAIN), buffer));
+        assert_eq!(found, [0..2, 3..5, 8..10]);
+        // Half a character is shown as one sign, so it counts as one.
+        let bytes = query("(?-u:[\\x80-\\xff])", REGEX);
+        let found = all(&search(&bytes, buffer));
+        assert_eq!(found, [2..3, 10..11, 11..12]);
+    });
+}
+
+#[test]
+fn a_search_can_be_stopped_within_a_line() {
+    // Each attempt reads the rest of the line and is refused in the end.
+    let text = "中".repeat(1 << 20);
+    open(text.as_bytes(), "utf-8", |buffer| {
+        let query = query("(?-u:.*\\xe4)", REGEX);
+        let (now, cancel) = (buffer.now(), AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            let run = scope.spawn(|| query.search(&now, &cancel, &Mutex::default(), |_| {}));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(!run.is_finished());
+            cancel.store(true, Ordering::Relaxed);
+            let start = std::time::Instant::now();
+            assert!(run.join().unwrap().is_err());
+            assert!(start.elapsed().as_secs() < 2);
+        });
+    });
+}
+
+#[test]
+fn a_long_line_is_searched_like_a_short_one() {
+    // Words in two alphabets, so that a cut can fall anywhere in them.
+    let text = "ab 中文b_a é".repeat(75_000);
+    let text = format!("{text}\r\nab é");
+    open(text.as_bytes(), "utf-8", |buffer| {
+        for pattern in ["\\bab?\\b", "^ab", "a$|é$", "b_a", "\\B文|", "[^ab]?"] {
+            let query = query(pattern, REGEX);
+            let mut start = 0;
+            let mut want = Vec::new();
+            for line in text.split("\r\n") {
+                let found = query.find(line);
+                want.extend(
+                    found
+                        .iter()
+                        .map(|m| start + m.start as u64..start + m.end as u64),
+                );
+                start += line.len() as u64 + 2;
+            }
+            let found = Mutex::default();
+            query.search(&buffer.now(), &NEVER, &found, |_| {}).unwrap();
+            let found = found.into_inner().unwrap();
+            assert_eq!(found.total(), want.len() as u64, "{pattern}");
+            assert!(all(&found) == want[..want.len().min(KEPT)], "{pattern}");
+        }
     });
 }
 

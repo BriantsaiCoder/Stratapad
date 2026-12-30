@@ -1393,17 +1393,25 @@ impl Shell {
             let path = origin.or_else(|| req.path.clone()).unwrap_or_default();
             let name = path.file_stem().map(|name| name.to_string_lossy().into());
             let name: String = name.unwrap_or_else(|| req.name());
-            path.with_file_name(format!("{name}-搜尋結果.txt"))
+            let path = path.with_file_name(format!("{name}-搜尋結果.txt"));
+            (path, req.generation)
         });
-        let Some(path) = known else { return };
+        let Some((path, generation)) = known else {
+            return;
+        };
         // The dialog runs its own event loop, so hold nothing here.
         match platform::pick(ui.window(), Some(&path)) {
             Ok(Some(path)) => {
                 let path = std::path::absolute(&path).unwrap_or(path);
                 if self.find(&path).is_some() {
                     self.tell("沒有匯出，因為這個檔案開啟在分頁中。請選擇其他檔名。");
-                } else if self.active() == id {
-                    self.submit(Action::Do(Command::Export(path)));
+                } else if self.active() == id
+                    && self.with(id, |tab| tab.request().generation) == Some(generation)
+                {
+                    let replace = path.exists();
+                    self.submit(Action::Do(Command::Export { path, replace }));
+                } else {
+                    self.tell("文件已經更換，沒有匯出。請再試一次。");
                 }
             }
             Ok(None) => {}
