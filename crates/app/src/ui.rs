@@ -625,8 +625,10 @@ slint::slint! {
                         if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left && root.opened && !root.composing) {
                             root.focus-document();
                             self.marking = self.mouse-x < 84px && !e.modifiers.shift;
-                            if (self.marking) { root.mark(floor(self.mouse-y / root.line-height-px)); }
-                            else { root.point(self.at-row, self.at-column, e.modifiers.shift); }
+                            if (self.marking) {
+                                // Below the last whole line there is no number to press.
+                                if (self.at-row < root.rows) { root.mark(self.at-row); }
+                            } else { root.point(self.at-row, self.at-column, e.modifiers.shift); }
                         }
                     }
                     double-clicked => {

@@ -129,7 +129,8 @@ impl Store {
     }
 
     /// Change what is saved now, which another window may have written. If that
-    /// cannot be read, `before` has to do.
+    /// is damaged, `before` has to do. What is still there is not replaced,
+    /// because it may be fine next time.
     pub fn change_settings(
         &self,
         before: Settings,
@@ -141,7 +142,11 @@ impl Store {
         let lock = options.open(self.config.join("settings.lock"))?;
         lock.lock()?;
         let (saved, error) = self.settings();
-        let mut settings = if error.is_none() { saved } else { before };
+        let mut settings = match error {
+            Some(e) if self.config.join("settings.json").exists() => return Err(e),
+            Some(_) => before,
+            None => saved,
+        };
         change(&mut settings);
         self.save_settings(&settings)
     }
@@ -311,6 +316,19 @@ mod tests {
         store.save_settings(&Settings::default()).unwrap();
         let (settings, error) = store.settings();
         assert!(settings.history && error.is_none());
+    }
+
+    #[test]
+    fn settings_that_cannot_be_set_aside_are_not_replaced() {
+        let (_dir, store) = store();
+        let path = store.config.join("settings.json");
+        // Nothing can take the name of a folder with something in it.
+        fs::create_dir_all(path.with_extension("bad").join("in the way")).unwrap();
+        fs::write(&path, "{\"exclude\": [\"*.one\"").unwrap();
+        let change = |now: &mut Settings| now.history = true;
+        assert!(store.change_settings(Settings::default(), change).is_err());
+        let kept = fs::read_to_string(&path).unwrap();
+        assert_eq!(kept, "{\"exclude\": [\"*.one\"");
     }
 
     #[test]

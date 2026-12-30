@@ -1349,6 +1349,10 @@ impl Shell {
                 ),
                 Ok(found) if !kept => (found, "目前不保留舊版。可到「設定 → 資料與隱私」開啟。"),
                 Ok(found) => (found, ""),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (
+                    Vec::new(),
+                    "找不到檔案原本的資料夾，無法確認有沒有舊版。請先恢復磁碟或資料夾的連線。",
+                ),
                 Err(e) => {
                     tracing::warn!("cannot list the versions: {e}");
                     (Vec::new(), "無法讀取舊版清單。請確認資料位置的權限。")

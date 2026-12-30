@@ -185,11 +185,16 @@ fn millis(time: SystemTime) -> u64 {
     since.as_millis().try_into().unwrap_or(u64::MAX)
 }
 
-/// One name for a file, whichever way leads to it.
-fn whole(path: &Path) -> PathBuf {
+/// One name for a file, whichever way leads to it. The file can be gone, but not
+/// its folder.
+fn real(path: &Path) -> Option<PathBuf> {
     let parent = || Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?));
-    let found = path.canonicalize().ok().or_else(parent);
-    found.unwrap_or_else(|| std::path::absolute(path).unwrap_or_else(|_| path.into()))
+    path.canonicalize().ok().or_else(parent)
+}
+
+fn whole(path: &Path) -> PathBuf {
+    let absolute = || std::path::absolute(path).unwrap_or_else(|_| path.into());
+    real(path).unwrap_or_else(absolute)
 }
 
 impl History {
@@ -280,10 +285,20 @@ impl History {
         unfinished(&dir)
     }
 
-    /// The versions of a file, the newest one first.
+    /// The versions of a file, the newest one first. While its folder is out of
+    /// reach there may be some under another name, which is not the same as none.
     pub fn versions(&self, path: &Path) -> io::Result<Vec<Version>> {
-        let (dir, _) = self.folder(&whole(path));
-        list(&dir)
+        let found = real(path);
+        let known = found.is_some();
+        let (dir, _) = self.folder(&found.unwrap_or_else(|| whole(path)));
+        let versions = list(&dir)?;
+        if versions.is_empty() && !known {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "the folder of the file cannot be found",
+            ));
+        }
+        Ok(versions)
     }
 
     /// Apply the limits on age, number and size.
@@ -487,6 +502,20 @@ mod tests {
         assert!(history.keep(&file, &Rules::default(), None).is_err());
         let other = file.with_file_name("other.txt");
         assert!(history.versions(&other).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_file_whose_folder_is_gone_is_not_said_to_have_no_versions() {
+        let (_dir, history, file) = history();
+        let folder = file.parent().unwrap().canonicalize().unwrap();
+        let lost = folder.join("gone").join("a.txt");
+        let error = history.versions(&lost).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        // A path that needs no resolving still leads to them.
+        fs::create_dir(lost.parent().unwrap()).unwrap();
+        keep(&history, &lost, "one");
+        fs::remove_dir_all(lost.parent().unwrap()).unwrap();
+        assert_eq!(history.versions(&lost).unwrap().len(), 1);
     }
 
     #[test]

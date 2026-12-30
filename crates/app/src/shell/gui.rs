@@ -163,7 +163,7 @@ const DISCARD: usize = 1;
 fn windows() {
     let (tx, events) = mpsc::channel();
     slint::platform::set_platform(Box::new(Screen(tx))).unwrap();
-    let scenes: [(&str, Scene); 29] = [
+    let scenes: [(&str, Scene); 30] = [
         ("messages stay", messages_stay_until_the_reader_goes_on),
         ("undo", undoing_everything_is_no_unsaved_change),
         ("quit", quitting_asks_about_what_was_typed_meanwhile),
@@ -197,6 +197,7 @@ fn windows() {
         ("refused", a_refusal_from_behind_is_told_before_its_tab_goes),
         ("too early", input_before_the_page_is_there_is_not_forgotten),
         ("list", the_list_of_bookmarks_comes_back_with_its_tab),
+        ("below", a_press_below_the_last_line_sets_no_bookmark),
         ("composing", a_question_waits_while_text_is_composed),
         ("stay", staying_leaves_no_question_behind),
         ("blocked: stay", staying_does_not_hold_back_a_message),
@@ -740,6 +741,27 @@ fn the_list_of_bookmarks_comes_back_with_its_tab(desk: &Desk) {
     });
     desk.ui.set_mark_rows(ModelRc::default());
     desk.until(listed);
+}
+
+fn a_press_below_the_last_line_sets_no_bookmark(desk: &Desk) {
+    desk.open("a.txt");
+    desk.rest();
+    let (top, rows) = (desk.ui.get_surface().top, desk.ui.get_rows());
+    let button = slint::platform::PointerEventButton::Left;
+    use slint::platform::WindowEvent::{PointerPressed, PointerReleased};
+    // There is some room left that no whole line fits in.
+    for row in [rows, rows - 1] {
+        let position = slint::LogicalPosition::new(20.0, top + 24.0 * row as f32 + 6.0);
+        desk.ui
+            .window()
+            .dispatch_event(PointerPressed { position, button });
+        desk.ui
+            .window()
+            .dispatch_event(PointerReleased { position, button });
+    }
+    let marks = |desk: &Desk| desk.shell.state.borrow().session().tabs[0].marks.clone();
+    desk.until(|desk| marks(desk).contains(&(rows as u64)));
+    assert_eq!(marks(desk), [rows as u64]);
 }
 
 fn a_question_waits_while_text_is_composed(desk: &Desk) {
