@@ -747,6 +747,10 @@ proptest! {
             }
             prop_assert!(marked(&buffer).iter().all(|&line| line <= buffer.lines()));
             let last = marked(&buffer);
+            // Bookmarks that come late end up where they would be by now.
+            buffer.marks.clear();
+            buffer.late_marks(BTreeSet::from_iter(first.clone()));
+            prop_assert_eq!(&marked(&buffer), &last);
             while buffer.undo().is_some() {}
             prop_assert_eq!(marked(&buffer), first);
             while buffer.redo().is_some() {}

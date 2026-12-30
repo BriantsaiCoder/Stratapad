@@ -251,9 +251,10 @@ fn read(store: Store) -> Loaded {
     if lock.is_some() {
         let bad;
         (session, bad) = store.session();
-        if bad.is_some() {
+        if let Some(e) = bad {
+            tracing::warn!("cannot restore the open files: {e}");
             trouble.push("上次開啟的檔案清單無法讀取，所以沒有還原。".into());
-            if store.data.join("session.json").exists() {
+            if e.kind() != io::ErrorKind::InvalidData {
                 // It may be fine next time, so do not replace it.
                 lock = None;
                 trouble.push(FORGETS.into());
@@ -322,15 +323,25 @@ fn keeper(
                     }
                 }
                 Note::Look(look) => {
-                    let Some(mut now) = store.saved_settings() else {
+                    let mut now = match store.saved_settings() {
+                        Ok(Some(now)) => now,
                         // What this window knows is better than the defaults.
-                        continue;
+                        Ok(None) => continue,
+                        Err(e) => {
+                            tracing::warn!("cannot read the settings: {e}");
+                            // Otherwise the change that failed has told already.
+                            if changes.is_empty() {
+                                tell(UNSET);
+                            }
+                            continue;
+                        }
                     };
                     changes.iter().for_each(|change| change(&mut now));
+                    let saved = changes.is_empty();
                     let _ = window.upgrade_in_event_loop(move |ui| {
                         let rules: Vec<_> = now.exclude.into_iter().map(Into::into).collect();
                         let rules = ModelRc::new(VecModel::from(rules));
-                        ui.invoke_settings_read(look, now.restore, now.history, rules);
+                        ui.invoke_settings_read(look, saved, now.restore, now.history, rules);
                     });
                 }
                 Note::Flush(done) => {
@@ -340,6 +351,13 @@ fn keeper(
         }
     });
     notes
+}
+
+/// Those of another document may not stay, nor may the side bar say that there
+/// are none until that is known.
+fn await_marks(ui: &Pad) {
+    ui.set_mark_rows(ModelRc::default());
+    ui.set_marks_note("正在讀取書籤…".into());
 }
 
 impl Shell {
@@ -506,8 +524,7 @@ impl Shell {
             let _ = tab.wake.try_send(());
         }
         ui.set_read_error(SharedString::default());
-        ui.set_mark_rows(ModelRc::default());
-        ui.set_marks_note(SharedString::default());
+        await_marks(&ui);
         let (weak, requests) = (self.window.clone(), self.requests(id));
         let painter = self.painter.clone();
         slint::Timer::single_shot(PATIENCE, move || {
@@ -573,6 +590,7 @@ impl Shell {
         } else {
             ui.set_label(SharedString::default());
         }
+        ui.set_placed(at.is_some_and(|at| names[at].1.is_some()));
         // Keep the items, because the pointer may hold one of them.
         let model = ui.get_tabs();
         if model.row_count() == rows.len() && !rows.is_empty() {
@@ -615,13 +633,18 @@ impl Shell {
         }
     }
 
-    /// Wait until everything is written, but never for a stalled disk.
+    /// Write what is open now, but never make the reader wait for a stalled disk.
     fn flush(&self) {
         self.remember();
+        self.written(Duration::from_secs(1));
+    }
+
+    /// Return whether everything was written within this time.
+    pub fn written(&self, limit: Duration) -> bool {
         let (done, written) = mpsc::channel();
         self.note(&self.state.borrow(), Note::Flush(done));
         // Without a thread the sender is gone and this returns at once.
-        let _ = written.recv_timeout(Duration::from_secs(1));
+        written.recv_timeout(limit) != Err(mpsc::RecvTimeoutError::Timeout)
     }
 
     pub fn move_tab(&self, from: usize, to: usize) {
@@ -1327,6 +1350,7 @@ impl Shell {
             drop(req);
             let _ = tab.wake.try_send(());
         });
+        await_marks(&ui);
         self.list_versions();
     }
 
@@ -1349,16 +1373,27 @@ impl Shell {
         let known = Some(self.versions.lock().expect("versions").0.clone());
         if store.is_none() || path != known {
             // Those of another file must not stay in reach until the new ones come.
-            self.versions.lock().expect("versions").1.clear();
+            *self.versions.lock().expect("versions") = Default::default();
             ui.set_picked(-1);
             ui.set_versions(ModelRc::default());
             ui.set_versions_note(SharedString::default());
         }
-        let (Some(store), Some(path)) = (store, path) else {
-            ui.set_versions_note("文件儲存成檔案後，才會保留舊版。".into());
-            return;
+        let (store, path) = match (store, path) {
+            (Some(store), Some(path)) => (store, path),
+            (_, None) => {
+                ui.set_versions_note("文件儲存成檔案後，才會保留舊版。".into());
+                return;
+            }
+            (None, _) => {
+                ui.set_versions_note(if ui.get_starting() {
+                    "正在讀取帳戶的資料，完成後會列出舊版。".into()
+                } else {
+                    "找不到帳戶的資料位置，無法保留舊版。".into()
+                });
+                return;
+            }
         };
-        let settings = self.state.borrow().settings.clone();
+        let shelf = self.shelf.clone();
         let (done, written) = mpsc::channel();
         self.note(&self.state.borrow(), Note::Flush(done));
         let (newest, shown) = (self.look.clone(), self.versions.clone());
@@ -1367,8 +1402,10 @@ impl Shell {
             // Another window may keep nothing. What this one changed has to be
             // on disk before that is known.
             let _ = written.recv_timeout(Duration::from_secs(1));
-            let kept = settings.stricter(store.settings().0).history;
+            let settings = shelf.settings();
+            let kept = matches!(&settings, Ok(Some((_, now))) if now.history);
             let (found, note) = match store.history().versions(&path) {
+                Ok(found) if settings.is_err() => (found, UNSET),
                 Ok(found) if found.is_empty() && kept => (
                     found,
                     "還沒有舊版。儲存時會保留儲存前的內容，已排除的檔案除外。",
@@ -1467,6 +1504,16 @@ impl Shell {
     /// Go on with the restore once it is known whether there is a file.
     pub fn original_found(&self) {
         let found = self.found.lock().expect("found original").take();
+        // The reader went on meanwhile. That may not change under their hands.
+        let busy = {
+            let state = self.state.borrow();
+            let asks = |tab: &Tab| tab.leave.waiting() || tab.leave.asking();
+            state.plan.is_some() || state.tabs.iter().any(asks)
+        };
+        if busy && found.is_some() {
+            self.tell("沒有還原，因為另一個動作還在等待。請完成後再還原一次。");
+            return;
+        }
         match found {
             Some((origin, true)) => {
                 // There is nothing to replace, so the name is all that is needed.
@@ -1502,11 +1549,13 @@ impl Shell {
         let Some(ui) = self.ui() else { return };
         ui.set_starting(false);
         let Some(loaded) = loaded else {
+            self.list_versions();
             self.tell("找不到帳戶的資料位置，開啟的檔案、書籤、最近開啟清單、設定和舊版不會保留。");
             return;
         };
         self.shelf
             .set(loaded.store.clone(), loaded.settings.clone());
+        self.shelf.saved();
         self.shelf.tidy();
         ui.set_settings_folder(loaded.store.config.display().to_string().into());
         ui.set_data_folder(loaded.store.data.display().to_string().into());
@@ -1537,6 +1586,7 @@ impl Shell {
             self.restore(session.tabs, session.active);
         }
         self.refresh();
+        self.list_versions();
         if let Some(trouble) = loaded.trouble {
             self.tell(&trouble);
         }
@@ -1606,7 +1656,7 @@ impl Shell {
         self.note(&state, Note::Look(state.looks));
     }
 
-    pub fn settings_read(&self, look: i32, now: Settings) {
+    pub fn settings_read(&self, look: i32, saved: bool, now: Settings) {
         {
             let mut state = self.state.borrow_mut();
             if look != state.looks {
@@ -1615,6 +1665,9 @@ impl Shell {
             }
             if let Some(store) = &state.store {
                 self.shelf.set(store.clone(), now.clone());
+                if saved {
+                    self.shelf.saved();
+                }
             }
             state.settings = now;
         }
@@ -1642,6 +1695,8 @@ impl Shell {
                 self.shelf.set(store.clone(), settings);
             }
             self.note(&state, Note::Settings(Box::new(change), before));
+            // Another window may have changed more, and this gave up an earlier look.
+            self.note(&state, Note::Look(state.looks));
         }
         self.show_settings();
         self.list_versions();

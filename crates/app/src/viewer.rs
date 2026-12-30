@@ -119,6 +119,8 @@ pub fn unrun(commands: &[Command]) -> Option<&'static str> {
         Some(LOST)
     } else if commands.iter().any(|c| matches!(c, Command::Restore(_))) {
         Some("沒有還原。")
+    } else if commands.iter().any(|c| matches!(c, Command::ClearMarks)) {
+        Some("沒有清除書籤。")
     } else {
         None
     }
@@ -614,9 +616,17 @@ impl Document {
                     }
                 }
                 Command::Marks(lines) => {
-                    let last = self.last_line();
-                    let known = lines.into_iter().filter(|line| *line <= last);
-                    self.marks_mut().extend(known);
+                    if let Some(buffer) = &mut self.index {
+                        let [saved, written] = buffer.late_marks(BTreeSet::from_iter(lines));
+                        self.places.1.extend(saved);
+                        if let Some(saving) = &mut self.saving {
+                            saving.places.1.extend(written);
+                        }
+                    } else {
+                        let last = self.last_line();
+                        let known = lines.into_iter().filter(|line| *line <= last);
+                        self.marks.extend(known);
+                    }
                 }
                 Command::Mark(line, rows) => self.mark(line, rows, follow),
                 Command::NextMark { forward, rows } => self.next_mark(forward, rows, follow),

@@ -6,7 +6,10 @@ pub use history::{History, Kept, Rules, Version};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     fs, io,
-    io::{Read, Write},
+    io::{
+        ErrorKind::{InvalidData, NotADirectory, NotFound},
+        Read, Write,
+    },
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -110,13 +113,8 @@ impl Store {
     /// kept then, because the reader may have turned them off or excluded files.
     /// This lasts until settings are saved again.
     pub fn settings(&self) -> (Settings, Option<io::Error>) {
-        let path = self.config.join("settings.json");
-        let error = match load(&path) {
-            Ok(Some(settings)) => return (settings, None),
-            Ok(None) if path.with_extension("bad").exists() => {
-                io::Error::other("the settings are damaged")
-            }
-            Ok(None) => return (Settings::default(), None),
+        let error = match self.saved_settings() {
+            Ok(settings) => return (settings.unwrap_or_default(), None),
             Err(e) => e,
         };
         let settings = Settings {
@@ -126,17 +124,20 @@ impl Store {
         (settings, Some(error))
     }
 
-    /// Return an empty session and why, if the file cannot be used.
+    /// Return an empty session and why, if the file cannot be used. It may only
+    /// be replaced after `InvalidData`, because then a copy of it was kept. Call
+    /// this only while holding the lock.
     pub fn session(&self) -> (Session, Option<io::Error>) {
-        match load(&self.data.join("session.json")) {
+        let path = self.data.join("session.json");
+        match load(&path) {
             Ok(session) => (session.unwrap_or_default(), None),
-            Err(e) => (Session::default(), Some(e)),
+            Err(e) => (Session::default(), Some(set_aside(&path, e))),
         }
     }
 
-    /// What somebody chose, unless it cannot be read or there is nothing yet.
-    pub fn saved_settings(&self) -> Option<Settings> {
-        load(&self.config.join("settings.json")).ok().flatten()
+    /// What somebody chose, or nothing if there is no file.
+    pub fn saved_settings(&self) -> io::Result<Option<Settings>> {
+        load(&self.config.join("settings.json"))
     }
 
     pub fn save_settings(&self, settings: &Settings) -> io::Result<()> {
@@ -144,8 +145,8 @@ impl Store {
     }
 
     /// Change what is saved now, which another window may have written. If that
-    /// is damaged or gone, `before` has to do. What is still there is not
-    /// replaced, because it may be fine next time.
+    /// is damaged or gone, `before` has to do. A damaged file is kept as a copy.
+    /// What cannot be read is not replaced, because it may be fine next time.
     pub fn change_settings(
         &self,
         before: Settings,
@@ -157,19 +158,18 @@ impl Store {
         let lock = options.open(self.config.join("settings.lock"))?;
         lock.lock()?;
         let path = self.config.join("settings.json");
-        let mut settings = match load(&path) {
-            Ok(saved) => saved.unwrap_or(before),
-            // Reading them again could work by now, but `before` is still old.
-            Err(e) if path.exists() => return Err(e),
-            Err(_) => before,
-        };
+        let saved = load(&path).or_else(|e| match set_aside(&path, e) {
+            e if e.kind() == InvalidData => Ok(None),
+            e => Err(e),
+        })?;
+        let mut settings = saved.unwrap_or(before);
         change(&mut settings);
         self.save_settings(&settings)
     }
 
-    /// Whether there are settings that can neither be used nor set aside.
+    /// Whether there are settings that cannot be used.
     pub fn settings_stuck(&self) -> bool {
-        self.settings().1.is_some() && self.config.join("settings.json").exists()
+        self.saved_settings().is_err()
     }
 
     pub fn save_session(&self, session: &Session) -> io::Result<()> {
@@ -207,21 +207,29 @@ impl Store {
     }
 }
 
-/// Return nothing if there is no file.
+/// Return nothing if there is no file, and `InvalidData` if it is damaged.
 fn load<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
     let mut data = Vec::new();
     match fs::File::open(path) {
         Ok(file) => file.take(LIMIT).read_to_end(&mut data)?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        // A file in place of the folder holds nothing either.
+        Err(e) if matches!(e.kind(), NotFound | NotADirectory) => return Ok(None),
         Err(e) => return Err(e),
     };
-    match serde_json::from_slice(&data) {
-        Ok(value) => Ok(Some(value)),
-        Err(e) => {
-            // Keep what is there, because the next save would replace it.
-            fs::rename(path, path.with_extension("bad"))?;
-            Err(e.into())
-        }
+    let value = serde_json::from_slice(&data);
+    value.map(Some).map_err(|e| io::Error::new(InvalidData, e))
+}
+
+/// Copy a damaged file, because the next save replaces it. It stays in place
+/// until then, so that nobody takes it for one that never was. Return why it
+/// may not be replaced, or else the error that told of the damage.
+fn set_aside(path: &Path, error: io::Error) -> io::Error {
+    if error.kind() != InvalidData {
+        return error;
+    }
+    match fs::copy(path, path.with_extension("bad")) {
+        Ok(_) => error,
+        Err(e) => io::Error::other(format!("cannot copy {}: {e}", path.display())),
     }
 }
 
@@ -318,7 +326,7 @@ mod tests {
         fs::write(&path, "{\"tabs\": [").unwrap();
         let (session, error) = store.session();
         assert!(session.tabs.is_empty() && error.is_some());
-        assert!(!path.exists() && path.with_extension("bad").exists());
+        assert!(path.with_extension("bad").exists());
     }
 
     #[test]
@@ -337,6 +345,24 @@ mod tests {
     }
 
     #[test]
+    fn damaged_settings_stay_until_a_change_replaces_them() {
+        let (_dir, store) = store();
+        let path = store.config.join("settings.json");
+        fs::create_dir_all(&store.config).unwrap();
+        fs::write(&path, "{\"history\": fal").unwrap();
+        // Another window could be writing new ones right now, so looking at
+        // them moves nothing.
+        assert!(store.settings().1.is_some());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"history\": fal");
+        let change = |now: &mut Settings| now.restore = false;
+        store.change_settings(Settings::default(), change).unwrap();
+        let kept = fs::read_to_string(path.with_extension("bad")).unwrap();
+        assert_eq!(kept, "{\"history\": fal");
+        let (settings, error) = store.settings();
+        assert!(error.is_none() && !settings.restore);
+    }
+
+    #[test]
     fn a_change_after_the_file_is_gone_keeps_what_was_known() {
         let (_dir, store) = store();
         let before = Settings {
@@ -345,9 +371,9 @@ mod tests {
             ..Settings::default()
         };
         store.save_settings(&before).unwrap();
-        assert_eq!(store.saved_settings(), Some(before.clone()));
+        assert_eq!(store.saved_settings().unwrap(), Some(before.clone()));
         fs::remove_dir_all(&store.config).unwrap();
-        assert_eq!(store.saved_settings(), None);
+        assert_eq!(store.saved_settings().unwrap(), None);
         let change = |now: &mut Settings| now.restore = false;
         store.change_settings(before, change).unwrap();
         let (settings, error) = store.settings();

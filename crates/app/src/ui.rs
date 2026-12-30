@@ -153,6 +153,8 @@ slint::slint! {
         callback open-recent(int);
         // The files of the last time are still being looked up.
         in property <bool> starting;
+        // The document in front has a place in some folder.
+        in property <bool> placed;
         callback loaded();
         callback trouble(string);
         // The document is a former version of a file.
@@ -184,7 +186,7 @@ slint::slint! {
             if (root.privacy) { root.read-settings(); }
         }
         callback read-settings();
-        callback settings-read(int, bool, bool, [string]);
+        callback settings-read(int, bool, bool, bool, [string]);
         // Why the last rule was not taken.
         property <string> refusal;
         in property <string> settings-folder;
@@ -530,7 +532,7 @@ slint::slint! {
                         Button { text: "下一個"; clicked => { root.next-mark(true); } }
                         Button { text: "全部清除"; enabled: root.mark-rows.length > 0; clicked => { root.clear-marks(); } }
                     }
-                    if root.panel == 1 && root.mark-rows.length == 0: Text {
+                    if root.panel == 1 && root.mark-rows.length == 0 && root.marks-note == "": Text {
                         text: root.mac ? "沒有書籤。按 ⌘F2 或點行號可加入。" : "沒有書籤。按 Ctrl+F2 或點行號可加入。"; wrap: word-wrap;
                     }
                     if root.panel == 1 && root.marks-note != "": Text { text: root.marks-note; wrap: word-wrap; }
@@ -807,8 +809,8 @@ slint::slint! {
                                     edited => { root.refusal = ""; }
                                 }
                                 Button { text: "加入"; enabled: rule.text != ""; clicked => { rule.accepted(rule.text); } }
-                                Button { text: "排除目前檔案"; enabled: root.opened; clicked => { root.exclude-current(false); } }
-                                Button { text: "排除所在資料夾"; enabled: root.opened; clicked => { root.exclude-current(true); } }
+                                Button { text: "排除目前檔案"; enabled: root.placed; clicked => { root.exclude-current(false); } }
+                                Button { text: "排除所在資料夾"; enabled: root.placed; clicked => { root.exclude-current(true); } }
                             }
                             if root.refusal != "": Text { wrap: word-wrap; font-weight: 600; text: root.refusal; }
                             Text { text: "最近開啟"; font-weight: 600; }

@@ -460,6 +460,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let threads = shell.threads();
     let hidden = ui.hide();
     drop(ui);
+    // Out of sight, a slow disk may take longer than the reader wants to wait.
+    if !shell.written(std::time::Duration::from_secs(10)) {
+        tracing::warn!("the settings or the open files could not be written in time");
+    }
     join_workers(threads, probe, std::time::Duration::from_secs(2))?;
     drop(shell);
     drop(painter);
@@ -534,9 +538,15 @@ fn connect(ui: &Pad, shell: &Rc<Shell>, typing: bool) {
     on!(on_remove_exclude, |s, at| s.include(at.max(0) as usize));
     on!(on_original_found, |s| s.original_found());
     on!(on_read_settings, |s| s.read_settings());
-    on!(on_settings_read, |s, look, restore, history, exclude| s
+    on!(on_settings_read, |s,
+                           look,
+                           saved,
+                           restore,
+                           history,
+                           exclude| s
         .settings_read(
             look,
+            saved,
             Settings {
                 restore,
                 history,

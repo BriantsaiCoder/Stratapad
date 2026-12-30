@@ -232,11 +232,19 @@ fn settings_show_what_the_other_window_changed(desk: &Desk) {
     second.shell.flush();
     second.rest();
     assert!(second.ui.get_history() && store.settings().0.history);
+    // A look that a change came before is made up for.
+    assert_eq!(desk.shell.exclude("*.two"), "");
+    desk.shell.flush();
+    second.shell.read_settings();
+    second.shell.change(|now| now.restore = false);
+    second.until(|desk| desk.ui.get_exclude().row_count() == 1);
+    second.shell.include(0);
+    second.shell.flush();
     // Nor by an answer that comes after the next look has begun.
     second.shell.read_settings();
     second.shell.change(|now| now.history = false);
     second.shell.read_settings();
-    second.shell.settings_read(1, Settings::default());
+    second.shell.settings_read(1, true, Settings::default());
     assert!(!second.ui.get_history());
     second.shell.flush();
     second.rest();
@@ -262,6 +270,167 @@ fn settings_show_what_the_other_window_changed(desk: &Desk) {
     assert_eq!(second.ui.get_exclude().row_count(), 1);
 }
 
+fn bookmarks_of_a_file_that_cannot_be_read_are_listed(desk: &Desk) {
+    let store = Store {
+        config: desk.dir.join("config"),
+        data: desk.dir.join("other"),
+    };
+    let session = Session {
+        tabs: vec![Entry {
+            path: desk.dir.join("missing.txt"),
+            marks: vec![3, 7],
+            ..Entry::default()
+        }],
+        ..Session::default()
+    };
+    store.save_session(&session).unwrap();
+    let again = Desk::new(desk.events, &desk.dir, "other");
+    again.until(|desk| !desk.told().is_empty());
+    again.ui.set_panel(MARKS);
+    again.shell.panel_changed();
+    // Until they are there, nobody may say that there are none.
+    assert!(!again.ui.get_marks_note().is_empty());
+    again.until(|desk| desk.ui.get_mark_rows().row_count() == 2);
+    let rows = again.ui.get_mark_rows();
+    assert_eq!(
+        rows.iter().map(|row| row.line).collect::<Vec<_>>(),
+        ["3", "7"]
+    );
+    assert!(again.ui.get_marks_note().contains("讀取後"));
+    // They cannot go away without a word either.
+    again.shell.submit(Action::Do(Command::ClearMarks));
+    again.until(|desk| desk.told().contains("沒有清除書籤"));
+    assert_eq!(again.ui.get_mark_rows().row_count(), 2);
+    // Once there is a file, its text is there as well.
+    fs::write(desk.dir.join("missing.txt"), "text\n".repeat(9)).unwrap();
+    again.shell.reload(String::new());
+    again.until(|desk| {
+        let rows = desk.ui.get_mark_rows();
+        rows.row_data(0).is_some_and(|row| row.text == "text")
+    });
+    assert_eq!(again.ui.get_marks_note(), "");
+}
+
+fn the_side_bar_tells_why_there_are_no_versions(desk: &Desk) {
+    let id = desk.open("a.txt");
+    desk.ui.set_panel(HISTORY);
+    desk.shell.panel_changed();
+    let none = "還沒有舊版";
+    desk.until(|desk| desk.ui.get_versions_note().contains(none));
+    desk.shell.new_file();
+    let blank = "儲存成檔案後";
+    assert!(desk.ui.get_versions_note().contains(blank));
+    assert!(!desk.ui.get_placed());
+    // This one has been a file all along.
+    desk.shell.select(id);
+    assert!(!desk.ui.get_versions_note().contains(blank));
+    assert!(desk.ui.get_placed());
+    desk.until(|desk| desk.ui.get_versions_note().contains(none));
+    let store = desk.shell.state.borrow_mut().store.take();
+    desk.ui.set_starting(true);
+    desk.shell.panel_changed();
+    let note = desk.ui.get_versions_note();
+    assert!(note.contains("正在讀取"), "{note}");
+    desk.shell.loaded(None);
+    let note = desk.ui.get_versions_note();
+    assert!(note.contains("找不到帳戶的資料位置"), "{note}");
+    desk.shell.state.borrow_mut().store = store;
+}
+
+fn damaged_settings_are_told_wherever_they_matter(desk: &Desk) {
+    let config = desk.dir.join("config");
+    assert_eq!(desk.shell.exclude("*.sql"), "");
+    desk.shell.flush();
+    fs::write(config.join("settings.json"), "{\"excl").unwrap();
+    desk.open("a.txt");
+    desk.ui.set_panel(HISTORY);
+    desk.shell.panel_changed();
+    let unread = |note: SharedString| note.contains("設定檔無法讀取");
+    desk.until(|desk| unread(desk.ui.get_versions_note()));
+    desk.ui.set_privacy(true);
+    desk.until(|desk| unread(desk.ui.get_read_error()));
+    // The next change writes what this window knows, and keeps what was there.
+    desk.shell.change(|now| now.restore = false);
+    desk.until(|desk| desk.ui.get_versions_note().contains("還沒有舊版"));
+    let store = desk.shell.state.borrow().store.clone().unwrap();
+    let (now, bad) = store.settings();
+    assert!(bad.is_none() && now.history && !now.restore);
+    assert_eq!(now.exclude, ["*.sql"]);
+    let kept = fs::read_to_string(config.join("settings.bad")).unwrap();
+    assert_eq!(kept, "{\"excl");
+}
+
+fn bookmarks_that_come_late_find_their_lines(desk: &Desk) {
+    let kept = |desk: &Desk| desk.shell.state.borrow().session().tabs[0].clone();
+    for save in [false, true] {
+        let name = if save { "b.txt" } else { "a.txt" };
+        let id = desk.open(name);
+        let lines = Command::Insert("\n".repeat(5));
+        desk.shell.submit(Action::Do(lines));
+        desk.until(|desk| desk.dirty(id));
+        if save {
+            desk.shell.save();
+            desk.until(|desk| !desk.ui.get_saving() && !desk.dirty(id));
+        }
+        let entry = Entry {
+            path: desk.dir.join(name),
+            marks: vec![100],
+            ..Entry::default()
+        };
+        desk.shell.go_back(id, entry);
+        if !save {
+            // This is where it is in the file, should the edit be given up.
+            desk.until(|desk| kept(desk).marks == [100]);
+            desk.shell.save();
+        }
+        desk.until(|desk| !desk.ui.get_saving() && !desk.dirty(id));
+        desk.until(|desk| kept(desk).marks == [105]);
+        desk.shell.close(vec![id], false);
+    }
+}
+
+fn settings_that_take_long_are_still_written(desk: &Desk) {
+    desk.shell.change(|now| now.restore = true);
+    desk.shell.flush();
+    let store = desk.shell.state.borrow().store.clone().unwrap();
+    // Another window is slow with its own change.
+    let busy = fs::File::open(store.config.join("settings.lock")).unwrap();
+    busy.lock().unwrap();
+    desk.shell.change(|now| now.restore = false);
+    assert!(desk.shell.quit());
+    assert!(store.settings().0.restore);
+    let free = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(busy);
+    });
+    assert!(desk.shell.written(Duration::from_secs(10)));
+    assert!(!store.settings().0.restore);
+    free.join().unwrap();
+}
+
+fn a_late_restore_does_not_replace_a_question(desk: &Desk) {
+    let id = desk.open("a.txt");
+    desk.edit(id);
+    desk.shell.close(vec![id], false);
+    assert!(desk.asks("a.txt"));
+    let question = desk.ui.get_question();
+    for gone in [false, true] {
+        let origin = Origin {
+            path: desk.dir.join("a.txt"),
+            version: desk.dir.join("a.txt"),
+            when: "2026-01-01 00:00:00".into(),
+            encoding: None,
+        };
+        *desk.shell.found.lock().unwrap() = Some((origin, gone));
+        desk.shell.original_found();
+        assert_eq!(desk.ui.get_question(), question);
+        assert_eq!(desk.shell.active(), id);
+        assert!(desk.told().contains("沒有還原"), "{}", desk.told());
+    }
+    desk.shell.answer(DISCARD);
+    assert!(desk.shell.find(&desk.dir.join("a.txt")).is_none());
+}
+
 const SAVE: usize = 0;
 const DISCARD: usize = 1;
 
@@ -270,7 +439,7 @@ const DISCARD: usize = 1;
 fn windows() {
     let (tx, events) = mpsc::channel();
     slint::platform::set_platform(Box::new(Screen(tx))).unwrap();
-    let scenes: [(&str, Scene); 34] = [
+    let scenes: [(&str, Scene); 40] = [
         ("messages stay", messages_stay_until_the_reader_goes_on),
         ("undo", undoing_everything_is_no_unsaved_change),
         ("quit", quitting_asks_about_what_was_typed_meanwhile),
@@ -317,6 +486,12 @@ fn windows() {
         ("early", settings_wait_until_the_saved_ones_are_there),
         ("other file", versions_of_another_file_are_out_of_reach),
         ("other window", settings_show_what_the_other_window_changed),
+        ("unread", bookmarks_of_a_file_that_cannot_be_read_are_listed),
+        ("no versions", the_side_bar_tells_why_there_are_no_versions),
+        ("damaged", damaged_settings_are_told_wherever_they_matter),
+        ("late", bookmarks_that_come_late_find_their_lines),
+        ("slow", settings_that_take_long_are_still_written),
+        ("one question", a_late_restore_does_not_replace_a_question),
     ];
     let mut failed = Vec::new();
     for (name, scene) in scenes {
@@ -1074,6 +1249,16 @@ fn two_windows_do_not_undo_each_others_settings(desk: &Desk) {
     second.until(|desk| !desk.ui.get_saving() && !desk.dirty(id));
     let versions = store.history().versions(&desk.dir.join("a.one")).unwrap();
     assert!(versions.is_empty());
+    // Once the other one keeps them again, so does this one.
+    let id = second.open("a.two");
+    assert_eq!(second.shell.exclude("*.five"), "");
+    desk.shell.include(1);
+    desk.shell.flush();
+    second.edit(id);
+    second.shell.save();
+    second.until(|desk| !desk.ui.get_saving() && !desk.dirty(id));
+    let versions = store.history().versions(&desk.dir.join("a.two")).unwrap();
+    assert_eq!(versions.len(), 1);
     // Nor anything while nobody knows what is kept out.
     fs::write(config.join("settings.json"), "{\"excl").unwrap();
     let id = second.open("b.txt");

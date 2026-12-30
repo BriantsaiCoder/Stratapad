@@ -8,7 +8,9 @@ use crate::{
     shelf::Shelf,
     show_mode, show_page,
     ui::{self, Pad},
-    viewer::{BUSY, Before, CHANGED, CHANGED_UNSAVED, Document, Frame, GONE, Spot, append, unrun},
+    viewer::{
+        BUSY, Before, CHANGED, CHANGED_UNSAVED, Document, Frame, GONE, LISTED, Spot, append, unrun,
+    },
 };
 use slint::{ModelRc, SharedString, VecModel};
 use std::{
@@ -413,18 +415,23 @@ fn post(slot: &mut Option<Delivery>, mut next: Delivery) -> bool {
     true
 }
 
-/// Show the bookmarks of the document in the side bar.
+/// Show the bookmarks of the document in the side bar, with the start of their
+/// lines if that could be read.
 fn show_marks(
     window: &slint::Weak<Pad>,
     requests: &Arc<Mutex<Request>>,
-    rows: Vec<(u64, String)>,
-    count: usize,
+    marks: &BTreeSet<u64>,
+    text: Option<Vec<(u64, String)>>,
 ) -> bool {
-    let note = if count > rows.len() {
-        format!("共 {count} 個書籤，只列出前 {} 個。", rows.len())
-    } else {
-        String::new()
-    };
+    let mut note = String::new();
+    if marks.len() > LISTED {
+        note = format!("共 {} 個書籤，只列出前 {LISTED} 個。", marks.len());
+    }
+    if text.is_none() && !marks.is_empty() {
+        note.push_str("檔案讀取後才會顯示行內容。");
+    }
+    let bare = || marks.iter().take(LISTED).map(|line| (*line, String::new()));
+    let rows = text.unwrap_or_else(|| bare().collect());
     let latest = requests.clone();
     let show = move |ui: Pad| {
         if latest.lock().expect("request mutex").listing {
@@ -460,6 +467,8 @@ pub fn worker(
     let mut unsaved = false;
     // The list of bookmarks on screen, and what stops reading a new one.
     let mut listed = None;
+    // The version of a text that cannot be read.
+    const UNREAD: (u64, bool) = (u64::MAX, false);
     let mut listing: Option<(Arc<AtomicBool>, u64)> = None;
     let mailbox = Arc::new(Mutex::new(None));
     loop {
@@ -468,16 +477,24 @@ pub fn worker(
             if listed.as_ref() != Some(&now) {
                 match doc.list_marks(cancel) {
                     Ok(Some(rows)) => {
-                        let count = now.0.len();
-                        listed = Some(now);
-                        if !show_marks(&window, &requests, rows, count) {
+                        if !show_marks(&window, &requests, &now.0, Some(rows)) {
                             break;
                         }
+                        listed = Some(now);
                     }
                     // The next input is waiting already.
                     Ok(None) => {}
                     // The page reports what is wrong with the file.
-                    Err(e) => tracing::warn!("cannot list the bookmarks: {e}"),
+                    Err(e) => {
+                        tracing::warn!("cannot list the bookmarks: {e}");
+                        let now = Some((now.0, UNREAD, now.2));
+                        if listed != now {
+                            if !show_marks(&window, &requests, doc.marks(), None) {
+                                break;
+                            }
+                            listed = now;
+                        }
+                    }
                 }
             }
         }
@@ -629,7 +646,15 @@ pub fn worker(
         }
         let error = result.as_ref().err().map(platform::read_error);
         let repeated = latest.repeats(error);
+        let unread = listing.as_ref().filter(|_| document.is_none());
+        let unread = unread.map(|(_, lists)| (latest.marks.clone(), UNREAD, *lists));
         drop(latest);
+        if let Some(now) = unread.filter(|now| listed.as_ref() != Some(now)) {
+            if !show_marks(&window, &requests, &now.0, None) {
+                break;
+            }
+            listed = Some(now);
+        }
         if std::mem::replace(&mut unsaved, req.dirty) != req.dirty || settled {
             let tell = |ui: Pad| ui.invoke_tabs_changed();
             if window.upgrade_in_event_loop(tell).is_err() {

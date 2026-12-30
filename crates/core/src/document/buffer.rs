@@ -494,6 +494,25 @@ impl Buffer {
         Some(caret)
     }
 
+    /// Add bookmarks on lines as they were before the first edit. Return where
+    /// they are in the text that was saved last, and in that of a running save.
+    // ponytail: copies the bookmarks for every undo step. This happens only once,
+    // to what somebody typed while the program was starting.
+    pub fn late_marks(&mut self, mut marks: BTreeSet<u64>) -> [BTreeSet<u64>; 2] {
+        let last = self.undo.len();
+        let depths = [self.saved, self.taken].map(|depth| depth.map(|d| d.min(last)));
+        let mut found = [marks.clone(), marks.clone()];
+        for (step, depth) in self.undo.iter().zip(1..) {
+            step.moves.iter().for_each(|lines| lines.again(&mut marks));
+            for (found, _) in found.iter_mut().zip(depths).filter(|f| f.1 == Some(depth)) {
+                found.clone_from(&marks);
+            }
+        }
+        let known = marks.into_iter().filter(|&line| line <= self.lines);
+        self.marks.extend(known);
+        found
+    }
+
     /// Remove every bookmark, also those that an undo would bring back.
     pub fn clear_marks(&mut self) {
         self.marks.clear();
