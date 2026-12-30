@@ -143,7 +143,8 @@ impl Store {
         lock.lock()?;
         let (saved, error) = self.settings();
         let mut settings = match error {
-            Some(e) if self.settings_stuck() => return Err(e),
+            // Reading them again could work by now, but `before` is still old.
+            Some(e) if self.config.join("settings.json").exists() => return Err(e),
             Some(_) => before,
             None => saved,
         };
