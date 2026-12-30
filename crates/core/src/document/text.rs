@@ -54,16 +54,40 @@ impl Window {
         most: u64,
         cancel: &AtomicBool,
     ) -> io::Result<&[u8]> {
-        let have = self.at + self.data.len() as u64;
-        if at < self.at || at + most.min(8) > have {
+        self.load(source, at, most.min(8), cancel)?;
+        let data = &self.data[(at - self.at) as usize..];
+        Ok(&data[..data.len().min(most.min(BLOCK as u64) as usize)])
+    }
+
+    /// All of `size` bytes, which are at most a block.
+    pub(super) fn exact(
+        &mut self,
+        source: &FileSource,
+        at: u64,
+        size: usize,
+        cancel: &AtomicBool,
+    ) -> io::Result<&[u8]> {
+        self.load(source, at, size as u64, cancel)?;
+        Ok(&self.data[(at - self.at) as usize..][..size])
+    }
+
+    /// Have at least `need` bytes from `at` on.
+    fn load(
+        &mut self,
+        source: &FileSource,
+        at: u64,
+        need: u64,
+        cancel: &AtomicBool,
+    ) -> io::Result<()> {
+        if at < self.at || at + need > self.at + self.data.len() as u64 {
             let size = (source.bytes - at).min(BLOCK as u64) as usize;
             self.data.resize(size, 0);
+            // It holds nothing if this fails.
             self.at = u64::MAX;
             source.read_block(at, &mut self.data, cancel)?;
             self.at = at;
         }
-        let data = &self.data[(at - self.at) as usize..];
-        Ok(&data[..data.len().min(most.min(BLOCK as u64) as usize)])
+        Ok(())
     }
 }
 

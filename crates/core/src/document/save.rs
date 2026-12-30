@@ -1,6 +1,7 @@
 //! Write an edited document next to its file and swap both at the end.
 use super::{
     buffer::{Piece, endings, read},
+    text::Window,
     *,
 };
 use crate::file_source::{draft, examine, replace, settle};
@@ -275,7 +276,7 @@ impl Snapshot {
                 _ => &[0xef, 0xbb, 0xbf],
             })?;
         }
-        let mut block = vec![0; BLOCK];
+        let mut window = Window::default();
         let mut line = 1;
         let mut cr = false;
         let mut seam: Option<Seam> = None;
@@ -293,17 +294,16 @@ impl Snapshot {
             let (mut at, end) = (piece.start, piece.start + piece.len);
             if !piece.added && from == to {
                 while at < end {
-                    let n = (end - at).min(BLOCK as u64) as usize;
-                    self.source.read_block(at, &mut block[..n], cancel)?;
-                    meet(&mut seam, &block[..n])?;
-                    at += n as u64;
+                    let data = window.read(&self.source, at, end - at, cancel)?;
+                    meet(&mut seam, data)?;
+                    at += data.len() as u64;
                 }
                 line += piece.breaks - u64::from(cr && piece.lf);
                 cr = piece.cr;
                 if let Some(open) = &mut seam {
                     open.part(to);
                 } else {
-                    let cut = self.cut(piece, &mut block, cancel)?;
+                    let cut = self.cut(piece, &mut window, cancel)?;
                     seam = (!cut.is_empty()).then(|| Seam::new(to, cut, line));
                 }
                 continue;
@@ -316,8 +316,7 @@ impl Snapshot {
                 let data = if piece.added {
                     &self.added.as_bytes()[at as usize..at as usize + n]
                 } else {
-                    self.source.read_block(at, &mut block[..n], cancel)?;
-                    &block[..n]
+                    window.exact(&self.source, at, n, cancel)?
                 };
                 let data = if at + (n as u64) < end {
                     &data[..page::complete(from, data).max(1)]
@@ -349,7 +348,7 @@ impl Snapshot {
     }
 
     /// The bytes of a character that the end of an unchanged piece cuts off.
-    fn cut(&self, piece: &Piece, block: &mut [u8], cancel: &AtomicBool) -> io::Result<Vec<u8>> {
+    fn cut(&self, piece: &Piece, window: &mut Window, cancel: &AtomicBool) -> io::Result<Vec<u8>> {
         let end = piece.start + piece.len;
         let mut at = if [UTF_8, encoding_rs::UTF_16LE, encoding_rs::UTF_16BE].contains(&self.base) {
             // A few whole units hold every unfinished character.
@@ -360,9 +359,8 @@ impl Snapshot {
             let mut to = end;
             loop {
                 let n = (to - piece.start).min(SAMPLE as u64) as usize;
-                self.source
-                    .read_block(to - n as u64, &mut block[..n], cancel)?;
-                if let Some(i) = block[..n].iter().rposition(|b| *b < b'0') {
+                let data = window.exact(&self.source, to - n as u64, n, cancel)?;
+                if let Some(i) = data.iter().rposition(|b| *b < b'0') {
                     break to - (n - 1 - i) as u64;
                 }
                 to -= n as u64;
@@ -373,10 +371,10 @@ impl Snapshot {
         };
         while at < end {
             let n = (end - at).min(SAMPLE as u64) as usize;
-            self.source.read_block(at, &mut block[..n], cancel)?;
-            let whole = page::complete(self.base, &block[..n]);
+            let data = window.exact(&self.source, at, n, cancel)?;
+            let whole = page::complete(self.base, data);
             if at + n as u64 == end {
-                return Ok(block[whole..n].to_vec());
+                return Ok(data[whole..].to_vec());
             }
             at += whole.max(1) as u64;
         }
