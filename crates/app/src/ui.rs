@@ -108,8 +108,8 @@ slint::slint! {
         height: 30px;
         width: max(30px, face.preferred-width + 14px);
         border-radius: 4px;
-        border-width: keys.has-focus ? 2px : root.on ? 1px : 0px;
-        border-color: keys.has-focus ? Palette.foreground : #1a9c8f;
+        border-width: keys.has-focus ? 2px : 1px;
+        border-color: keys.has-focus ? Palette.foreground : root.on ? #1a9c8f : Palette.border;
         background: root.on ? #1a9c8f50 : area.has-hover && root.enabled ? #78899740 : transparent;
         accessible-role: button;
         accessible-label: root.name;
@@ -253,6 +253,7 @@ slint::slint! {
             query.focus();
             query.select-all();
         }
+        public function focus-list() { results.focus(); }
         public function close-find() {
             root.finding = false;
             root.listing = false;

@@ -121,6 +121,16 @@ fn wanted_lines_come_whole_and_with_their_number() {
         });
         read.unwrap();
         assert!(found == [(2, "two".into()), (4, long.clone()), (6, "last".into())]);
+        // The same as a file, which is there as a whole or not at all.
+        let out = path.with_extension("found");
+        std::fs::write(&out, "before").unwrap();
+        let stop = AtomicBool::new(true);
+        assert!(snapshot.export(&out, "\n", spots, &stop).is_err());
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "before");
+        assert_eq!(snapshot.export(&out, "\r\n", spots, &never).unwrap(), 3);
+        let expected = format!("2\ttwo\r\n4\t{long}\r\n6\tlast\r\n");
+        assert!(std::fs::read_to_string(&out).unwrap() == expected);
+        std::fs::remove_file(out).unwrap();
     });
 }
 

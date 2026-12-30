@@ -16,6 +16,9 @@ const WIDTH: usize = 400;
 /// A longer selection is hardly what somebody wants to look for.
 const SHORT: u64 = 1000;
 
+/// Which list, and the first and last row of it.
+type Listing = (u64, usize, usize);
+
 /// What the reader looks for.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Find {
@@ -123,7 +126,8 @@ pub struct Finder {
     pub(super) list: Option<List>,
     /// Counts how often the list became another one.
     version: u64,
-    listed: Option<((u64, usize, usize), Arc<Vec<Line>>)>,
+    /// The lines read last, and for which list and rows.
+    listed: Option<(Listing, Arc<Vec<Line>>)>,
 }
 
 impl Drop for Finder {
@@ -585,10 +589,13 @@ impl Document {
     pub(super) fn go_match(&mut self, row: usize) {
         let hit = {
             let hits = self.finder.hits.lock().expect("matches");
-            let first = (row < hits.rows())
-                .then(|| hits.row(row))
-                .unwrap_or_default();
-            first.first().and_then(|first| hits.after(first.start))
+            if row < hits.rows() {
+                hits.row(row)
+                    .first()
+                    .and_then(|first| hits.after(first.start))
+            } else {
+                None
+            }
         };
         if let Some(hit) = hit {
             self.finder.going = None;
@@ -992,3 +999,6 @@ fn line_of(buffer: &Buffer, spots: &[Range<u64>]) -> io::Result<Line> {
         spots: part.columns(&places).into_iter().map(shift).collect(),
     })
 }
+
+#[cfg(test)]
+mod tests;

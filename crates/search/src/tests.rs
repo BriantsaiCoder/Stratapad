@@ -3,7 +3,7 @@ use proptest::prelude::*;
 use std::path::Path;
 use stratapad_core::{Buffer, Edit, FileSource, Viewport};
 
-const NEVER: AtomicBool = AtomicBool::new(false);
+static NEVER: AtomicBool = AtomicBool::new(false);
 
 fn open(text: &[u8], label: &str, check: impl FnOnce(&mut Buffer)) {
     use std::sync::atomic::AtomicU32;
@@ -81,8 +81,11 @@ fn options_decide_what_matches() {
             },
         )
     };
-    assert_eq!(same("中中中 中中，中中_ é中中 中中\u{301}"), [10..16]);
-    assert_eq!(find("a-a-a -a", "a-a", word), [0..3]);
+    assert_eq!(
+        same("中中中 中中，中中_ é中中 中中\u{301}"),
+        std::slice::from_ref(&(10..16))
+    );
+    assert_eq!(find("a-a-a -a", "a-a", word), std::slice::from_ref(&(0..3)));
     // A lone CR ends a line as well.
     let regex = Options { regex: true, ..any };
     assert_eq!(starts("^err$", regex), [30, 34]);
@@ -155,7 +158,8 @@ fn an_edit_moves_the_matches_that_it_does_not_touch() {
         assert_eq!(all(&found), [0..2, 9..11, 12..14]);
         assert_eq!((found.total(), found.rows()), (3, 2));
         found.shift(&(9..13), 0);
-        assert_eq!((all(&found), found.rows()), (vec![0..2], 1));
+        assert_eq!(all(&found), std::slice::from_ref(&(0..2)));
+        assert_eq!(found.rows(), 1);
         assert_eq!(found.last().unwrap().start, 0);
         found.shift(&(0..20), 1);
         assert_eq!((found.total(), found.rows(), found.last()), (0, 0, None));
