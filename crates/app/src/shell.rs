@@ -7,7 +7,7 @@ use crate::{
     shelf::{Shelf, UNSET},
     show_page,
     ui::{self, Pad},
-    viewer::{BUSY, CHANGED, Spot},
+    viewer::{BUSY, Spot},
     worker::{
         BACKLOG, ENDED, FOLLOW_LATER, FOLLOW_UNSAVED, Origin, Request, SETTLED, say, stop_reads,
         unsay, worker,
@@ -402,12 +402,19 @@ impl Shell {
 
     pub fn open(&self, path: PathBuf) {
         let path = std::path::absolute(&path).unwrap_or(path);
+        let front = self.active();
+        let again = self.find(&path) == Some(front) && !self.busy(front);
         self.open_entry(Entry {
             path,
             top: 1,
             caret: (1, 0),
             ..Entry::default()
         });
+        // What could not be read before may be there now. A text that another
+        // program wrote over stays, because it may exist nowhere else.
+        if again && self.with(front, |tab| tab.request().told.is_some()) == Some(true) {
+            self.reload(String::new());
+        }
     }
 
     fn open_entry(&self, entry: Entry) {
@@ -419,19 +426,8 @@ impl Shell {
             self.add(request)
         });
         Session::opened(&mut self.state.borrow_mut().recent, &path);
-        let again = id == self.active() && !self.busy(id) && self.outdated(id);
         self.select(id);
         self.refresh();
-        if again {
-            self.reload(String::new());
-        }
-    }
-
-    /// Whether the tab in front shows less than the file has to offer.
-    fn outdated(&self, id: i32) -> bool {
-        let failed = self.with(id, |tab| tab.request().told.is_some());
-        let changed = |ui: Pad| ui.get_read_error().contains(CHANGED);
-        failed == Some(true) || self.ui().is_some_and(changed)
     }
 
     fn find(&self, path: &Path) -> Option<i32> {
@@ -1449,7 +1445,10 @@ impl Shell {
     }
 
     fn ask_to_restore(&self, origin: Origin) {
-        self.open(origin.path);
+        match self.find(&origin.path) {
+            Some(id) => self.select(id),
+            None => self.open(origin.path),
+        }
         let id = self.active();
         let step = self.with(id, |tab| {
             let (name, unsaved) = {

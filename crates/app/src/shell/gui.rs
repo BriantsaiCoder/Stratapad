@@ -163,7 +163,7 @@ const DISCARD: usize = 1;
 fn windows() {
     let (tx, events) = mpsc::channel();
     slint::platform::set_platform(Box::new(Screen(tx))).unwrap();
-    let scenes: [(&str, Scene); 28] = [
+    let scenes: [(&str, Scene); 29] = [
         ("messages stay", messages_stay_until_the_reader_goes_on),
         ("undo", undoing_everything_is_no_unsaved_change),
         ("quit", quitting_asks_about_what_was_typed_meanwhile),
@@ -203,6 +203,7 @@ fn windows() {
         ("long", a_long_question_leaves_its_buttons_in_reach),
         ("many", many_messages_make_room_and_scroll),
         ("again", opening_a_file_again_reads_it_again),
+        ("written over", restoring_keeps_a_text_that_was_written_over),
         ("settings", what_goes_wrong_in_the_settings_is_told_there),
     ];
     let mut failed = Vec::new();
@@ -287,26 +288,48 @@ fn opening_a_file_again_reads_it_again(desk: &Desk) {
     desk.until(|desk| desk.told().contains("外部變更"));
     desk.shell.open(path.clone());
     desk.until(|desk| desk.told().is_empty());
-    // Also if the program held on to the former text.
+    // A saved text that was written over exists only here, so it stays.
     let id = desk.shell.active();
     desk.edit(id);
     desk.shell.save();
     desk.until(|desk| desk.dirty(id));
     desk.until(|desk| !desk.dirty(id));
     fs::write(&path, "again\n").unwrap();
-    desk.until(|desk| desk.told().contains("這裡仍是先前的內容"));
+    let former = |desk: &Desk| desk.told().contains("這裡仍是先前的內容");
+    desk.until(former);
     desk.shell.open(path.clone());
-    desk.until(|desk| desk.told().is_empty());
-    // But what was typed is not given up for it, and nobody asks.
+    desk.rest();
+    assert!(former(desk), "{}", desk.told());
+    // What was typed is not given up either, and nobody asks.
     desk.edit(id);
     desk.until(|desk| desk.dirty(id));
-    fs::write(&path, "once more\n").unwrap();
-    std::thread::sleep(Duration::from_millis(2500));
-    desk.shell.submit(Action::Move(0));
-    desk.until(|desk| desk.told().contains("外部變更"));
     desk.shell.open(path);
     desk.rest();
     assert!(desk.dirty(id) && !desk.asks(""));
+}
+
+fn restoring_keeps_a_text_that_was_written_over(desk: &Desk) {
+    let id = desk.open("a.txt");
+    desk.edit(id);
+    desk.shell.save();
+    desk.until(|desk| !desk.ui.get_saving() && !desk.dirty(id));
+    let path = desk.dir.join("a.txt");
+    let saved = fs::read_to_string(&path).unwrap();
+    fs::write(&path, "from outside\n").unwrap();
+    desk.until(|desk| desk.told().contains("這裡仍是先前的內容"));
+    desk.ui.set_panel(HISTORY);
+    desk.shell.panel_changed();
+    desk.until(|desk| desk.ui.get_versions().row_count() == 1);
+    desk.shell.restore_version(0);
+    desk.until(|desk| desk.asks("還原為"));
+    desk.shell.answer(0);
+    desk.until(|desk| desk.told().contains("已還原"));
+    let folders = fs::read_dir(desk.dir.join("data/history")).unwrap();
+    let files = folders.flat_map(|dir| fs::read_dir(dir.unwrap().path()).unwrap());
+    let texts = files.map(|file| fs::read_to_string(file.unwrap().path()).unwrap());
+    let kept: Vec<_> = texts.collect();
+    assert!(kept.contains(&saved), "{kept:?}");
+    assert!(kept.contains(&"from outside\n".into()), "{kept:?}");
 }
 
 fn undoing_everything_is_no_unsaved_change(desk: &Desk) {
