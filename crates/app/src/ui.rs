@@ -759,6 +759,8 @@ slint::slint! {
                         Text { text: "資料與隱私"; font-size: 20px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
                         Button { text: "完成"; primary: true; clicked => { root.privacy = false; } }
                     }
+                    // The page covers the strip that has it, too.
+                    if root.read-error != "": Text { wrap: word-wrap; font-weight: 600; text: root.read-error; }
                     ScrollView {
                         vertical-stretch: 1;
                         VerticalLayout {

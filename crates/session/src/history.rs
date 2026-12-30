@@ -3,7 +3,7 @@ use crate::fold;
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
-    io::{Read, Write},
+    io::{Read, Seek, Write},
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -18,6 +18,8 @@ const ORIGIN: &str = "origin.json";
 /// How long to rely on where a link led.
 const LEADS: Duration = Duration::from_secs(60);
 const DRAFT: &str = ".draft-";
+/// In milliseconds.
+const DAY: u64 = 86_400_000;
 
 /// Names and folders that usually hold secrets.
 const SECRET: [&str; 20] = [
@@ -217,6 +219,12 @@ impl History {
         if meta.len() > FILE_LIMIT {
             return Ok(Kept::TooLarge);
         }
+        // Look before any of it is written, because nobody may be there to
+        // remove a copy that was cut short.
+        if secret(&mut file)? {
+            return Ok(Kept::Excluded);
+        }
+        file.rewind()?;
         let mut draft = self.draft(&whole)?;
         // It may be growing.
         io::copy(&mut (&mut file).take(FILE_LIMIT + 1), &mut draft)?;
@@ -240,6 +248,11 @@ impl History {
         }
         if text.bytes() > FILE_LIMIT {
             return Ok(Kept::TooLarge);
+        }
+        let mut keys = Keys::default();
+        text.copy(&mut keys)?;
+        if keys.found {
+            return Ok(Kept::Excluded);
         }
         let mut draft = self.draft(&whole)?;
         text.copy(&mut draft)?;
@@ -301,6 +314,9 @@ impl History {
         for dir in folders.flatten().map(|entry| entry.path()) {
             drop_drafts(&dir, now);
             let versions = list(&dir).unwrap_or_default();
+            if versions.is_empty() {
+                drop_folder(&dir, now);
+            }
             for (n, version) in versions.into_iter().enumerate() {
                 if n >= VERSIONS || version.kept < oldest {
                     remove(&version.file);
@@ -334,7 +350,7 @@ fn publish(mut draft: tempfile::NamedTempFile, encoding: Option<&str>) -> io::Re
     if draft.as_file().metadata()?.len() > FILE_LIMIT {
         return Ok(Kept::TooLarge);
     }
-    if secret(fs::File::open(draft.path())?)? {
+    if secret(&mut fs::File::open(draft.path())?)? {
         return Ok(Kept::Excluded);
     }
     let known = |label| FileSource::open_as(draft.path(), label).is_ok_and(|text| !text.binary());
@@ -342,7 +358,10 @@ fn publish(mut draft: tempfile::NamedTempFile, encoding: Option<&str>) -> io::Re
         return Ok(Kept::Binary);
     }
     draft.as_file().sync_all()?;
-    let mut name = millis(SystemTime::now());
+    // The newest version has the highest number, even if the clock was ahead.
+    let dir = draft.path().parent().unwrap_or(Path::new(""));
+    let newest = list(dir)?.first().map_or(0, |version| version.kept);
+    let mut name = millis(SystemTime::now()).max(newest.saturating_add(1));
     loop {
         let path = draft.path().with_file_name(name.to_string());
         match draft.persist_noclobber(&path) {
@@ -354,25 +373,34 @@ fn publish(mut draft: tempfile::NamedTempFile, encoding: Option<&str>) -> io::Re
     }
 }
 
-/// Whether a private key is anywhere in the text.
-fn secret(mut file: impl Read) -> io::Result<bool> {
-    let mut block = vec![0; 64 << 10];
-    let mut text: Vec<u8> = Vec::new();
-    loop {
-        let size = file.read(&mut block)?;
-        if size == 0 {
-            return Ok(false);
-        }
+/// Looks for a private key in the text that is written to it.
+#[derive(Default)]
+struct Keys {
+    text: Vec<u8>,
+    found: bool,
+}
+
+impl Write for Keys {
+    fn write(&mut self, block: &[u8]) -> io::Result<usize> {
         // Without its zero bytes, UTF-16 reads like ASCII here.
-        text.extend(block[..size].iter().filter(|byte| **byte != 0));
-        for key in KEYS {
-            if text.windows(key.len()).any(|part| part == key) {
-                return Ok(true);
-            }
-        }
+        self.text.extend(block.iter().filter(|byte| **byte != 0));
+        let has = |key: &&[u8]| self.text.windows(key.len()).any(|part| part == *key);
+        self.found |= KEYS.iter().any(has);
         // The next block can end what this one begins.
-        text.drain(..text.len().saturating_sub(KEYS[1].len()));
+        let rest = self.text.len().saturating_sub(KEYS[1].len());
+        self.text.drain(..rest);
+        Ok(block.len())
     }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Whether a private key is anywhere in as much of the file as can be kept.
+fn secret(file: &mut fs::File) -> io::Result<bool> {
+    let mut keys = Keys::default();
+    io::copy(&mut file.take(FILE_LIMIT + 1), &mut keys)?;
+    Ok(keys.found)
 }
 
 fn list(dir: &Path) -> io::Result<Vec<Version>> {
@@ -395,9 +423,19 @@ fn list(dir: &Path) -> io::Result<Vec<Version>> {
     Ok(versions)
 }
 
+/// Remove a folder without any version, unless it is new.
+fn drop_folder(dir: &Path, now: SystemTime) {
+    let origin = dir.join(ORIGIN);
+    let since = fs::metadata(&origin).and_then(|meta| meta.modified());
+    let old = |since: SystemTime| millis(now).saturating_sub(millis(since)) > DAY;
+    if since.is_ok_and(old) && fs::read_dir(dir).is_ok_and(|all| all.count() == 1) {
+        let _ = fs::remove_file(origin);
+        let _ = fs::remove_dir(dir);
+    }
+}
+
 /// Remove what an interrupted copy left behind.
 fn drop_drafts(dir: &Path, now: SystemTime) {
-    let day = 86_400_000;
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
@@ -405,7 +443,7 @@ fn drop_drafts(dir: &Path, now: SystemTime) {
             let (started, _) = rest.split_once('-')?;
             started.parse::<u64>().ok()
         });
-        if started.is_some_and(|started| millis(now).saturating_sub(started) > day) {
+        if started.is_some_and(|started| millis(now).saturating_sub(started) > DAY) {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -490,13 +528,15 @@ mod tests {
                 }
             }
         }
+        // A copy that is cut short could never be taken back.
+        let (dir, _) = history.folder(&whole(&file));
+        assert!(!dir.exists(), "no part of it was ever written");
         fs::write(&file, b"a\0b").unwrap();
         let text = Snapshot::of(&FileSource::open(&file).unwrap());
         assert_eq!(
             history.keep_text(&file, &text, &none, None).unwrap(),
             Kept::Binary
         );
-        let (dir, _) = history.folder(&whole(&file));
         let names = fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name());
         assert_eq!(names.collect::<Vec<_>>(), [ORIGIN], "no part of it is left");
         keep(&history, &file, "PRIVATE KEY is only a word here");
@@ -586,6 +626,33 @@ mod tests {
         let later = SystemTime::now() + Duration::from_secs((DAYS + 1) * 86400);
         history.tidy(later).unwrap();
         assert!(history.versions(&file).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_clock_that_was_ahead_does_not_cost_the_newest_version() {
+        let (_dir, history, file) = history();
+        let first = keep(&history, &file, "0");
+        let ahead = millis(SystemTime::now()) + 86_400_000;
+        for n in 0..VERSIONS as u64 {
+            fs::write(first.with_file_name((ahead + n).to_string()), "ahead").unwrap();
+        }
+        let last = keep(&history, &file, "last");
+        history.tidy(SystemTime::now()).unwrap();
+        assert!(last.exists(), "it was only just kept");
+        assert_eq!(history.versions(&file).unwrap()[0].file, last);
+    }
+
+    #[test]
+    fn nothing_stays_once_the_last_version_is_gone() {
+        let (_dir, history, file) = history();
+        let version = keep(&history, &file, "text");
+        let dir = version.parent().unwrap();
+        fs::remove_file(&version).unwrap();
+        history.tidy(SystemTime::now()).unwrap();
+        assert!(dir.exists(), "a version may be on its way");
+        let later = SystemTime::now() + Duration::from_secs(2 * 86400);
+        history.tidy(later).unwrap();
+        assert!(!dir.exists());
     }
 
     #[test]

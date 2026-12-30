@@ -144,6 +144,17 @@ impl<'a> Desk<'a> {
     }
 }
 
+fn what_goes_wrong_in_the_settings_is_told_there(desk: &Desk) {
+    let window = desk.ui.window();
+    desk.ui.set_privacy(true);
+    desk.rest();
+    let before = window.take_snapshot().unwrap();
+    desk.shell.tell("無法開啟資料夾。");
+    desk.rest();
+    let after = window.take_snapshot().unwrap();
+    assert!(before.as_bytes() != after.as_bytes());
+}
+
 const SAVE: usize = 0;
 const DISCARD: usize = 1;
 
@@ -152,7 +163,7 @@ const DISCARD: usize = 1;
 fn windows() {
     let (tx, events) = mpsc::channel();
     slint::platform::set_platform(Box::new(Screen(tx))).unwrap();
-    let scenes: [(&str, Scene); 26] = [
+    let scenes: [(&str, Scene); 28] = [
         ("messages stay", messages_stay_until_the_reader_goes_on),
         ("undo", undoing_everything_is_no_unsaved_change),
         ("quit", quitting_asks_about_what_was_typed_meanwhile),
@@ -191,6 +202,8 @@ fn windows() {
         ("blocked: stay", staying_does_not_hold_back_a_message),
         ("long", a_long_question_leaves_its_buttons_in_reach),
         ("many", many_messages_make_room_and_scroll),
+        ("again", opening_a_file_again_reads_it_again),
+        ("settings", what_goes_wrong_in_the_settings_is_told_there),
     ];
     let mut failed = Vec::new();
     for (name, scene) in scenes {
@@ -257,6 +270,43 @@ fn messages_stay_until_the_reader_goes_on(desk: &Desk) {
     desk.until(|desk| desk.told().contains("外部變更"));
     desk.shell.tell("seen");
     assert!(desk.shell.quit(), "{}", desk.ui.get_question());
+}
+
+fn opening_a_file_again_reads_it_again(desk: &Desk) {
+    let path = desk.dir.join("later.txt");
+    desk.shell.open(path.clone());
+    desk.until(|desk| !desk.told().is_empty());
+    desk.rest();
+    fs::write(&path, "here now\n").unwrap();
+    desk.shell.open(path.clone());
+    desk.until(|desk| desk.ui.get_ready() && desk.told().is_empty());
+    // What another program wrote is wanted just the same.
+    fs::write(&path, "from outside\n").unwrap();
+    std::thread::sleep(Duration::from_millis(2500));
+    desk.shell.submit(Action::Move(0));
+    desk.until(|desk| desk.told().contains("外部變更"));
+    desk.shell.open(path.clone());
+    desk.until(|desk| desk.told().is_empty());
+    // Also if the program held on to the former text.
+    let id = desk.shell.active();
+    desk.edit(id);
+    desk.shell.save();
+    desk.until(|desk| desk.dirty(id));
+    desk.until(|desk| !desk.dirty(id));
+    fs::write(&path, "again\n").unwrap();
+    desk.until(|desk| desk.told().contains("這裡仍是先前的內容"));
+    desk.shell.open(path.clone());
+    desk.until(|desk| desk.told().is_empty());
+    // But what was typed is not given up for it, and nobody asks.
+    desk.edit(id);
+    desk.until(|desk| desk.dirty(id));
+    fs::write(&path, "once more\n").unwrap();
+    std::thread::sleep(Duration::from_millis(2500));
+    desk.shell.submit(Action::Move(0));
+    desk.until(|desk| desk.told().contains("外部變更"));
+    desk.shell.open(path);
+    desk.rest();
+    assert!(desk.dirty(id) && !desk.asks(""));
 }
 
 fn undoing_everything_is_no_unsaved_change(desk: &Desk) {

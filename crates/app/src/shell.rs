@@ -7,7 +7,7 @@ use crate::{
     shelf::{Shelf, UNSET},
     show_page,
     ui::{self, Pad},
-    viewer::{BUSY, Spot},
+    viewer::{BUSY, CHANGED, Spot},
     worker::{
         BACKLOG, ENDED, FOLLOW_LATER, FOLLOW_UNSAVED, Origin, Request, SETTLED, say, stop_reads,
         unsay, worker,
@@ -419,8 +419,19 @@ impl Shell {
             self.add(request)
         });
         Session::opened(&mut self.state.borrow_mut().recent, &path);
+        let again = id == self.active() && !self.busy(id) && self.outdated(id);
         self.select(id);
         self.refresh();
+        if again {
+            self.reload(String::new());
+        }
+    }
+
+    /// Whether the tab in front shows less than the file has to offer.
+    fn outdated(&self, id: i32) -> bool {
+        let failed = self.with(id, |tab| tab.request().told.is_some());
+        let changed = |ui: Pad| ui.get_read_error().contains(CHANGED);
+        failed == Some(true) || self.ui().is_some_and(changed)
     }
 
     fn find(&self, path: &Path) -> Option<i32> {
