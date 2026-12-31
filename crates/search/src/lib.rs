@@ -353,13 +353,14 @@ impl Query {
         found
     }
 
-    /// Whether a match without text can be at a place. There is none where the
-    /// one before ends, so this takes the matches from the start of the line.
-    pub fn empty_at(
+    /// Whether a search finds just this range. It does not if another match
+    /// covers its start, or if it has no text and another one ends there. So
+    /// this takes the matches from the start of the line.
+    pub fn finds(
         &self,
         document: &Snapshot,
         line: u64,
-        at: u64,
+        range: Range<u64>,
         cancel: &AtomicBool,
     ) -> io::Result<bool> {
         let (mut found, mut walk) = (false, self.walk(cancel));
@@ -367,11 +368,11 @@ impl Query {
             let mut over = false;
             let done = walk.scan(chunk, |m| {
                 let start = chunk.offset(m.start);
-                over = start >= at;
-                found = start == at && m.is_empty();
+                over = start >= range.start;
+                found = (start..chunk.offset(m.end)) == range;
                 !over
             });
-            if over || chunk.offset(chunk.range.end.min(chunk.text.len())) > at {
+            if over || chunk.offset(chunk.range.end.min(chunk.text.len())) > range.start {
                 ControlFlow::Break(())
             } else {
                 ControlFlow::Continue(done)
@@ -381,7 +382,7 @@ impl Query {
     }
 
     /// The text for the match at a range, or None if there is no such match.
-    /// `line` is the start of its line. For one without text see `empty_at`.
+    /// `line` is the start of its line. A search can pass it over, see `finds`.
     pub fn expand(
         &self,
         document: &Snapshot,
@@ -425,7 +426,7 @@ impl Query {
         let (mut result, mut cut) = (Ok(None), false);
         document.read_at((line, start), cancel, self.open, |chunk| {
             // The search took the line in parts then, and not this one.
-            cut |= chunk.cut || chunk.long(line);
+            cut |= chunk.cut || chunk.long((line, start));
             let end = chunk.range.end;
             if end <= chunk.text.len() && chunk.offset(end) <= start {
                 return ControlFlow::Continue(end);

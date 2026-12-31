@@ -343,6 +343,20 @@ fn one_match_is_judged_like_all_of_them() {
 }
 
 #[test]
+fn a_part_of_a_match_is_none_that_a_search_finds() {
+    for label in ["utf-8", "big5"] {
+        open(b"x\nabc aaa", label, |buffer| {
+            let finds = |text, range| {
+                let query = query(text, REGEX);
+                query.finds(&buffer.now(), 2, range, &NEVER).unwrap()
+            };
+            assert!(finds(r"\w+", 2..5) && finds("aa", 6..8));
+            assert!(!finds(r"\w+", 3..5) && !finds(r"\w+", 2..4) && !finds("aa", 7..9));
+        });
+    }
+}
+
+#[test]
 fn no_match_without_text_follows_another_at_its_end() {
     for label in ["utf-8", "big5"] {
         open(b"e\nabc\n\nx", label, |buffer| {
@@ -357,7 +371,7 @@ fn no_match_without_text_follows_another_at_its_end() {
                         .unwrap()
                         .is_some()
                 );
-                let there = query.empty_at(&now, line, at, &NEVER).unwrap();
+                let there = query.finds(&now, line, at..at, &NEVER).unwrap();
                 assert_eq!(there, found.contains(&(at..at)), "{at}");
             }
         });
@@ -472,6 +486,21 @@ fn a_part_of_a_match_in_a_long_line_is_not_replaced() {
         let last = hits[2].clone();
         let one = query.expand(&now, last.start, last, &new, &NEVER);
         assert_eq!(one.unwrap().unwrap(), "X");
+    });
+}
+
+#[test]
+fn short_lines_behind_a_long_one_do_not_count_as_part_of_it() {
+    let line = "a".repeat(15 << 20) + "XX\n";
+    let text = line.clone() + &"b\n".repeat(1 << 20);
+    open(text.as_bytes(), "utf-8", |buffer| {
+        let query = query("X+", REGEX);
+        let new = query.template("y").unwrap();
+        let hits = all(&search(&query, buffer));
+        let end = line.len() as u64 - 1;
+        assert_eq!(hits, std::slice::from_ref(&(end - 2..end)));
+        let one = query.expand(&buffer.now(), 0, hits[0].clone(), &new, &NEVER);
+        assert_eq!(one.unwrap().unwrap(), "y");
     });
 }
 

@@ -49,12 +49,14 @@ impl Stamp {
         })
     }
 
-    /// Describe the file, unless it changed or came to this name since then.
+    /// Describe the file, unless it changed or came to this name since then. A
+    /// link counts, too.
     pub fn unless_new(path: &Path, since: SystemTime) -> io::Result<Option<Self>> {
         let stamp = Self::of(path)?;
-        let time = touched(path)?;
+        let times = [touched(path, true)?, touched(path, false)?];
         // A clock that is ahead can have set it to a time to come.
-        let new = (since..=SystemTime::now()).contains(&time);
+        let asked = since..=SystemTime::now();
+        let new = times.iter().any(|time| asked.contains(time));
         Ok((!new).then_some(stamp))
     }
 }
@@ -812,13 +814,32 @@ mod tests {
         });
     }
 
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_file as symlink;
+
+    #[test]
+    #[cfg_attr(windows, ignore = "creating a link needs a special right")]
+    fn a_link_that_just_came_to_this_name_is_new_here() {
+        use std::time::Duration;
+        alone(b"never seen", |path| {
+            let link = path.with_file_name("link");
+            std::thread::sleep(Duration::from_millis(50));
+            let start = SystemTime::now();
+            symlink(path, &link).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(Stamp::unless_new(path, start).unwrap().is_some());
+            assert_eq!(Stamp::unless_new(&link, start).unwrap(), None);
+            // One that was there before leads to a file that the reader meant.
+            let known = Stamp::unless_new(&link, SystemTime::now()).unwrap();
+            assert!(known.is_some());
+        });
+    }
+
     #[test]
     #[cfg_attr(windows, ignore = "creating a link needs a special right")]
     fn a_link_without_its_file_is_not_saved() {
-        #[cfg(unix)]
-        use std::os::unix::fs::symlink;
-        #[cfg(windows)]
-        use std::os::windows::fs::symlink_file as symlink;
         alone(b"one", |path| {
             let link = path.with_file_name("link");
             symlink(path, &link).unwrap();

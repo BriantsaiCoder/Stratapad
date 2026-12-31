@@ -82,6 +82,8 @@ struct Job {
     thread: JoinHandle<io::Result<()>>,
     cancel: Arc<AtomicBool>,
     done: Arc<AtomicU64>,
+    /// How much of that the reader knows.
+    shown: u64,
     size: u64,
     /// The matches of a text that changed. Until all are there, the former
     /// ones stay.
@@ -104,7 +106,15 @@ struct Task {
     work: Work,
     cancel: Arc<AtomicBool>,
     progress: Arc<AtomicU64>,
+    /// How much of that the reader knows.
+    shown: u64,
     size: u64,
+}
+
+/// Whether there is more of it now than the reader knows.
+fn went_on(done: &AtomicU64, shown: &mut u64) -> bool {
+    let now = done.load(Ordering::Relaxed);
+    std::mem::replace(shown, now) != now
 }
 
 /// How long the text waits for a single match.
@@ -395,6 +405,7 @@ impl Finder {
             thread,
             cancel,
             done,
+            shown: 0,
             size,
             next,
         });
@@ -508,7 +519,7 @@ impl Finder {
             Ok(query
                 .expand(&text, line, range.clone(), &new, cancel)?
                 .is_some()
-                && (!range.is_empty() || query.empty_at(&text, line, range.start, cancel)?))
+                && query.finds(&text, line, range, cancel)?)
         });
         // Only the search of the whole text knows more about a very long line.
         matches!(found, Some(Ok(true) | Err(ReplaceError::LongLine(_))))
@@ -660,7 +671,9 @@ impl Document {
             finder.version += 1;
             new = true;
         }
-        new |= finder.job.is_some();
+        if let Some(job) = &mut finder.job {
+            new |= went_on(&job.done, &mut job.shown);
+        }
         if let Some(seek) = finder.seek.take_if(|seek| seek.thread.is_finished()) {
             new = true;
             match ended(seek.thread) {
@@ -873,11 +886,11 @@ impl Document {
         };
         let line = buffer.offset(buffer.line(range.start)?)?;
         let (text, at, sure) = (buffer.now(), range.start, self.on_match());
-        let fresh = sure && !self.finder.stale;
+        // After an edit, one without text can have moved to the end of another.
+        let known = sure && !(self.finder.stale && range.is_empty());
         let found = within(self.finder.room, move |cancel| {
-            let doubt = range.is_empty() && !fresh;
-            let found = query.expand(&text, line, range, &new, cancel)?;
-            let there = !doubt || found.is_some() && query.empty_at(&text, line, at, cancel)?;
+            let found = query.expand(&text, line, range.clone(), &new, cancel)?;
+            let there = known || found.is_some() && query.finds(&text, line, range, cancel)?;
             Ok(found.filter(|_| there))
         });
         match found.unwrap_or(Err(ReplaceError::LongLine(at))) {
@@ -971,6 +984,7 @@ impl Document {
             work: Work::Export(thread, path, note),
             cancel,
             progress,
+            shown: 0,
             size: 1,
         });
     }
@@ -989,9 +1003,10 @@ impl Document {
     }
 
     fn finish_task(&mut self, wait: bool) -> bool {
-        let Some(task) = &self.finder.task else {
+        let Some(task) = &mut self.finder.task else {
             return false;
         };
+        let new = went_on(&task.progress, &mut task.shown);
         let cancelled = task.cancel.load(Ordering::Relaxed);
         let finished = wait
             || match &task.work {
@@ -1010,7 +1025,7 @@ impl Document {
                 }
             }
         }
-        true
+        new || finished
     }
 
     fn exported(
@@ -1286,6 +1301,7 @@ impl Finder {
             work: Work::Replace(thread),
             cancel,
             progress,
+            shown: 0,
             size,
         });
     }

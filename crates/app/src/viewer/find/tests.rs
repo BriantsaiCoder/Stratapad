@@ -1135,3 +1135,38 @@ fn the_same_text_for_a_match_is_no_edit() {
     assert_eq!(desk.text(), "ab ab");
     assert!(!desk.doc.dirty());
 }
+
+#[test]
+fn a_part_of_a_match_is_not_replaced() {
+    let mut desk = Desk::new("abc d");
+    desk.look(r"\w+", regex());
+    assert!(desk.doc.select(1..3));
+    desk.run(Command::ReplaceNext(desk.swap("x"), ROWS));
+    assert_eq!(
+        (desk.text().as_str(), desk.doc.caret.range()),
+        ("abc d", 4..5)
+    );
+    assert!(desk.doc.select(0..3));
+    desk.run(Command::ReplaceNext(desk.swap("x"), ROWS));
+    assert_eq!(desk.text(), "x d");
+    // Now this one belongs to a longer one.
+    let mut desk = Desk::new("a b");
+    desk.look(r"\w+", regex());
+    assert!(desk.doc.select(1..2));
+    desk.doc
+        .run(vec![Command::Insert("c".into())], false)
+        .unwrap();
+    desk.doc.go_match(1, desk.doc.finder.version);
+    assert_eq!(desk.doc.caret.range(), 2..2);
+}
+
+#[test]
+fn a_search_without_news_shows_no_other_page() {
+    let mut desk = Desk::new("01".repeat(10_000));
+    desk.settle();
+    let slow = find("[01]*1[01]{5000}[23]", regex());
+    desk.doc.look_for(&slow, None, false);
+    let busy = |desk: &Desk| desk.doc.finder.job.is_some();
+    assert!(desk.doc.step_search() && busy(&desk));
+    assert!(!desk.doc.step_search() && busy(&desk));
+}

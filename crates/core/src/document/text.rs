@@ -56,14 +56,16 @@ impl Chunk<'_> {
         self.map.is_some()
     }
 
-    /// Whether the line that starts at `line` can come in several parts when
-    /// all of the text is read. For `Snapshot::read_at`.
-    pub fn long(&self, line: u64) -> bool {
-        let size = self.text.len();
+    /// Whether the line that holds `at` can come in several parts when all of
+    /// the text is read. `Snapshot::read_at` was called with the same places.
+    pub fn long(&self, (line, at): (u64, u64)) -> bool {
+        let at = self.find(at);
+        let rest = self.text.get(at..).unwrap_or_default();
+        let end = memchr::memchr2(CR, LF, rest).map_or(self.text.len(), |end| at + end);
         if self.decoded() {
-            memchr::memchr2(CR, LF, self.text).unwrap_or(size) >= LONG[1]
+            end >= LONG[1]
         } else {
-            self.offset(size) - line >= LONG[0] as u64
+            self.offset(end) - line >= LONG[0] as u64
         }
     }
 
