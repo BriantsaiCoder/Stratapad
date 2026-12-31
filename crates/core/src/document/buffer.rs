@@ -10,7 +10,7 @@ pub(super) mod marks;
 /// Horizontal step between known positions of a row longer than `SAMPLE`.
 const CELL: u64 = 16 * 1024;
 /// Longest piece of typed text, because an edit scans the pieces it touches.
-const TYPED: usize = 1 << 20;
+pub(super) const TYPED: usize = 1 << 20;
 const CR: u16 = 13;
 const LF: u16 = 10;
 

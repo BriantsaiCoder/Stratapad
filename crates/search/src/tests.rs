@@ -345,7 +345,7 @@ fn no_match_without_text_follows_another_at_its_end() {
             for (line, at) in [(0, 1), (2, 5), (6, 6), (7, 8)] {
                 let now = buffer.now();
                 assert!(query.expand(&now, line, at..at, &new).unwrap().is_some());
-                let there = query.empty_at(&now, line, at).unwrap();
+                let there = query.empty_at(&now, line, at, &NEVER).unwrap();
                 assert_eq!(there, found.contains(&(at..at)), "{at}");
             }
         });

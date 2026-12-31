@@ -1,6 +1,6 @@
 //! The text of a snapshot in UTF-8, for a search through all of it.
 use super::{
-    buffer::{Piece, Slice, decode, endings, marks::Move},
+    buffer::{Piece, Slice, TYPED, decode, endings, marks::Move},
     *,
 };
 use crate::file_source::draft;
@@ -428,7 +428,7 @@ impl Snapshot {
 
     /// Prepare to replace many ranges at once. They are in order, do not
     /// overlap and touch no line ending. `text` holds what comes instead, all
-    /// in one, without line endings.
+    /// in one, without line endings. Only the text of a `Buffer` knows its lines.
     pub fn replace(
         &self,
         spots: &[Spot],
@@ -447,18 +447,20 @@ impl Snapshot {
             lines: 0,
             moves: Vec::new(),
         };
-        let (mut start, size) = (self.added.len() as u64, self.bytes());
+        let (mut at, added, size) = (0, self.added.len(), self.bytes());
         for spot in spots {
             plan.go(spot.start, true, cancel)?;
             plan.go(spot.start + u64::from(spot.len), false, cancel)?;
-            if spot.text > 0 {
+            let end = at + spot.text as usize;
+            while at < end {
+                let to = text.floor_char_boundary((at + TYPED).min(end));
                 plan.push(Piece {
                     added: true,
-                    start,
-                    len: spot.text.into(),
+                    start: (added + at) as u64,
+                    len: (to - at) as u64,
                     ..Piece::default()
                 });
-                start += u64::from(spot.text);
+                at = to;
             }
             // The first half was to find them.
             progress.store((size + spot.start) / 2, Ordering::Relaxed);
@@ -561,21 +563,19 @@ impl Snapshot {
 impl Snapshot {
     /// Write the lines that hold the given positions to a new file, each behind
     /// its number. Return how many there are. A file of that name stays as it
-    /// is until all of them are written, or for good unless it may be replaced.
+    /// is until all of them are written, or for good unless it is the `old` one.
     /// The new one has its rights. Of a link only the name is taken, because the
     /// file that it leads to can be open here.
     pub fn export(
         &self,
         path: &Path,
-        replace: bool,
+        old: Option<&Stamp>,
         ending: &str,
         spots: impl IntoIterator<Item = u64>,
         cancel: &AtomicBool,
     ) -> io::Result<u64> {
         let folder = path.parent().filter(|p| !p.as_os_str().is_empty());
-        let old = replace.then_some(path);
-        let known = old.map(Stamp::of).transpose()?;
-        let mut file = draft(folder.unwrap_or(Path::new(".")), old)?;
+        let mut file = draft(folder.unwrap_or(Path::new(".")), old.map(|_| path))?;
         let mut out = io::BufWriter::new(&mut file);
         let mut count = 0;
         self.lines(spots, cancel, |line, text| {
@@ -598,9 +598,9 @@ impl Snapshot {
         if cancel.load(Ordering::Relaxed) {
             return Err(cancelled());
         }
-        if known.is_some() {
+        if old.is_some() {
             // Somebody else's text is not what the reader agreed to replace.
-            if Stamp::of(path).ok() != known {
+            if Stamp::of(path).ok().as_ref() != old {
                 return Err(io::ErrorKind::AlreadyExists.into());
             }
             file.persist(path)?;

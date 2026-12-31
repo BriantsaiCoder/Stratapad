@@ -458,9 +458,10 @@ impl Document {
         Ok(Some(listed))
     }
 
-    /// Nobody waits for the rest of the page any more.
+    /// Nobody waits for the rest of the page any more, or sees the matches.
     pub fn put_away(&mut self) {
         self.partial = false;
+        self.look_for(&None, None, false);
     }
 
     pub fn interval(&self, follow: bool) -> Duration {
@@ -673,7 +674,7 @@ impl Document {
                 Command::ReplaceAll(new) => self.replace_all(&new, follow),
                 Command::GoMatch(row) => self.go_match(row),
                 Command::StopSearch => self.stop_search(),
-                Command::Export { path, replace } => self.export(path, replace),
+                Command::Export { path, old } => self.export(path, old),
                 command => {
                     self.apply(command, follow);
                 }

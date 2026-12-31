@@ -161,6 +161,28 @@ fn replaced_ranges_are_one_step_and_an_empty_line_can_close() {
 }
 
 #[test]
+fn a_long_text_for_one_range_comes_in_pieces() {
+    sample(b"axb", |path| {
+        let mut buffer = open(path, "utf-8");
+        let long = "中".repeat(TYPED);
+        let spot = Spot {
+            start: 1,
+            len: 1,
+            text: long.len() as u32,
+        };
+        let (never, done) = (AtomicBool::new(false), AtomicU64::new(0));
+        let new = buffer
+            .now()
+            .replace(&[spot], long.clone(), &never, &done)
+            .unwrap();
+        // An edit scans the pieces it touches.
+        assert!(new.pieces.iter().all(|p| p.len <= TYPED as u64));
+        buffer.replace(new, 0..0, (1, 0)).unwrap();
+        assert!(all(&buffer) == format!("a{long}b"));
+    });
+}
+
+#[test]
 fn wanted_lines_come_whole_and_with_their_number() {
     let long = "y".repeat(3 * BLOCK);
     let text = format!("one\r\ntwo\rthree\n{long}\n\nlast");
@@ -189,13 +211,19 @@ fn wanted_lines_come_whole_and_with_their_number() {
         let out = path.with_extension("found");
         std::fs::write(&out, "before").unwrap();
         let stop = AtomicBool::new(true);
-        assert!(snapshot.export(&out, true, "\n", spots, &stop).is_err());
+        assert!(
+            snapshot
+                .export(&out, Some(&Stamp::of(&out).unwrap()), "\n", spots, &stop)
+                .is_err()
+        );
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "before");
-        let kept = snapshot.export(&out, false, "\n", spots, &never);
+        let kept = snapshot.export(&out, None, "\n", spots, &never);
         assert_eq!(kept.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "before");
         assert_eq!(
-            snapshot.export(&out, true, "\r\n", spots, &never).unwrap(),
+            snapshot
+                .export(&out, Some(&Stamp::of(&out).unwrap()), "\r\n", spots, &never)
+                .unwrap(),
             3
         );
         let expected = format!("2\ttwo\r\n4\t{long}\r\n6\tlast\r\n");
@@ -215,7 +243,11 @@ fn an_export_can_be_stopped_until_the_end_and_holds_only_text() {
         let last = [0]
             .into_iter()
             .inspect(|_| stop.store(true, Ordering::Relaxed));
-        assert!(snapshot.export(&out, true, "\n", last, &stop).is_err());
+        assert!(
+            snapshot
+                .export(&out, Some(&Stamp::of(&out).unwrap()), "\n", last, &stop)
+                .is_err()
+        );
         assert_eq!(std::fs::read(&out).unwrap(), b"old");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
         let never = AtomicBool::new(false);
@@ -223,11 +255,21 @@ fn an_export_can_be_stopped_until_the_end_and_holds_only_text() {
         let last = [0]
             .into_iter()
             .inspect(|_| std::fs::write(&out, "newer").unwrap());
-        let failed = snapshot.export(&out, true, "\n", last, &never).err();
+        let failed = snapshot
+            .export(&out, Some(&Stamp::of(&out).unwrap()), "\n", last, &never)
+            .err();
         let kind = failed.map(|e| e.kind());
         assert_eq!(kind, Some(std::io::ErrorKind::AlreadyExists));
         assert_eq!(std::fs::read(&out).unwrap(), b"newer");
-        snapshot.export(&out, true, "\n", [0], &never).unwrap();
+        // Nor what came before the export began.
+        let agreed = Stamp::of(&out).unwrap();
+        std::fs::write(&out, "newest").unwrap();
+        let failed = snapshot.export(&out, Some(&agreed), "\n", [0], &never);
+        assert!(failed.is_err());
+        assert_eq!(std::fs::read(&out).unwrap(), b"newest");
+        snapshot
+            .export(&out, Some(&Stamp::of(&out).unwrap()), "\n", [0], &never)
+            .unwrap();
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "1\tab\u{fffd}c\n");
     });
 }
@@ -247,12 +289,16 @@ fn an_export_has_the_rights_of_the_old_file_and_follows_no_link() {
         for mode in [0o640, 0o600] {
             let rights = std::fs::Permissions::from_mode(mode);
             std::fs::set_permissions(&out, rights).unwrap();
-            snapshot.export(&out, true, "\n", [0], &never).unwrap();
+            snapshot
+                .export(&out, Some(&Stamp::of(&out).unwrap()), "\n", [0], &never)
+                .unwrap();
             assert_eq!(std::fs::read(&out).unwrap(), b"1\tone\n");
             assert_eq!(out.metadata().unwrap().permissions().mode() & 0o777, mode);
         }
         std::fs::write(&out, "old").unwrap();
-        snapshot.export(&link, true, "\n", [0], &never).unwrap();
+        snapshot
+            .export(&link, Some(&Stamp::of(&link).unwrap()), "\n", [0], &never)
+            .unwrap();
         assert_eq!(std::fs::read(&out).unwrap(), b"old");
         assert_eq!(std::fs::read(&link).unwrap(), b"1\tone\n");
     });

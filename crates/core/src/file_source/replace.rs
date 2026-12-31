@@ -469,7 +469,15 @@ mod tests {
         let index = source.start_index().unwrap().finish(&source).unwrap();
         let other = Buffer::new(index).unwrap().now();
         drop((snapshot, buffer));
-        other.export(&path, true, "\n", [0], &cancel).unwrap();
+        other
+            .export(
+                &path,
+                Some(&crate::Stamp::of(&path).unwrap()),
+                "\n",
+                [0],
+                &cancel,
+            )
+            .unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"1\txsecret\n");
         assert_eq!(icacls(&path, &[]), private);
     }

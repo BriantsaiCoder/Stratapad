@@ -106,6 +106,8 @@ struct Task {
     size: u64,
 }
 
+/// How long the text waits for a single match.
+const PATIENCE: Duration = Duration::from_secs(1);
 /// How often to look after what runs in the background.
 const SOON: Duration = Duration::from_millis(50);
 
@@ -127,6 +129,25 @@ impl Drop for Running {
     fn drop(&mut self) {
         RUNNING.fetch_sub(1, Ordering::Relaxed);
     }
+}
+
+/// Do something that takes no time except in a very long line. Then it is given
+/// up, because a save has to wait for it, too.
+fn within<T: Send + 'static>(work: impl FnOnce(&AtomicBool) -> T + Send + 'static) -> Option<T> {
+    let running = Running::start()?;
+    let cancel = Arc::<AtomicBool>::default();
+    let (done, result) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn({
+        let cancel = cancel.clone();
+        move || {
+            let result = work(&cancel);
+            drop(running);
+            let _ = done.send(result);
+        }
+    });
+    let result = result.recv_timeout(PATIENCE).ok();
+    cancel.store(true, Ordering::Relaxed);
+    result
 }
 
 #[derive(Default)]
@@ -376,7 +397,7 @@ impl Finder {
         };
         // Typing can have made a nearer one, but not what came in place of one.
         let replaced = forward && self.filled(from);
-        let known = |hit: &Hit| !self.stale || replaced && self.holds(buffer, hit);
+        let known = |hit: &Hit| !self.stale || replaced && self.holds(buffer, from.start, hit);
         if let Some(hit) = found.filter(known) {
             return Some(Some((hit, false)));
         }
@@ -420,23 +441,25 @@ impl Finder {
         None
     }
 
-    /// Whether what was a match before an edit is still one.
-    fn holds(&self, buffer: &Buffer, hit: &Hit) -> bool {
-        let Some(query) = &self.query else {
-            return false;
-        };
-        let line = buffer.line(hit.start).and_then(|line| buffer.offset(line));
-        let (Ok(line), Ok(new)) = (line, query.template("")) else {
+    /// Whether what was a match before an edit is still the next one after `at`.
+    fn holds(&self, buffer: &Buffer, at: u64, hit: &Hit) -> bool {
+        let start = |at| buffer.line(at).and_then(|line| buffer.offset(line));
+        let (Some(query), Ok(here), Ok(line)) = (self.query.clone(), start(at), start(hit.start))
+        else {
             return false;
         };
         let (text, range) = (buffer.now(), span(hit));
-        match query.expand(&text, line, range.clone(), &new) {
-            Ok(Some(_)) if range.is_empty() => {
-                query.empty_at(&text, line, range.start).unwrap_or(false)
+        let found = within(move |cancel| {
+            // Only there the edit can have made another one.
+            if at < range.start && query.starts_at(&text, here, at)? {
+                return Ok(false);
             }
-            // Only the search of the whole text knows more about a very long line.
-            found => matches!(found, Ok(Some(_)) | Err(ReplaceError::LongLine(_))),
-        }
+            let new = query.template("").expect("no group");
+            Ok(query.expand(&text, line, range.clone(), &new)?.is_some()
+                && (!range.is_empty() || query.empty_at(&text, line, range.start, cancel)?))
+        });
+        // Only the search of the whole text knows more about a very long line.
+        matches!(found, Some(Ok(true) | Err(ReplaceError::LongLine(_))))
     }
 
     /// The caret is still behind the text that was put in for this search.
@@ -739,7 +762,7 @@ impl Document {
             Some(Err(why)) => return self.tell(&why),
             Some(Ok(both)) => both,
         };
-        match self.replacement(&query, &new) {
+        match self.replacement(query, new) {
             Ok(Some(new)) => {
                 if !self.apply(Command::Insert(new), follow) {
                     return;
@@ -754,21 +777,27 @@ impl Document {
     }
 
     /// The text for the selection, if that is a match.
-    fn replacement(&self, query: &Query, new: &Template) -> Result<Option<String>, ReplaceError> {
+    fn replacement(
+        &self,
+        query: Arc<Query>,
+        new: Template,
+    ) -> Result<Option<String>, ReplaceError> {
         let range = self.caret.range();
         let index = self.index.as_ref();
         let Some(buffer) = index.filter(|_| !self.finder.filled(&range)) else {
             return Ok(None);
         };
         let line = buffer.offset(buffer.line(range.start)?)?;
-        let (text, at) = (buffer.now(), range.start);
-        let empty = range.is_empty();
-        match query.expand(&text, line, range, new) {
+        let (text, at, sure) = (buffer.now(), range.start, self.on_match());
+        let found = within(move |cancel| {
+            let doubt = range.is_empty() && !sure;
+            let found = query.expand(&text, line, range, &new)?;
+            let there = !doubt || found.is_some() && query.empty_at(&text, line, at, cancel)?;
+            Ok(found.filter(|_| there))
+        });
+        match found.unwrap_or(Err(ReplaceError::LongLine(at))) {
             // It does not have to be one.
-            Err(ReplaceError::LongLine(_)) if !self.on_match() => Ok(None),
-            Ok(Some(new)) if empty && !self.on_match() => {
-                Ok(query.empty_at(&text, line, at)?.then_some(new))
-            }
+            Err(ReplaceError::LongLine(_)) if !sure => Ok(None),
             result => result,
         }
     }
@@ -801,7 +830,7 @@ impl Document {
     }
 
     /// Write the lines with a match to a text file.
-    pub(super) fn export(&mut self, path: PathBuf, replace: bool) {
+    pub(super) fn export(&mut self, path: PathBuf, old: Option<Stamp>) {
         let finder = &mut self.finder;
         if finder.task.is_some() {
             return self.tell(WORKING);
@@ -837,7 +866,7 @@ impl Document {
         let thread = std::thread::spawn({
             let cancel = cancel.clone();
             move || {
-                let result = text.export(&to, replace, platform::newline(), firsts, &cancel);
+                let result = text.export(&to, old.as_ref(), platform::newline(), firsts, &cancel);
                 drop(text);
                 let _ = wake.try_send(());
                 result

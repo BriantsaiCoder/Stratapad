@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
     sync::{Arc, atomic::AtomicBool},
 };
-use stratapad_core::{Buffer, Change, Edit, Eol, Viewport, columns};
+use stratapad_core::{Buffer, Change, Edit, Eol, Stamp, Viewport, columns};
 
 /// The clipboard gets its own copy of the text, so keep it bounded.
 const COPY_LIMIT: u64 = 64 << 20;
@@ -80,11 +80,11 @@ pub enum Command {
     GoMatch(usize),
     /// Stop searching, replacing or exporting.
     StopSearch,
-    /// Write the lines with a match to a file. If there is one already, it is
-    /// replaced only if the reader agreed to that.
+    /// Write the lines with a match to a file. If there is one already, it has
+    /// to be the `old` one that the reader agreed to replace.
     Export {
         path: PathBuf,
-        replace: bool,
+        old: Option<Stamp>,
     },
 }
 

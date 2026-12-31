@@ -307,9 +307,9 @@ fn a_match_beside_the_page_leaves_no_mark() {
 fn the_list_is_exported_with_line_numbers() {
     let mut desk = Desk::new("ab ab\nc\n中ab");
     let path = desk.dir.path().join("out.txt");
-    let export = |path: &Path, replace| Command::Export {
+    let export = |path: &Path, replace: bool| Command::Export {
         path: path.into(),
-        replace,
+        old: replace.then(|| Stamp::of(path).unwrap()),
     };
     assert!(
         desk.run(export(&path, false))
@@ -454,7 +454,7 @@ fn a_file_that_changed_ends_what_reads_it() {
         .run(
             vec![Command::Export {
                 path: path.clone(),
-                replace: false,
+                old: None,
             }],
             false,
         )
@@ -698,10 +698,7 @@ fn a_match_that_an_edit_ended_is_not_gone_to() {
     assert_eq!(desk.doc.caret.range(), 13..16);
     // Whoever exports what is left from before gets to know it.
     let path = desk.dir.path().join("out.txt");
-    let export = Command::Export {
-        path,
-        replace: false,
-    };
+    let export = Command::Export { path, old: None };
     let edit = Command::Insert("x".into());
     desk.doc
         .run(vec![edit, Command::StopSearch], false)
@@ -789,13 +786,14 @@ fn a_caret_far_into_a_line_does_not_hold_up_the_text() {
     desk.settle();
     let end = desk.doc.index.as_ref().unwrap().len();
     for text in ["x.*y|a", "(x.*y|a)?"] {
+        // Both the way there and the rest of the line are long.
         // The search itself takes long, so it does not get to start here.
         desk.doc.look_for(&find(text, regex()), None, false);
         assert!(desk.doc.select(end..end));
         let start = Instant::now();
         let one = Command::ReplaceNext(desk.swap("-"), ROWS);
         desk.doc.run(vec![one], false).unwrap();
-        assert!(start.elapsed() < Duration::from_secs(2), "{text}");
+        assert!(start.elapsed() < Duration::from_secs(4), "{text}");
         assert!(!desk.doc.dirty());
     }
 }
@@ -864,4 +862,32 @@ fn marks_that_take_long_can_be_given_up() {
         assert_eq!(failed, Some(io::ErrorKind::Interrupted));
         assert!(start.elapsed() < Duration::from_secs(2));
     });
+}
+
+#[test]
+fn a_match_that_a_replacement_made_is_not_passed() {
+    let mut desk = Desk::new("xfoo foo");
+    desk.look(r"x|\bfoo", regex());
+    assert_eq!(desk.next(true).0, 0..1);
+    let one = Command::ReplaceNext(desk.swap(" "), ROWS);
+    desk.run(one.clone());
+    assert_eq!(
+        (desk.text().as_str(), desk.doc.caret.range()),
+        (" foo foo", 1..4)
+    );
+    desk.run(one);
+    assert_eq!(
+        (desk.text().as_str(), desk.doc.caret.range()),
+        ("   foo", 3..6)
+    );
+}
+
+#[test]
+fn a_tab_behind_another_keeps_no_matches() {
+    let mut desk = Desk::new("ab ab");
+    desk.look("ab", Options::default());
+    assert_eq!(desk.doc.finder.hits.lock().unwrap().total(), 2);
+    desk.doc.put_away();
+    assert_eq!(desk.doc.finder.hits.lock().unwrap().total(), 0);
+    assert!(desk.doc.finder.query.is_none() && !desk.doc.finder.busy());
 }

@@ -35,9 +35,6 @@ const MEMORY: usize = 10 << 20;
 /// and many times as much memory.
 const LONGEST: usize = MEMORY / 32;
 /// The library reports this in the same way as a mistake.
-/// How far into its line a match without text is looked for while the reader
-/// waits. An unfavorable pattern takes the square of it.
-const FAR: u64 = 32 << 10;
 const TOO_LARGE: &str = "compiled regex exceeds size limit";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -353,15 +350,17 @@ impl Query {
         found
     }
 
-    /// Whether a match without text can be at a place, which there is none
-    /// where the one before ends. That takes the matches from the start of the
-    /// line, so the answer is no if that is `FAR`.
-    pub fn empty_at(&self, document: &Snapshot, line: u64, at: u64) -> io::Result<bool> {
-        if at - line > FAR {
-            return Ok(false);
-        }
-        let (mut found, mut walk) = (false, self.walk(&NEVER));
-        document.read_at((line, line), &NEVER, self.open, |chunk| {
+    /// Whether a match without text can be at a place. There is none where the
+    /// one before ends, so this takes the matches from the start of the line.
+    pub fn empty_at(
+        &self,
+        document: &Snapshot,
+        line: u64,
+        at: u64,
+        cancel: &AtomicBool,
+    ) -> io::Result<bool> {
+        let (mut found, mut walk) = (false, self.walk(cancel));
+        document.read_at((line, line), cancel, self.open, |chunk| {
             let mut over = false;
             let done = walk.scan(chunk, |m| {
                 let start = chunk.offset(m.start);
@@ -387,26 +386,49 @@ impl Query {
         range: Range<u64>,
         new: &Template,
     ) -> Result<Option<String>, ReplaceError> {
+        let mut text = String::new();
+        let found = self.starts(document, line, range.start, |chunk, m| {
+            if chunk.offset(m.end) != range.end {
+                return Ok(false);
+            }
+            self.fill(chunk, m.start, new, &mut Spare::default(), &mut text)
+                .map(|()| true)
+        })?;
+        Ok(found.unwrap_or(false).then_some(text))
+    }
+
+    /// Whether a match with text starts at a place.
+    pub fn starts_at(&self, document: &Snapshot, line: u64, at: u64) -> Result<bool, ReplaceError> {
+        let found = self.starts(document, line, at, |_, m| Ok(!m.is_empty()))?;
+        Ok(found.unwrap_or(false))
+    }
+
+    /// Hand over the match that starts at a place, if there is one.
+    fn starts<T>(
+        &self,
+        document: &Snapshot,
+        line: u64,
+        start: u64,
+        mut then: impl FnMut(&Chunk, Range<usize>) -> Result<T, ReplaceError>,
+    ) -> Result<Option<T>, ReplaceError> {
         let mut result = Ok(None);
-        document.read_at((line, range.start), &NEVER, self.open, |chunk| {
+        document.read_at((line, start), &NEVER, self.open, |chunk| {
             let end = chunk.range.end;
-            if end <= chunk.text.len() && chunk.offset(end) <= range.start {
+            if end <= chunk.text.len() && chunk.offset(end) <= start {
                 return ControlFlow::Continue(end);
             }
             if self.open && chunk.cut {
-                result = Err(ReplaceError::LongLine(range.start));
+                result = Err(ReplaceError::LongLine(start));
                 return ControlFlow::Break(());
             }
-            let at = chunk.find(range.start);
+            let at = chunk.find(start);
             let found = self.matcher.find_at(chunk.text, at).ok().flatten();
-            let same = found.is_some_and(|m| {
-                (chunk.offset(m.start()), chunk.offset(m.end())) == (range.start, range.end)
-                    && self.accepts(chunk.text, &m, &|at| chunk.splits(at))
+            let found = found.filter(|m| {
+                chunk.offset(m.start()) == start
+                    && self.accepts(chunk.text, m, &|at| chunk.splits(at))
             });
-            if same {
-                let mut text = String::new();
-                let done = self.fill(chunk, at, new, &mut Spare::default(), &mut text);
-                result = done.map(|()| Some(text));
+            if let Some(m) = found {
+                result = then(chunk, m.start()..m.end()).map(Some);
             }
             ControlFlow::Break(())
         })?;

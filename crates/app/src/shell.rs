@@ -27,6 +27,7 @@ use std::{
     thread::JoinHandle,
     time::{Duration, Instant},
 };
+use stratapad_core::Stamp;
 use stratapad_search::Options;
 use stratapad_session::{Entry, Session, Settings, Store, Version, fold};
 
@@ -1417,8 +1418,9 @@ impl Shell {
                 } else if self.active() == id
                     && self.with(id, |tab| tab.request().generation) == Some(generation)
                 {
-                    let replace = path.exists();
-                    self.submit(Action::Do(Command::Export { path, replace }));
+                    // The version that the reader has just agreed to replace.
+                    let old = Stamp::of(&path).ok();
+                    self.submit(Action::Do(Command::Export { path, old }));
                 } else {
                     self.tell("文件已經更換，沒有匯出。請再試一次。");
                 }
