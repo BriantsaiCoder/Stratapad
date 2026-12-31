@@ -134,10 +134,10 @@ impl Captures for Room<'_> {
     }
 }
 
-/// A match in the document, and how many are before it.
+/// A match in the document, and how many are before it if they were counted.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Hit {
-    pub nth: u64,
+    pub nth: Option<u64>,
     pub start: u64,
     pub len: u32,
 }
@@ -402,18 +402,6 @@ impl Query {
         Ok(found.unwrap_or(false).then_some(text))
     }
 
-    /// Whether a match with text starts at a place.
-    pub fn starts_at(
-        &self,
-        document: &Snapshot,
-        line: u64,
-        at: u64,
-        cancel: &AtomicBool,
-    ) -> Result<bool, ReplaceError> {
-        let found = self.starts(document, line, at, cancel, |_, m| Ok(!m.is_empty()))?;
-        Ok(found.unwrap_or(false))
-    }
-
     /// Hand over the match that starts at a place, if there is one.
     fn starts<T>(
         &self,
@@ -530,23 +518,25 @@ impl Query {
     }
 
     /// The first match at or after a position, or the last one before it. If
-    /// the place is `filled`, a match without text there is none.
+    /// the place is `filled`, a match without text there is none. `line` is where
+    /// to start, which is 0 or a line that is not behind the match.
     pub fn seek(
         &self,
         document: &Snapshot,
-        at: u64,
+        (line, at): (u64, u64),
         forward: bool,
         filled: bool,
         cancel: &AtomicBool,
     ) -> io::Result<Option<Hit>> {
         let (mut nth, mut hit, mut walk) = (0, None, self.walk(cancel));
-        document.read(cancel, self.open, |chunk| {
+        let each = |chunk: &Chunk| {
             let mut over = false;
             let done = walk.scan(chunk, |m| {
                 let start = chunk.offset(m.start);
                 over = start >= at && !(filled && start == at && m.is_empty());
                 if forward == over {
                     let len = length(chunk, &m);
+                    let nth = (line == 0).then_some(nth);
                     hit = Some(Hit { nth, start, len });
                 }
                 nth += 1;
@@ -557,7 +547,12 @@ impl Query {
             } else {
                 ControlFlow::Continue(done)
             }
-        })?;
+        };
+        if line == 0 {
+            document.read(cancel, self.open, each)?;
+        } else {
+            document.read_at((line, line), cancel, self.open, each)?;
+        }
         Ok(hit)
     }
 

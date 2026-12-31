@@ -22,7 +22,11 @@ impl Matches {
     pub(crate) fn push(&mut self, start: u64, len: u32, joined: bool) {
         let nth = self.total;
         self.total += 1;
-        self.last = Some(Hit { nth, start, len });
+        self.last = Some(Hit {
+            nth: Some(nth),
+            start,
+            len,
+        });
         if self.starts.len() == KEPT {
             return;
         }
@@ -71,7 +75,7 @@ impl Matches {
     }
     fn hit(&self, i: usize) -> Option<Hit> {
         Some(Hit {
-            nth: i as u64,
+            nth: Some(i as u64),
             start: *self.starts.get(i)?,
             len: self.lens[i],
         })
@@ -98,7 +102,8 @@ impl Matches {
     /// The number of a match, if it is one.
     pub fn nth(&self, at: &Range<u64>) -> Option<u64> {
         let hit = self.after(at.start)?;
-        (hit.start == at.start && u64::from(hit.len) == at.end - at.start).then_some(hit.nth)
+        hit.nth
+            .filter(|_| hit.start == at.start && u64::from(hit.len) == at.end - at.start)
     }
 
     /// Follow an edit until the next search. What it touches is gone.
@@ -134,7 +139,7 @@ impl Matches {
         self.last = match self.last {
             Some(last) if self.total > self.starts.len() as u64 && last.start >= old.end => {
                 Some(Hit {
-                    nth: self.total - 1,
+                    nth: Some(self.total - 1),
                     start: last.start - (old.end - old.start) + added,
                     ..last
                 })

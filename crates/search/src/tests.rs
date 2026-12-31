@@ -146,8 +146,13 @@ fn a_neighbour_is_found_in_the_list_and_without_it() {
         let found = search(&query, buffer);
         for at in 0..=buffer.len() {
             let now = buffer.now();
-            let seek = |forward| query.seek(&now, at, forward, false, &NEVER).unwrap();
+            let seek = |forward| query.seek(&now, (0, at), forward, false, &NEVER).unwrap();
             assert_eq!(seek(true), found.after(at), "after {at}");
+            // From the start of its line on, nobody counts those before.
+            let line = if at < 6 { 0 } else { 6 };
+            let near = query.seek(&now, (line, at), true, false, &NEVER).unwrap();
+            let place = |hit: Option<Hit>| hit.map(|hit| (hit.start, hit.len));
+            assert_eq!(place(near), place(seek(true)), "near {at}");
             assert_eq!(seek(false), found.before(at), "before {at}");
         }
         assert_eq!(found.nth(&(6..7)), Some(2));
@@ -156,7 +161,7 @@ fn a_neighbour_is_found_in_the_list_and_without_it() {
     });
     open(b"xa", "utf-8", |buffer| {
         let seek = |text, at, filled| {
-            let found = query(text, REGEX).seek(&buffer.now(), at, true, filled, &NEVER);
+            let found = query(text, REGEX).seek(&buffer.now(), (0, at), true, filled, &NEVER);
             found.unwrap().map(|hit| (hit.start, hit.len))
         };
         assert_eq!(seek("x*$", 2, false), Some((2, 0)));
@@ -491,7 +496,7 @@ fn a_part_of_a_match_in_a_long_line_is_not_replaced() {
 
 #[test]
 fn short_lines_behind_a_long_one_do_not_count_as_part_of_it() {
-    let line = "a".repeat(15 << 20) + "XX\n";
+    let line = "a".repeat(31 << 19) + "XX\n";
     let text = line.clone() + &"b\n".repeat(1 << 20);
     open(text.as_bytes(), "utf-8", |buffer| {
         let query = query("X+", REGEX);

@@ -1103,7 +1103,7 @@ fn a_page_reads_only_so_much_of_characters_without_a_width() {
 }
 
 #[test]
-fn a_row_that_an_edit_changed_leads_nowhere() {
+fn a_row_from_before_an_edit_only_leads_to_its_place() {
     let mut desk = Desk::new("cat\ncat");
     let word = Options {
         word: true,
@@ -1116,10 +1116,11 @@ fn a_row_that_an_edit_changed_leads_nowhere() {
         .unwrap();
     desk.frame();
     assert!(desk.doc.finder.stale);
+    // It leads to the place, but selects nothing that may be no match.
     desk.doc.go_match(0, desk.doc.finder.version);
-    assert!(desk.doc.take_notice().unwrap().contains("無法確定"));
-    assert_eq!(desk.doc.caret.range(), 4..4);
-    desk.doc.go_match(1, desk.doc.finder.version);
+    assert_eq!(desk.doc.caret.range(), 0..0);
+    desk.run(Command::ReplaceNext(desk.swap("x"), ROWS));
+    assert_eq!(desk.text(), "cats\ncat");
     assert_eq!(desk.doc.caret.range(), 5..8);
 }
 
@@ -1158,6 +1159,8 @@ fn a_part_of_a_match_is_not_replaced() {
         .unwrap();
     desk.doc.go_match(1, desk.doc.finder.version);
     assert_eq!(desk.doc.caret.range(), 2..2);
+    desk.next(true);
+    assert_eq!(desk.doc.caret.range(), 0..3);
 }
 
 #[test]

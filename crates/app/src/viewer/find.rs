@@ -182,10 +182,9 @@ pub struct Finder {
     wrong: String,
     hits: Arc<Mutex<Matches>>,
     state: State,
-    /// The matches are those of the text before an edit. Some can be none now.
+    /// The matches are those of the text before an edit. Some can be none now,
+    /// and others can be missing, so they only tell the reader where to look.
     stale: bool,
-    /// Then others can be missing, because it was not just a replacement.
-    typed: bool,
     room: Room,
     job: Option<Job>,
     seek: Option<Seek>,
@@ -344,7 +343,7 @@ impl Finder {
             hits.total()
         };
         (self.current, self.turned) = (None, None);
-        (self.stale, self.typed) = (true, true);
+        self.stale = true;
         self.version += 1;
         if left == 0 {
             // The new text can hold some, so do not tell that there is none.
@@ -442,10 +441,7 @@ impl Finder {
             let known = whole || hits.after(at).is_some();
             hits.before(at).filter(|_| known)
         };
-        // Typing can have made a nearer one, but not what came in place of one.
-        let replaced = forward && !self.typed && self.filled(from);
-        let known = |hit: &Hit| !self.stale || replaced && self.holds(buffer, from.start, hit);
-        if let Some(hit) = found.filter(known) {
+        if let Some(hit) = found.filter(|_| !self.stale) {
             return Some(Some((hit, false)));
         }
         if !self.stale
@@ -465,17 +461,25 @@ impl Finder {
         let running = self.room.start()?;
         // Everything at `from` is already passed if the search starts behind it.
         let filled = forward && at == from.start && self.filled(from);
+        // Each line has its own matches. The list counts those before it, unless
+        // that has to wait for a new search anyway.
+        let line = if forward && self.stale {
+            let line = buffer.line(at.min(buffer.len()));
+            line.and_then(|line| buffer.offset(line)).unwrap_or(0)
+        } else {
+            0
+        };
         let (text, wake) = (buffer.now(), wake.clone());
         let cancel = Arc::<AtomicBool>::default();
         let thread = std::thread::spawn({
             let cancel = cancel.clone();
             move || {
-                let first = query.seek(&text, at, forward, filled, &cancel);
+                let first = query.seek(&text, (line, at), forward, filled, &cancel);
                 let result = first.and_then(|hit| match hit {
                     Some(hit) => Ok(Some((hit, false))),
                     None => {
                         let end = if forward { 0 } else { u64::MAX };
-                        let hit = query.seek(&text, end, forward, false, &cancel)?;
+                        let hit = query.seek(&text, (0, end), forward, false, &cancel)?;
                         Ok(hit.map(|hit| (hit, true)))
                     }
                 });
@@ -486,43 +490,6 @@ impl Finder {
         });
         self.seek = Some(Seek { thread, cancel });
         None
-    }
-
-    /// Whether what was a match before an edit is still the next one after `at`.
-    fn holds(&self, buffer: &Buffer, at: u64, hit: &Hit) -> bool {
-        let start = |at| buffer.line(at).and_then(|line| buffer.offset(line));
-        let (Some(query), Ok(here), Ok(line)) = (self.query.clone(), start(at), start(hit.start))
-        else {
-            return false;
-        };
-        if here == line {
-            // Another match can cover its start now. A search finds it soon.
-            return false;
-        }
-        let text = buffer.now();
-        let other = move |cancel: &_| query.starts_at(&text, here, at, cancel);
-        // Only the search of the whole text knows more about a very long line.
-        let none = |found| matches!(found, Some(Ok(false) | Err(ReplaceError::LongLine(_))));
-        // Only there the edit can have made another one.
-        (at >= hit.start || none(within(self.room, other))) && self.lasts(buffer, hit)
-    }
-
-    /// Whether what was a match before an edit still is one.
-    fn lasts(&self, buffer: &Buffer, hit: &Hit) -> bool {
-        let line = buffer.line(hit.start).and_then(|line| buffer.offset(line));
-        let (Some(query), Ok(line)) = (self.query.clone(), line) else {
-            return false;
-        };
-        let (text, range) = (buffer.now(), span(hit));
-        let found = within(self.room, move |cancel| {
-            let new = query.template("").expect("no group");
-            Ok(query
-                .expand(&text, line, range.clone(), &new, cancel)?
-                .is_some()
-                && query.finds(&text, line, range, cancel)?)
-        });
-        // Only the search of the whole text knows more about a very long line.
-        matches!(found, Some(Ok(true) | Err(ReplaceError::LongLine(_))))
     }
 
     /// The caret is still behind the text that was put in for this search.
@@ -567,7 +534,7 @@ impl Finder {
             (State::Done, _) if hits.total() == 0 && !hits.rough() => "沒有符合".into(),
             (State::Done, _) => {
                 let nth = self.current.filter(|hit| span(hit) == *at);
-                let nth = nth.map(|hit| hit.nth).or_else(|| hits.nth(at));
+                let nth = nth.and_then(|hit| hit.nth).or_else(|| hits.nth(at));
                 let turned = match self.turned {
                     Some(true) => "（從頭繼續）",
                     Some(false) => "（從結尾繼續）",
@@ -802,12 +769,12 @@ impl Document {
                 None
             }
         };
-        let index = self.index.as_ref().filter(|_| self.finder.stale);
-        let gone = |hit| index.is_some_and(|buffer| !self.finder.lasts(buffer, hit));
-        if hit.as_ref().is_some_and(gone) {
-            self.tell("編輯後無法確定這一筆仍然符合。請等搜尋更新。");
-        } else if let Some(hit) = hit {
-            self.finder.stay();
+        let Some(hit) = hit else { return };
+        self.finder.stay();
+        if self.finder.stale {
+            // Only the place is certain, and not that it still matches.
+            self.select(hit.start..hit.start);
+        } else {
             self.go_to(Some((hit, false)), true);
         }
     }
@@ -849,11 +816,9 @@ impl Document {
             Ok(Some(new)) => {
                 // It is no part of what was typed before.
                 self.index.iter_mut().for_each(Buffer::seal);
-                let typed = self.finder.stale && self.finder.typed;
                 if !self.apply(Command::Insert(new), follow) {
                     return;
                 }
-                self.finder.typed = typed;
                 self.index.iter_mut().for_each(Buffer::seal);
                 self.finder.filled = Some((self.caret.range().end, self.finder.find.clone()));
             }
@@ -886,11 +851,9 @@ impl Document {
         };
         let line = buffer.offset(buffer.line(range.start)?)?;
         let (text, at, sure) = (buffer.now(), range.start, self.on_match());
-        // After an edit, one without text can have moved to the end of another.
-        let known = sure && !(self.finder.stale && range.is_empty());
         let found = within(self.finder.room, move |cancel| {
             let found = query.expand(&text, line, range.clone(), &new, cancel)?;
-            let there = known || found.is_some() && query.finds(&text, line, range, cancel)?;
+            let there = sure || found.is_some() && query.finds(&text, line, range, cancel)?;
             Ok(found.filter(|_| there))
         });
         match found.unwrap_or(Err(ReplaceError::LongLine(at))) {
