@@ -677,6 +677,9 @@ impl Document {
                 Command::StopSearch => self.stop_search(),
                 Command::Export { path, old, open } => self.export(path, old, open),
                 command => {
+                    if command.edits() && self.on_match() {
+                        self.take_whole()?;
+                    }
                     self.apply(command, follow);
                 }
             }

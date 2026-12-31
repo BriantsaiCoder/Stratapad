@@ -664,6 +664,8 @@ proptest! {
                 buffer.edit(at..at, &text, Edit::Other, 0..0).unwrap();
             }
             let text = all(&buffer);
+            // Joiners can make one character of a whole row.
+            if text.graphemes(true).any(|g| g.len() >= SAMPLE) { return; }
             let mut want = 0;
             for g in text.graphemes(true) { want += page::cell_width(g, want); }
             assert_eq!(buffer.place(buffer.len()).unwrap(), (1, want), "{label}");

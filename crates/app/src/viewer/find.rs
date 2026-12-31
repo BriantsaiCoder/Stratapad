@@ -210,6 +210,9 @@ pub struct Finder {
     filled: Option<(u64, Option<Arc<Find>>)>,
     /// A single match took too long for a page, so there are no more marks.
     tough: bool,
+    /// Whoever looks for marks holds one. A match can keep them after their page
+    /// is gone, and the searches need room, too.
+    marking: Arc<()>,
     /// The caret went to a match, so the page has to show it.
     pub(super) reached: bool,
     /// The list has to show it, too.
@@ -436,8 +439,9 @@ impl Finder {
         } else if !from.is_empty() {
             from.end
         } else {
-            // An empty match stays where it is.
-            from.start + u64::from(here || hits.nth(from).is_some())
+            // An empty match stays where it is, unless an edit came before it.
+            let known = !self.stale && hits.nth(from).is_some();
+            from.start + u64::from(here || known)
         };
         let done = self
             .job
@@ -525,8 +529,15 @@ impl Finder {
         if !regex {
             return all(cancel);
         }
+        if Arc::strong_count(&self.marking) > 2 {
+            return Vec::new();
+        }
         // A single match can take minutes, and nothing ends that.
-        let found = within(self.room, cancel, all);
+        let one = self.marking.clone();
+        let found = within(self.room, cancel, move |cancel| {
+            let _one = one;
+            all(cancel)
+        });
         self.tough = found.is_none() && start.elapsed() > PATIENCE;
         found.unwrap_or_default()
     }
@@ -771,6 +782,25 @@ impl Document {
         self.finder.current.is_some_and(|hit| span(&hit) == range)
     }
 
+    /// A match can start or end in a character. The page shows all of that as
+    /// selected, so an edit by hand takes all of it.
+    pub(super) fn take_whole(&mut self) -> io::Result<()> {
+        let range = self.caret.range();
+        let Some(buffer) = self.index.as_mut() else {
+            return Ok(());
+        };
+        let start = buffer.edge(range.start, false)?;
+        let end = if range.is_empty() {
+            start
+        } else {
+            buffer.edge(range.end, true)?
+        };
+        if (start..end) != range {
+            self.caret.select(buffer, start..end)?;
+        }
+        Ok(())
+    }
+
     /// Whether the caret went to a match since the last call.
     pub fn take_reached(&mut self) -> bool {
         std::mem::take(&mut self.finder.reached)
@@ -818,6 +848,14 @@ impl Document {
             self.select(at..at);
         } else {
             self.go_to(Some((hit, false)), true);
+        }
+    }
+
+    /// Stop before anything else happens. What was ready in the meantime would
+    /// change the text after the reader said no.
+    pub fn stop_first(&mut self, commands: &[Command]) {
+        if commands.contains(&Command::StopSearch) && self.finder.replacing() {
+            self.cancel_work();
         }
     }
 
@@ -1310,8 +1348,18 @@ fn line_of(buffer: &Buffer, spots: &[Range<u64>]) -> io::Result<Line> {
     let number = buffer.line(first.start)?;
     let row = buffer.row(number)?;
     let ahead = first.start - row.start;
-    let before = if ahead > NEAR { BEFORE } else { ahead };
-    let part = buffer.around(row, first.start, before, AFTER)?;
+    let mut before = if ahead > NEAR { BEFORE } else { ahead };
+    // Tabs take more columns than bytes.
+    let part = loop {
+        let part = buffer.around(row, first.start, before, AFTER)?;
+        let at = part.find(first.start);
+        let place = part.columns(std::slice::from_ref(&(at..at)));
+        let near = place.iter().all(|s| s.0 <= NEAR as usize);
+        if near || before == 0 {
+            break part;
+        }
+        before /= 2;
+    };
     let cut = part.offset(0) > row.start;
     let end = part.offset(part.text().len());
     let known = spots

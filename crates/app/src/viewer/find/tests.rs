@@ -367,6 +367,15 @@ fn the_list_shows_a_line_from_its_start_unless_the_match_is_far_away() {
         (&lines[1].text, &lines[1].spots[..]),
         (&short, &[(41, 43)][..])
     );
+    // Tabs before it do not push it out of sight.
+    let mut desk = Desk::new("\t".repeat(60) + "ab");
+    let list = desk.look("ab", Options::default()).found.list.unwrap();
+    assert_eq!(list.lines[0].spots.len(), 1);
+    assert!(
+        list.lines[0].spots[0].0 <= NEAR as usize + 1,
+        "{:?}",
+        list.lines[0]
+    );
     // An end without text is marked there, too.
     let mut desk = Desk::new("ab\n\nabc");
     let lines = desk.look("$", regex()).found.list.unwrap().lines;
@@ -1176,26 +1185,31 @@ fn a_search_without_news_shows_no_other_page() {
 
 #[test]
 fn a_single_match_that_takes_long_holds_up_no_page() {
-    // On a computer of any speed, this takes much longer than a page may.
-    let long = if cfg!(debug_assertions) {
-        30_000
-    } else {
-        400_000
-    };
-    let bit = |i: u32| if i.count_ones() & 1 == 0 { '0' } else { '1' };
-    let text: String = (0..long).map(bit).collect();
-    let mut desk = Desk::new(text);
+    let mut desk = Desk::new("ab");
+    desk.look("a|b", regex());
     desk.settle();
-    let slow = find("[01]*1[01]{20000}[23]", regex());
-    desk.doc.look_for(&slow, None, false);
-    let start = Instant::now();
-    assert!(desk.frame().looks[0].found.is_empty() && desk.doc.finder.tough);
-    assert!(start.elapsed() < 2 * PATIENCE);
-    // The next page does not try again.
-    let start = Instant::now();
-    desk.frame();
-    assert!(start.elapsed() < PATIENCE / 2);
-    desk.look("0", regex());
+    let slow = |finder: &mut Finder, cancel: &AtomicBool| {
+        let start = Instant::now();
+        let found = finder.marks(vec![()], cancel, |_, _, _| {
+            std::thread::sleep(3 * PATIENCE);
+            Vec::new()
+        });
+        assert!(found.is_empty());
+        start.elapsed()
+    };
+    // A page that nobody wants any more ends at once, and leaves room.
+    let gone = AtomicBool::new(true);
+    for _ in 0..9 {
+        assert!(slow(&mut desk.doc.finder, &gone) < PATIENCE / 2);
+    }
+    assert_eq!(Arc::strong_count(&desk.doc.finder.marking), 3);
+    assert!(!desk.doc.finder.tough);
+    desk.doc.finder.marking = Arc::default();
+    let took = slow(&mut desk.doc.finder, &AtomicBool::new(false));
+    assert!((PATIENCE..2 * PATIENCE).contains(&took) && desk.doc.finder.tough);
+    // The next page does not try again, but another search does.
+    assert!(desk.frame().looks.iter().all(|look| look.found.is_empty()));
+    desk.look("b", regex());
     assert!(!desk.frame().looks[0].found.is_empty());
 }
 
@@ -1211,6 +1225,17 @@ fn a_caret_never_stays_inside_a_character() {
     desk.next(true);
     desk.run(go(crate::editor::Go::Left));
     assert_eq!(desk.doc.caret.range(), 1..1);
+    // A row from before an edit leads to the same place.
+    desk.settle();
+    desk.doc
+        .run(
+            vec![go(crate::editor::Go::Home), Command::Insert("x".into())],
+            false,
+        )
+        .unwrap();
+    assert!(desk.doc.finder.stale);
+    desk.doc.go_match(0, desk.doc.finder.version);
+    assert_eq!(desk.doc.caret.range(), 2..2);
 }
 
 #[test]
@@ -1222,4 +1247,57 @@ fn a_file_that_is_to_be_read_again_is_not_searched() {
         .look_for(&find("ab", Options::default()), None, false);
     assert!(desk.doc.finder.due.is_some());
     assert!(desk.doc.interval(false) >= Duration::from_secs(1));
+}
+
+#[test]
+fn a_replacement_that_is_ready_can_still_be_stopped() {
+    let mut desk = Desk::new("ab ab");
+    desk.look("ab", Options::default());
+    desk.settle();
+    let all = Command::ReplaceAll(desk.swap("x"));
+    desk.doc.run(vec![all], false).unwrap();
+    let ready = |doc: &Document| match doc.finder.task.as_ref().map(|task| &task.work) {
+        Some(Work::Replace(thread)) => thread.is_finished(),
+        _ => panic!("no replacement"),
+    };
+    while !ready(&desk.doc) {
+        std::thread::yield_now();
+    }
+    desk.doc.stop_first(&[Command::StopSearch]);
+    assert!(desk.settle().notice.unwrap().contains("已停止全部取代"));
+    assert_eq!(desk.text(), "ab ab");
+}
+
+#[test]
+fn a_match_from_before_an_edit_does_not_hide_one_at_the_caret() {
+    let mut desk = Desk::new(" foo\nfoo");
+    desk.look(r"^foo|\b", regex());
+    desk.settle();
+    desk.run(Command::Go {
+        to: crate::editor::Go::Home,
+        select: false,
+    });
+    let cut = Command::Erase {
+        forward: true,
+        word: false,
+    };
+    desk.doc.run(vec![cut], false).unwrap();
+    assert!(desk.doc.finder.stale);
+    assert_eq!(desk.next(true).0, 0..3);
+}
+
+#[test]
+fn typing_over_a_match_takes_all_of_a_character() {
+    let type_x = |text: &str, times: usize, over: &str| {
+        let mut desk = Desk::new("ae\u{301}b");
+        desk.look(text, regex());
+        (0..times).for_each(|_| drop(desk.next(true)));
+        assert!(desk.doc.on_match());
+        desk.run(Command::Insert("x".into()));
+        assert_eq!(desk.text(), over);
+    };
+    type_x("e", 1, "axb");
+    type_x("\u{301}", 1, "axb");
+    // The third place without text is between the letter and its accent.
+    type_x("q*", 2, "axe\u{301}b");
 }

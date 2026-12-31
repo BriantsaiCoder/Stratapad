@@ -1194,35 +1194,33 @@ impl Buffer {
 
     /// Line and column of a position.
     pub fn place(&mut self, at: u64) -> io::Result<(u64, usize)> {
-        Ok(self.sides(at)?.0)
+        let (line, [(_, column), _]) = self.sides(at)?;
+        Ok((line, column))
     }
 
     /// The same for the end of a range. A part of a character shows as all of
     /// it.
     pub fn place_end(&mut self, at: u64) -> io::Result<(u64, usize)> {
-        Ok(self.sides(at)?.1)
-    }
-
-    fn sides(&mut self, at: u64) -> io::Result<((u64, usize), (u64, usize))> {
-        let (line, row) = self.row_of(at)?;
-        let at = at.min(row.end);
-        let stops = self.stops(row, Goal::Offset(at))?;
-        let i = stops.partition_point(|s| s.0 <= at).max(1) - 1;
-        let inside = stops[i].0 < at && i + 1 < stops.len();
-        Ok(((line, stops[i].1), (line, stops[i + usize::from(inside)].1)))
+        let (line, [_, (_, column)]) = self.sides(at)?;
+        Ok((line, column))
     }
 
     /// The caret position at a place, or beside it if that is in a character. A
     /// match can start or end there.
     pub fn edge(&mut self, at: u64, forward: bool) -> io::Result<u64> {
-        let (_, row) = self.row_of(at)?;
-        if at >= row.end {
-            return Ok(at);
-        }
+        let (_, [before, behind]) = self.sides(at)?;
+        Ok(if forward { behind.0 } else { before.0 })
+    }
+
+    /// The line of a position, and the offsets and columns on both sides of the
+    /// character that it is in. They are the same between two characters.
+    fn sides(&mut self, at: u64) -> io::Result<(u64, [(u64, usize); 2])> {
+        let (line, row) = self.row_of(at)?;
+        let at = at.min(row.end);
         let stops = self.stops(row, Goal::Offset(at))?;
         let i = stops.partition_point(|s| s.0 <= at).max(1) - 1;
-        let next = stops.get(i + 1).filter(|_| forward && stops[i].0 < at);
-        Ok(next.unwrap_or(&stops[i]).0)
+        let inside = stops[i].0 < at && i + 1 < stops.len();
+        Ok((line, [stops[i], stops[i + usize::from(inside)]]))
     }
 
     /// The caret position closest to a column.

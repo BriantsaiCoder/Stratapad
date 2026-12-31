@@ -10,7 +10,7 @@ use std::{
     io::{Seek, Write},
     path::PathBuf,
     sync::atomic::AtomicU64,
-    time::SystemTime,
+    time::{Instant, SystemTime},
 };
 
 /// How the document is written. Unchanged parts keep their bytes as long as
@@ -50,13 +50,15 @@ impl Stamp {
     }
 
     /// Describe the file, unless it changed or came to this name since then. A
-    /// link counts, too.
-    pub fn unless_new(path: &Path, since: SystemTime) -> io::Result<Option<Self>> {
+    /// link counts, too. It is an error if the disk cannot tell.
+    pub fn unless_new(path: &Path, since: Instant) -> io::Result<Option<Self>> {
         let stamp = Self::of(path)?;
         let times = [touched(path, true)?, touched(path, false)?];
-        // A clock that is ahead can have set it to a time to come.
-        let asked = since..=SystemTime::now();
-        let new = times.iter().any(|time| asked.contains(time));
+        // Another computer can have the disk, and only its clock counts there.
+        let folder = path.parent().unwrap_or(Path::new(""));
+        let now = touched(tempfile::NamedTempFile::new_in(folder)?.path(), true)?;
+        let asked = now.checked_sub(since.elapsed()).unwrap_or(now);
+        let new = times.iter().any(|time| *time >= asked);
         Ok((!new).then_some(stamp))
     }
 }
@@ -629,22 +631,24 @@ mod tests {
             file.set_modified(old).unwrap();
             drop(file);
             pause();
-            let start = SystemTime::now();
+            let start = Instant::now();
             let known = Stamp::unless_new(path, start).unwrap();
             assert_eq!(known, Some(Stamp::of(path).unwrap()));
             pause();
             fs::rename(&other, path).unwrap();
             pause();
-            assert!(Stamp::of(path).unwrap().modified.unwrap() < start);
+            let written = Stamp::of(path).unwrap().modified.unwrap();
+            assert!(written.elapsed().unwrap() > start.elapsed());
             assert_eq!(Stamp::unless_new(path, start).unwrap(), None);
-            // A time to come says nothing.
+            // The time of the last write says nothing.
             let file = File::options().write(true).open(path).unwrap();
-            file.set_modified(start + Duration::from_secs(3600))
+            file.set_modified(SystemTime::now() + Duration::from_secs(3600))
                 .unwrap();
             drop(file);
             pause();
-            let known = Stamp::unless_new(path, SystemTime::now()).unwrap();
+            let known = Stamp::unless_new(path, Instant::now()).unwrap();
             assert!(known.is_some());
+            assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
         });
     }
 
@@ -829,13 +833,13 @@ mod tests {
         alone(b"never seen", |path| {
             let link = path.with_file_name("link");
             std::thread::sleep(Duration::from_millis(50));
-            let start = SystemTime::now();
+            let start = Instant::now();
             symlink(path, &link).unwrap();
             std::thread::sleep(Duration::from_millis(50));
             assert!(Stamp::unless_new(path, start).unwrap().is_some());
             assert_eq!(Stamp::unless_new(&link, start).unwrap(), None);
             // One that was there before leads to a file that the reader meant.
-            let known = Stamp::unless_new(&link, SystemTime::now()).unwrap();
+            let known = Stamp::unless_new(&link, Instant::now()).unwrap();
             assert!(known.is_some());
         });
     }

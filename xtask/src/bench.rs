@@ -99,18 +99,23 @@ pub fn search(
     let bad = |e| io::Error::new(io::ErrorKind::InvalidInput, e);
     let query = Query::new(text, options).map_err(bad)?;
     let before = private_bytes()?;
-    let (found, mut first, mut peak) = (Mutex::new(Matches::default()), None, before);
+    let (found, mut first, mut peak) = (Mutex::new(Matches::default()), None, Ok(before));
     let start = Instant::now();
     query
         .search(&Snapshot::of(&doc), &AtomicBool::new(false), &found, |_| {
             if first.is_none() && found.lock().expect("matches").total() > 0 {
                 first = Some(start.elapsed().as_secs_f64() * 1000.);
             }
-            peak = peak.max(private_bytes().unwrap_or(0));
+            if let Ok(most) = &mut peak {
+                match private_bytes() {
+                    Ok(now) => *most = now.max(*most),
+                    Err(e) => peak = Err(e),
+                }
+            }
         })
         .map_err(|e| file_error("search", path, e))?;
     let elapsed = start.elapsed().as_secs_f64() * 1000.;
-    let kept = private_bytes()?;
+    let (kept, peak) = (private_bytes()?, peak?);
     let found = found.into_inner().expect("matches");
     let memory = if cfg!(windows) {
         let more = |bytes: usize| bytes.saturating_sub(before);

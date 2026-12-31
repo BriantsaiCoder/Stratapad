@@ -70,8 +70,8 @@ pub(crate) fn examine(path: &Path) -> io::Result<(Metadata, Option<(u64, u64)>)>
 }
 
 /// When the file or its name changed last. Unlike the time of the last write,
-/// this tells of a file that was moved here. Not every disk knows it. `follow`
-/// is for the file that a link leads to, and not for the link.
+/// this tells of a file that was moved here. It is an error if the disk does not
+/// know it. `follow` is for the file that a link leads to, and not for the link.
 #[cfg(windows)]
 pub(crate) fn touched(path: &Path, follow: bool) -> io::Result<SystemTime> {
     use std::{
@@ -92,13 +92,10 @@ pub(crate) fn touched(path: &Path, follow: bool) -> io::Result<SystemTime> {
     const OPEN_LINK: u32 = 0x20_0000;
     // From 1601 to 1970, in steps of 100 ns.
     const EPOCH: i64 = 116_444_736_000_000_000;
-    let written = path.metadata()?.modified()?;
     let flags = if follow { 0 } else { OPEN_LINK };
     let mut options = File::options();
     let options = options.access_mode(0).custom_flags(flags);
-    let Ok(file) = options.open(path) else {
-        return Ok(written);
-    };
+    let file = options.open(path)?;
     // Four times, the last one being that of the change, and the attributes.
     let mut info = [0; 5];
     let size = size_of_val(&info) as u32;
@@ -106,13 +103,15 @@ pub(crate) fn touched(path: &Path, follow: bool) -> io::Result<SystemTime> {
     let known = unsafe {
         GetFileInformationByHandleEx(file.as_raw_handle(), BASIC_INFO, &mut info, size) != 0
     };
-    let steps = info[3].saturating_sub(EPOCH);
-    let time = u64::try_from(steps).ok().filter(|_| known);
-    let time = time.and_then(|steps| {
+    if !known {
+        return Err(io::Error::last_os_error());
+    }
+    let steps = u64::try_from(info[3].saturating_sub(EPOCH)).ok();
+    let time = steps.and_then(|steps| {
         let time = Duration::new(steps / 10_000_000, (steps % 10_000_000) as u32 * 100);
         SystemTime::UNIX_EPOCH.checked_add(time)
     });
-    Ok(time.unwrap_or(written))
+    time.ok_or(io::ErrorKind::Unsupported.into())
 }
 
 #[cfg(not(windows))]
@@ -126,7 +125,7 @@ pub(crate) fn touched(path: &Path, follow: bool) -> io::Result<SystemTime> {
     let time = u64::try_from(meta.ctime()).ok().and_then(|secs| {
         SystemTime::UNIX_EPOCH.checked_add(Duration::new(secs, meta.ctime_nsec() as u32))
     });
-    time.map_or_else(|| meta.modified(), Ok)
+    time.ok_or(io::ErrorKind::Unsupported.into())
 }
 
 /// Open the same file again and deny writing to others while it stays open.

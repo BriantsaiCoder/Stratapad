@@ -1409,7 +1409,7 @@ impl Shell {
         let Some((path, generation)) = known else {
             return;
         };
-        let start = std::time::SystemTime::now();
+        let start = Instant::now();
         // The dialog runs its own event loop, so hold nothing here.
         match platform::pick(ui.window(), Some(&path)) {
             Ok(Some(path)) => {
@@ -1421,7 +1421,17 @@ impl Shell {
                 {
                     // The version that the reader has just agreed to replace.
                     // A newer one can have come after the question.
-                    let old = Stamp::unless_new(&path, start).ok().flatten();
+                    let old = Stamp::unless_new(&path, start);
+                    if old
+                        .as_ref()
+                        .is_err_and(|e| e.kind() == io::ErrorKind::Unsupported)
+                    {
+                        self.tell(
+                            "這個磁碟無法確認檔案剛剛有沒有被換掉，沒有覆蓋它。請選擇其他檔名。",
+                        );
+                        return ui.invoke_focus_document();
+                    }
+                    let old = old.ok().flatten();
                     let state = self.state.borrow();
                     let open = state
                         .tabs
