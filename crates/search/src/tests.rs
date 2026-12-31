@@ -237,6 +237,9 @@ fn groups_have_names_of_any_language() {
         assert_eq!(expand("${r.1}${左}${1}$2").unwrap(), "文中中文");
         // A sign that stands for itself, and brackets that hold no name.
         assert_eq!(expand("$${左} $左 ${} ${左").unwrap(), "${左} $左 ${} ${左");
+        // Nothing closes any of these. To look for it again at each is endless.
+        let open = "${".repeat(1 << 19);
+        assert!(expand(&open).unwrap() == open);
         let missing = |new: &str| match query.template(new).err() {
             Some(QueryError::NoGroup(name)) => name,
             other => panic!("{other:?}"),

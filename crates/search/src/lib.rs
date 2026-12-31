@@ -251,10 +251,7 @@ impl Query {
                 return Err(QueryError::NoGroup(missing));
             }
         }
-        Ok(Template {
-            text: text.into(),
-            groups,
-        })
+        Ok(Template { text, groups })
     }
 
     /// Put numbers in the place of names in brackets, because `interpolate`
@@ -279,6 +276,8 @@ impl Query {
                     new.extend(["${", &index, "}"]);
                     rest
                 }
+                // No bracket closes, so no group follows either.
+                None if sign.starts_with("${") => return Ok(new + sign),
                 _ => {
                     new.push('$');
                     &sign[1..]
