@@ -141,13 +141,22 @@ fn a_neighbour_is_found_in_the_list_and_without_it() {
         let found = search(&query, buffer);
         for at in 0..=buffer.len() {
             let now = buffer.now();
-            let seek = |forward| query.seek(&now, at, forward, &NEVER).unwrap();
+            let seek = |forward| query.seek(&now, at, forward, false, &NEVER).unwrap();
             assert_eq!(seek(true), found.after(at), "after {at}");
             assert_eq!(seek(false), found.before(at), "before {at}");
         }
         assert_eq!(found.nth(&(6..7)), Some(2));
         assert_eq!(found.nth(&(6..8)), None);
         assert_eq!(found.last(), found.before(99));
+    });
+    open(b"xa", "utf-8", |buffer| {
+        let seek = |text, at, filled| {
+            let found = query(text, REGEX).seek(&buffer.now(), at, true, filled, &NEVER);
+            found.unwrap().map(|hit| (hit.start, hit.len))
+        };
+        assert_eq!(seek("x*$", 2, false), Some((2, 0)));
+        assert_eq!(seek("x*$", 2, true), None);
+        assert_eq!(seek("x*", 0, true), Some((0, 1)));
     });
 }
 

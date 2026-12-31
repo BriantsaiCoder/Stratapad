@@ -183,6 +183,31 @@ fn one_match_after_the_other_is_replaced() {
 }
 
 #[test]
+fn a_place_without_text_is_filled_only_once() {
+    // The last lines are not in the list.
+    let mut desk = Desk::new("a\n".repeat(KEPT + 5));
+    desk.look("$", regex());
+    let end = |n: u64| (KEPT as u64 + n) * 2 + 1;
+    let swap = Command::ReplaceNext(desk.swap(";"), ROWS);
+    desk.run(Command::Point {
+        line: KEPT as u64 + 1,
+        column: 0,
+        select: false,
+    });
+    desk.run(swap.clone());
+    assert_eq!(desk.doc.caret.range(), end(0)..end(0));
+    desk.run(swap.clone());
+    assert_eq!(desk.doc.caret.range(), end(1) + 1..end(1) + 1);
+    // Somebody does not wait for the next one, and it is not filled unseen.
+    desk.doc.run(vec![swap.clone(); 3], false).unwrap();
+    desk.settle();
+    assert_eq!(desk.doc.caret.range(), end(2) + 2..end(2) + 2);
+    let text = desk.text();
+    let tail = &text[end(0) as usize - 1..];
+    assert_eq!(tail, "a;\na;\na\na\na\n");
+}
+
+#[test]
 fn everything_is_replaced_and_restored_in_one_step() {
     let mut desk = Desk::new("ab ab\r\nab".repeat(500));
     desk.settle();
@@ -298,6 +323,11 @@ fn the_list_shows_a_line_from_its_start_unless_the_match_is_far_away() {
         (&lines[1].text, &lines[1].spots[..]),
         (&short, &[(41, 43)][..])
     );
+    // An end without text is marked there, too.
+    let mut desk = Desk::new("ab\n\nabc");
+    let lines = desk.look("$", regex()).found.list.unwrap().lines;
+    let spots: Vec<_> = lines.iter().map(|line| line.spots[..].to_vec()).collect();
+    assert_eq!(spots, [[(2, 2)], [(0, 0)], [(3, 3)]]);
 }
 
 #[test]

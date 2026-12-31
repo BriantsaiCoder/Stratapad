@@ -125,6 +125,9 @@ pub struct Finder {
     /// The match that was gone to, and whether that led past an end.
     current: Option<Hit>,
     turned: Option<bool>,
+    /// Where the text ends that came in place of the last match. A match
+    /// without text would be found there again and again.
+    filled: Option<u64>,
     /// The caret went to a match, so the page has to show it.
     pub(super) reached: bool,
     /// The list has to show it, too.
@@ -215,7 +218,7 @@ impl Finder {
         self.stop();
         self.hits = Arc::default();
         self.state = State::New;
-        (self.current, self.turned) = (None, None);
+        (self.current, self.turned, self.filled) = (None, None, None);
         self.version += 1;
         self.listed = None;
     }
@@ -239,6 +242,7 @@ impl Finder {
 
     /// The matches follow an edit until the text rests.
     pub(super) fn edited(&mut self, change: &Change) {
+        self.filled = None;
         if self.query.is_none() {
             return;
         }
@@ -355,17 +359,18 @@ impl Finder {
             return None;
         }
         let query = self.query.clone()?;
+        let filled = forward && self.filled(from);
         let (text, wake) = (buffer.now(), wake.clone());
         let cancel = Arc::<AtomicBool>::default();
         let thread = std::thread::spawn({
             let cancel = cancel.clone();
             move || {
-                let first = query.seek(&text, at, forward, &cancel);
+                let first = query.seek(&text, at, forward, filled, &cancel);
                 let result = first.and_then(|hit| match hit {
                     Some(hit) => Ok(Some((hit, false))),
                     None => {
                         let end = if forward { 0 } else { u64::MAX };
-                        let hit = query.seek(&text, end, forward, &cancel)?;
+                        let hit = query.seek(&text, end, forward, false, &cancel)?;
                         Ok(hit.map(|hit| (hit, true)))
                     }
                 });
@@ -376,6 +381,11 @@ impl Finder {
         });
         self.seek = Some(Seek { thread, cancel });
         None
+    }
+
+    /// The caret is still behind the text that was put in.
+    fn filled(&self, at: &Range<u64>) -> bool {
+        at.is_empty() && self.filled == Some(at.start)
     }
 
     /// Tell how far the search is, for the caret or selection at `at`.
@@ -574,7 +584,7 @@ impl Document {
             return;
         };
         if self.select(span(&hit)) {
-            self.finder.current = Some(hit);
+            (self.finder.current, self.finder.filled) = (Some(hit), None);
             self.finder.turned = turned.then_some(forward);
         }
     }
@@ -676,6 +686,7 @@ impl Document {
             Ok(Some(new)) => {
                 self.apply(Command::Insert(new), follow);
                 self.index.iter_mut().for_each(Buffer::seal);
+                self.finder.filled = Some(self.caret.range().end);
             }
             Ok(None) => {}
             Err(e) => return self.unreplaced(e),
@@ -686,7 +697,8 @@ impl Document {
     /// The text for the selection, if that is a match.
     fn replacement(&self, query: &Query, new: &Template) -> Result<Option<String>, ReplaceError> {
         let range = self.caret.range();
-        let Some(buffer) = self.index.as_ref() else {
+        let index = self.index.as_ref();
+        let Some(buffer) = index.filter(|_| !self.finder.filled(&range)) else {
             return Ok(None);
         };
         let line = buffer.offset(buffer.line(range.start)?)?;
@@ -1056,9 +1068,12 @@ fn line_of(buffer: &Buffer, spots: &[Range<u64>]) -> io::Result<Line> {
     let before = if ahead > NEAR { BEFORE } else { ahead };
     let part = buffer.around(row, first.start, before, AFTER)?;
     let cut = part.offset(0) > row.start;
-    let places = spots.iter().map(|s| part.find(s.start)..part.find(s.end));
-    let places: Vec<_> = places
-        .take_while(|p| p.start < part.text().len().max(1))
+    let end = part.offset(part.text().len());
+    let known = spots
+        .iter()
+        .take_while(|s| s.start < end || s.is_empty() && s.start == end);
+    let places: Vec<_> = known
+        .map(|s| part.find(s.start)..part.find(s.end))
         .collect();
     let shift = |(from, to): (usize, usize)| {
         let at = |column: usize| (column + usize::from(cut)).min(WIDTH);

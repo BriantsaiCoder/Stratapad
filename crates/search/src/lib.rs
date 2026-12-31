@@ -418,12 +418,14 @@ impl Query {
         })
     }
 
-    /// The first match at or after a position, or the last one before it.
+    /// The first match at or after a position, or the last one before it. If
+    /// the place is `filled`, a match without text there is none.
     pub fn seek(
         &self,
         document: &Snapshot,
         at: u64,
         forward: bool,
+        filled: bool,
         cancel: &AtomicBool,
     ) -> io::Result<Option<Hit>> {
         let (mut nth, mut hit, mut walk) = (0, None, self.walk(cancel));
@@ -431,7 +433,7 @@ impl Query {
             let mut over = false;
             let done = walk.scan(chunk, |m| {
                 let start = chunk.offset(m.start);
-                over = start >= at;
+                over = start >= at && !(filled && start == at && m.is_empty());
                 if forward == over {
                     let len = length(chunk, &m);
                     hit = Some(Hit { nth, start, len });
