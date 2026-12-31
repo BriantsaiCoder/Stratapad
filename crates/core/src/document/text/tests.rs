@@ -87,16 +87,17 @@ fn blocks_that_are_read_ahead_fit_together() {
             assert!(joined(&buffer.now()).0 == text);
             let reads = source.reads.load(Ordering::Relaxed) - before;
             assert_eq!(reads, raw.len().div_ceil(BLOCK), "each block once");
-            // Behind an edit the text goes on elsewhere, near and far.
-            let gone = [0..line.len(), text.len() / 2..text.len() - line.len()];
-            let start = text[..gone[1].start].rfind('\n').unwrap() + 1;
-            let unit = raw.len() / (text.len() / line.len());
-            let at = |i: usize| (i / line.len() * unit) as u64;
-            for (from, to) in [(start, gone[1].end), (0, gone[0].end)] {
+            // Behind an edit the text goes on elsewhere: far away, in the block
+            // that was read ahead, and within the first one.
+            let lines = text.len() / line.len();
+            let unit = raw.len() / lines;
+            let near = BLOCK / unit;
+            for gone in [lines / 2..lines - 1, near - 1..near + 4, 0..1] {
+                let at = |i: usize| (i * unit) as u64;
                 buffer
-                    .edit(at(from)..at(to), "new\n", Edit::Other, 0..0)
+                    .edit(at(gone.start)..at(gone.end), "new\n", Edit::Other, 0..0)
                     .unwrap();
-                text.replace_range(from..to, "new\n");
+                text.replace_range(gone.start * line.len()..gone.end * line.len(), "new\n");
             }
             assert!(joined(&buffer.now()).0 == text);
             // Nobody waits for a block that is not read any more.
@@ -108,6 +109,23 @@ fn blocks_that_are_read_ahead_fit_together() {
             assert!(read.is_err());
         });
     }
+}
+
+#[test]
+fn a_block_that_cannot_be_read_ahead_ends_the_text() {
+    let line = "0123456\n";
+    sample(line.repeat(4 * BLOCK / line.len()).as_bytes(), |path| {
+        let buffer = open(path, "utf-8");
+        let never = AtomicBool::new(false);
+        let mut chunks = 0;
+        let read = buffer.now().read(&never, false, |chunk| {
+            chunks += 1;
+            std::fs::write(path, "short").unwrap();
+            ControlFlow::Continue(chunk.range.end)
+        });
+        assert_eq!(read.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(chunks < 4);
+    });
 }
 
 #[test]

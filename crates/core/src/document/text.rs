@@ -7,10 +7,7 @@ use std::{
     io::Write,
     ops::{ControlFlow, Range},
     path::Path,
-    sync::{
-        atomic::AtomicU64,
-        mpsc::{Receiver, Sender, channel},
-    },
+    sync::atomic::AtomicU64,
     thread::Scope,
 };
 
@@ -91,13 +88,12 @@ fn splits(text: &[u8], at: usize) -> bool {
 /// A smaller file is read before a thread for that could help.
 const LARGE: u64 = 2 * BLOCK as u64;
 
-/// A block of the file, and memory for it or what it holds.
-type Block<T> = (u64, usize, T);
-
 /// Reads the next block while somebody looks at the last one.
 struct Ahead {
-    asked: Option<u64>,
-    ask: Sender<Block<Vec<u8>>>,
+    /// A block is on its way. There is never more than one.
+    asked: bool,
+    /// Where it starts, and memory for it.
+    ask: SyncSender<(u64, Vec<u8>)>,
     got: Receiver<io::Result<Vec<u8>>>,
     spare: Vec<u8>,
 }
@@ -105,11 +101,11 @@ struct Ahead {
 impl Ahead {
     /// The thread ends along with this.
     fn new<'s>(scope: &'s Scope<'s, '_>, source: &'s FileSource, cancel: &'s AtomicBool) -> Self {
-        let (ask, asked) = channel::<Block<Vec<u8>>>();
-        let (give, got) = channel();
+        let (ask, asked) = sync_channel::<(u64, Vec<u8>)>(1);
+        let (give, got) = sync_channel(1);
         scope.spawn(move || {
-            for (at, size, mut data) in asked {
-                data.resize(size, 0);
+            for (at, mut data) in asked {
+                data.resize((source.bytes - at).min(BLOCK as u64) as usize, 0);
                 let read = source.read_block(at, &mut data, cancel).map(|()| data);
                 if give.send(read).is_err() {
                     break;
@@ -117,31 +113,25 @@ impl Ahead {
             }
         });
         Self {
-            asked: None,
+            asked: false,
             ask,
             got,
             spare: Vec::new(),
         }
     }
 
-    /// The block at a position, if that is what was read. Whoever needs one
-    /// that could not be read tries again, and learns why.
-    fn take(&mut self, at: u64) -> Option<Vec<u8>> {
-        let asked = self.asked.take()?;
-        let data = self.got.recv().ok()?.ok()?;
-        if asked == at {
-            return Some(data);
+    /// The block that was asked for. Whoever needs one that could not be read
+    /// tries again, and learns why.
+    fn take(&mut self) -> Option<Vec<u8>> {
+        if !std::mem::take(&mut self.asked) {
+            return None;
         }
-        self.spare = data;
-        None
+        self.got.recv().ok()?.ok()
     }
 
-    fn ask(&mut self, source: &FileSource, at: u64) {
-        let size = (source.bytes - at).min(BLOCK as u64) as usize;
-        let block = (at, size, std::mem::take(&mut self.spare));
-        if size > 0 && self.ask.send(block).is_ok() {
-            self.asked = Some(at);
-        }
+    fn ask(&mut self, at: u64) {
+        let block = (at, std::mem::take(&mut self.spare));
+        self.asked = self.ask.send(block).is_ok();
     }
 }
 
@@ -196,8 +186,9 @@ impl Window {
                 source.read_block(at, &mut self.data, cancel)?;
                 self.at = at;
             }
-            if let Some(ahead) = &mut self.ahead {
-                ahead.ask(source, self.at + self.data.len() as u64);
+            let end = self.at + self.data.len() as u64;
+            if let Some(ahead) = self.ahead.as_mut().filter(|_| end < source.bytes) {
+                ahead.ask(end);
             }
         }
         Ok(())
@@ -208,10 +199,11 @@ impl Window {
         let Some(ahead) = &mut self.ahead else {
             return false;
         };
-        let end = self.at.saturating_add(self.data.len() as u64);
-        let Some(mut next) = ahead.take(end) else {
+        let Some(mut next) = ahead.take() else {
             return false;
         };
+        // That is where the next block starts.
+        let end = self.at + self.data.len() as u64;
         let fits = (self.at..=end).contains(&at) && at + need <= end + next.len() as u64;
         if fits {
             // A character can begin in one block and end in the next.
