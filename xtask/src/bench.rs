@@ -133,25 +133,27 @@ fn copied(
     path: &Path,
     work: impl FnOnce(&FileSource, Buffer, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    let copy = path.with_extension("bench-save");
-    if copy.try_exists()? {
-        return Err(file_error(
-            "keep the existing",
-            &copy,
-            io::ErrorKind::AlreadyExists.into(),
-        ));
+    // Nobody else can have made this folder, so what is in it can go.
+    let dir = path.with_extension("bench-save");
+    std::fs::create_dir(&dir).map_err(|e| file_error("create", &dir, e))?;
+    let result = copied_to(path, &dir.join("copy"), work);
+    match (result, std::fs::remove_dir_all(&dir)) {
+        (Ok(()), removed) => removed,
+        (Err(e), _) => Err(e),
     }
+}
+
+fn copied_to(
+    path: &Path,
+    copy: &Path,
+    work: impl FnOnce(&FileSource, Buffer, &Path) -> io::Result<()>,
+) -> io::Result<()> {
     let doc = FileSource::open(path).map_err(|e| file_error("open", path, e))?;
     let index = doc
         .start_index()
         .and_then(|job| job.finish(&doc))
         .map_err(|e| file_error("index", path, e))?;
-    let result = work(&doc, Buffer::new(index)?, &copy);
-    // It can be missing after an error.
-    match (result, std::fs::remove_file(&copy)) {
-        (Ok(()), removed) => removed,
-        (Err(e), _) => Err(e),
-    }
+    work(&doc, Buffer::new(index)?, copy)
 }
 
 /// Tell the size of the copy and how long it took.
@@ -238,6 +240,11 @@ mod tests {
         let report = String::from_utf8(result).unwrap();
         assert!(report.contains("create bytes=40 ") && report.contains("replace bytes=61 "));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        // What is there already is not touched.
+        let other = path.with_extension("bench-save");
+        std::fs::write(&other, "mine").unwrap();
+        assert!(save(&path, io::sink()).is_err());
+        assert_eq!(std::fs::read(&other).unwrap(), b"mine");
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
