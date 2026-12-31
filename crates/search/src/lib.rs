@@ -261,7 +261,11 @@ impl Query {
         while let Some(at) = text.find('$') {
             let (before, sign) = text.split_at(at);
             new.push_str(before);
-            let group = sign.strip_prefix("${").and_then(|s| s.split_once('}'));
+            let group = sign.strip_prefix("${").and_then(|name| {
+                // Only what a name in a pattern can hold.
+                let end = name.find(|c: char| !c.is_alphanumeric() && !"_.[]".contains(c))?;
+                Some((&name[..end], name[end..].strip_prefix('}')?))
+            });
             text = match group {
                 _ if sign.starts_with("$$") => {
                     new.push_str("$$");
@@ -276,8 +280,6 @@ impl Query {
                     new.extend(["${", &index, "}"]);
                     rest
                 }
-                // No bracket closes, so no group follows either.
-                None if sign.starts_with("${") => return Ok(new + sign),
                 _ => {
                     new.push('$');
                     &sign[1..]

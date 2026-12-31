@@ -237,6 +237,11 @@ fn groups_have_names_of_any_language() {
         assert_eq!(expand("${r.1}${左}${1}$2").unwrap(), "文中中文");
         // A sign that stands for itself, and brackets that hold no name.
         assert_eq!(expand("$${左} $左 ${} ${左").unwrap(), "${左} $左 ${} ${左");
+        // No name can hold these, so the brackets are text around a group.
+        assert_eq!(
+            expand("${$1} ${x:-$2} ${a b}").unwrap(),
+            "${中} ${x:-文} ${a b}"
+        );
         // Nothing closes any of these. To look for it again at each is endless.
         let open = "${".repeat(1 << 19);
         assert!(expand(&open).unwrap() == open);
