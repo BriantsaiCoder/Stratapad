@@ -216,7 +216,7 @@ impl Caret {
     }
 
     /// A match can start or end in a character, also when the search is over. The
-    /// page shows all of that as selected, so an edit by hand takes all of it.
+    /// page shows all of that as selected, so an edit by hand and a copy take all of it.
     pub fn take_whole(&mut self, buffer: &mut Buffer) -> io::Result<()> {
         let range = self.range();
         let start = buffer.edge(range.start, false)?;

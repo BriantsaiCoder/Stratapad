@@ -1163,6 +1163,32 @@ fn a_new_place_is_not_counted_in_an_old_list() {
 }
 
 #[test]
+fn a_match_without_text_shows_where_nothing_can_be_typed() {
+    let mut desk = Desk::new("ab\nc");
+    desk.run(Command::Allow(false));
+    desk.look("$", regex());
+    let shown = |desk: &mut Desk| {
+        let frame = desk.frame();
+        let carets = frame.looks.iter().map(|look| look.caret);
+        (carets.collect::<Vec<_>>(), frame.caret)
+    };
+    assert_eq!(shown(&mut desk), (vec![None, None], None));
+    desk.next(true);
+    assert_eq!(shown(&mut desk), (vec![Some(2), None], Some((1, 2))));
+    desk.next(true);
+    assert_eq!(shown(&mut desk), (vec![None, Some(1)], Some((2, 1))));
+}
+
+#[test]
+fn a_list_tells_if_it_does_not_hold_all_matches() {
+    for (more, cut) in [(0, false), (1, true)] {
+        let mut desk = Desk::new("a".repeat(KEPT + more));
+        let frame = desk.look("a", Options::default());
+        assert_eq!(frame.found.list.unwrap().cut, cut);
+    }
+}
+
+#[test]
 fn the_same_text_for_a_match_is_no_edit() {
     let mut desk = Desk::new("ab ab");
     desk.look("a(b)", regex());

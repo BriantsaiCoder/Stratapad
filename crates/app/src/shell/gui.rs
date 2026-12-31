@@ -1290,6 +1290,9 @@ fn the_list_of_matches_leads_to_their_lines(desk: &Desk) {
     // The list of the other one is still on screen.
     let row = Command::GoMatch(0, 0);
     assert!(!desk.shell.submit(Action::Do(row)));
+    desk.ui.invoke_replace_all("x".into());
+    desk.rest();
+    assert!(desk.told().contains("沒有取代") && !desk.dirty(a));
     desk.until(|desk| desk.ui.get_list_total() == 200);
     desk.shell.close(vec![a, b], false);
     desk.rest();

@@ -677,7 +677,7 @@ impl Document {
                 Command::StopSearch => self.stop_search(),
                 Command::Export { path, asked, open } => self.export(path, asked, open),
                 command => {
-                    let whole = command.edits();
+                    let whole = command.edits() || matches!(command, Command::Copy(_));
                     self.apply(command, whole, follow);
                 }
             }
@@ -1329,6 +1329,8 @@ impl Document {
             .into_iter();
         let index = self.index.as_ref();
         let marks = self.marks();
+        // Nothing else shows a match without text.
+        let caret = locked.is_none() || self.caret.range().is_empty() && self.on_match();
         let looks = page.rows.iter().zip(0..).map(|(text, i)| {
             let found = found.next().unwrap_or_default();
             let Some(line) = spot.line(None, 0).map(|top| top + i) else {
@@ -1339,7 +1341,7 @@ impl Document {
             };
             let mut look = Look::default();
             if index.is_some() {
-                look = self.caret.look(line, text, view, locked.is_none());
+                look = self.caret.look(line, text, view, caret);
                 look.changed = page.changed.get(i as usize) == Some(&true);
             }
             look.marked = marks.contains(&line);
@@ -1355,7 +1357,7 @@ impl Document {
         let (src, index) = (&self.source, self.index.as_ref());
         Ok(Frame {
             looks,
-            caret: (locked.is_none() || selected.is_some()).then_some(self.caret.at),
+            caret: (caret || selected.is_some()).then_some(self.caret.at),
             selected,
             conflict: self.conflict,
             locked,

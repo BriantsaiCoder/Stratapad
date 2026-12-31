@@ -1301,6 +1301,10 @@ impl Shell {
             Action::FindNext(forward) => {
                 command = Some(Command::FindNext { forward, rows });
             }
+            // The bar may still tell of the tab that was left.
+            Action::Replace(..) if req.fresh => {
+                return refuse(&mut req, "文件還沒顯示，沒有取代。請再按一次。");
+            }
             Action::Replace(text, all) => {
                 let find = req.find.clone();
                 let new = Swap { find, text };

@@ -62,6 +62,8 @@ pub struct Listed {
     pub version: u64,
     pub first: usize,
     pub total: usize,
+    /// There are more matches than the list keeps.
+    pub cut: bool,
     pub lines: Arc<Vec<Line>>,
     /// The row that holds the selected match.
     pub current: Option<usize>,
@@ -1255,9 +1257,9 @@ impl Document {
 
     fn list(&mut self, list: List, at: &Range<u64>) -> io::Result<Listed> {
         let finder = &mut self.finder;
-        let (total, current, first, rows) = {
+        let (total, cut, current, first, rows) = {
             let hits = finder.hits.lock().expect("matches");
-            let total = hits.rows();
+            let (total, cut) = (hits.rows(), !hits.complete());
             let current = hits.nth(at).map(|nth| hits.row_of(nth as usize));
             let last = total.saturating_sub(list.rows);
             let mut first = list.first.min(last);
@@ -1271,7 +1273,7 @@ impl Document {
             } else {
                 (first..end).map(|row| hits.row(row)).collect()
             };
-            (total, current, first, rows)
+            (total, cut, current, first, rows)
         };
         let key = (finder.version, first, (first + list.rows).min(total));
         if let (Some(buffer), false) = (&self.index, rows.is_empty()) {
@@ -1286,6 +1288,7 @@ impl Document {
             version: key.0,
             first,
             total,
+            cut,
             lines: lines.map(|listed| listed.1.clone()).unwrap_or_default(),
             current,
         })
