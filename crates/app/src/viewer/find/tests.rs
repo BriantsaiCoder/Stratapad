@@ -38,22 +38,28 @@ impl Desk {
     }
 
     fn look(&mut self, text: &str, options: Options) -> Frame {
-        let list = Some(List { first: 0, rows: 5 });
+        let list = Some(List {
+            first: 0,
+            rows: 5,
+            ..List::default()
+        });
         self.doc.look_for(&find(text, options), list, false);
         self.settle()
     }
 
     fn frame(&mut self) -> Frame {
-        self.wide(VIEW.width)
+        let cancel = AtomicBool::new(false);
+        let top = self.doc.home().0;
+        self.doc
+            .frame(VIEW, Spot::Line(top), false, false, true, &cancel)
+            .unwrap()
     }
 
-    /// The page and the list in a window with room for that many columns.
-    fn wide(&mut self, width: usize) -> Frame {
-        let cancel = AtomicBool::new(false);
-        let (view, top) = (Viewport { width, ..VIEW }, self.doc.home().0);
-        self.doc
-            .frame(view, Spot::Line(top), false, false, true, &cancel)
-            .unwrap()
+    /// The list where it has room for that many columns.
+    fn listed(&mut self, columns: usize) -> Arc<Vec<Line>> {
+        let list = self.doc.finder.list.as_mut().unwrap();
+        list.columns = columns;
+        self.frame().found.list.unwrap().lines
     }
 
     /// Wait until nothing goes on in the background.
@@ -393,7 +399,7 @@ fn the_list_shows_a_line_from_its_start_unless_the_match_is_far_away() {
     let far = format!("{}ab", "x".repeat(101));
     let mut desk = Desk::new(format!("{near}\n{far}"));
     desk.look("ab", Options::default());
-    let lines = desk.wide(120).found.list.unwrap().lines;
+    let lines = desk.listed(120);
     assert_eq!(
         (&lines[0].text, &lines[0].spots[..]),
         (&near, &[(100, 102)][..])
@@ -406,13 +412,9 @@ fn the_list_shows_a_line_from_its_start_unless_the_match_is_far_away() {
     // Tabs before it do not push it out of sight.
     let mut desk = Desk::new("\t".repeat(60) + "ab");
     desk.look("ab", Options::default());
-    let list = desk.wide(120).found.list.unwrap();
-    assert_eq!(list.lines[0].spots.len(), 1);
-    assert!(
-        list.lines[0].spots[0].0 <= NEAR as usize + 1,
-        "{:?}",
-        list.lines[0]
-    );
+    let lines = desk.listed(120);
+    assert_eq!(lines[0].spots.len(), 1);
+    assert!(lines[0].spots[0].0 <= NEAR as usize + 1, "{:?}", lines[0]);
     // An end without text is marked there, too.
     let mut desk = Desk::new("ab\n\nabc");
     let lines = desk.look("$", regex()).found.list.unwrap().lines;
@@ -428,19 +430,24 @@ fn a_narrow_list_still_shows_the_match() {
     let list = Some(List {
         first: 0,
         rows: 200,
+        columns: 120,
     });
     let what = find("keyword", Options::default());
     desk.doc.look_for(&what, list, false);
-    desk.settle();
-    let wide = desk.wide(120).found.list.unwrap().lines;
+    let wide = desk.settle().found.list.unwrap().lines;
     assert_eq!((wide.len(), wide[100].spots[0]), (102, (100, 107)));
     for width in [91, 61, 60] {
-        for line in desk.wide(width).found.list.unwrap().lines.iter() {
+        for line in desk.listed(width).iter() {
             assert!(line.spots[0].1 <= width, "{width}: {line:?}");
         }
     }
     // A wider one has room for the start of the line again.
-    assert_eq!(desk.wide(120).found.list.unwrap().lines, wide);
+    assert_eq!(desk.listed(120), wide);
+    // What counts is the room that the text takes, not its bytes.
+    let mut desk = Desk::new("中".repeat(32) + "keyword");
+    desk.look("keyword", Options::default());
+    assert_eq!(desk.listed(91)[0].spots[..], [(64, 71)]);
+    assert!(desk.listed(60)[0].text.starts_with('…'));
 }
 
 #[test]
@@ -470,7 +477,11 @@ fn what_cannot_be_searched_says_why() {
     assert_eq!(frame.looks[0].found, [(0, 2)]);
     assert_eq!(frame.found.note, "跟隨檔尾時只標示畫面");
     let mut desk = Desk::new(b"a\0b");
-    let list = Some(List { first: 0, rows: 5 });
+    let list = Some(List {
+        first: 0,
+        rows: 5,
+        ..List::default()
+    });
     desk.doc
         .look_for(&find("a", Options::default()), list, false);
     let found = desk.frame().found;
@@ -639,7 +650,11 @@ fn a_very_long_match_is_replaced_if_all_of_it_is_known() {
 #[test]
 fn a_file_that_turns_out_to_be_no_text_is_not_searched() {
     let mut desk = Desk::new([&b"ab\n".repeat(200_000)[..], b"\0"].concat());
-    let list = Some(List { first: 0, rows: 5 });
+    let list = Some(List {
+        first: 0,
+        rows: 5,
+        ..List::default()
+    });
     desk.doc
         .look_for(&find("ab", Options::default()), list, false);
     assert!(desk.doc.finder.query.is_some());
@@ -916,7 +931,11 @@ fn only_so_many_searches_run_at_a_time() {
     let room = desk.doc.finder.room;
     let others: Vec<_> = std::iter::from_fn(|| room.start()).collect();
     assert_eq!(others.len(), MAX_RUNNING);
-    let list = Some(List { first: 0, rows: 5 });
+    let list = Some(List {
+        first: 0,
+        rows: 5,
+        ..List::default()
+    });
     desk.doc
         .look_for(&find("ab", Options::default()), list, false);
     let next = Command::FindNext {

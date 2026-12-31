@@ -202,7 +202,12 @@ fn look(ui: &Pad, req: &mut Request) {
         first = 0;
     }
     let rows = ui.get_list_rows().clamp(1, 512) as usize;
-    req.list = ui.get_listed().then_some(List { first, rows });
+    let columns = ui.get_list_cols().clamp(1, 2048) as usize;
+    req.list = ui.get_listed().then_some(List {
+        first,
+        rows,
+        columns,
+    });
 }
 
 /// Names for the tabs. Files with the same name also get as much of their

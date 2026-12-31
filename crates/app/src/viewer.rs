@@ -1353,7 +1353,7 @@ impl Document {
         let looks = looks.collect();
         let selected = index.and_then(|_| self.caret.selected());
         let picked = self.picked();
-        let found = self.found(view.width)?;
+        let found = self.found()?;
         let (src, index) = (&self.source, self.index.as_ref());
         Ok(Frame {
             looks,

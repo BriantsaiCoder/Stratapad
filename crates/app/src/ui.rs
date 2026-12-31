@@ -247,6 +247,8 @@ slint::slint! {
         private property <length> list-wanted: 200px;
         private property <length> list-size: 200px;
         out property <int> list-rows: max(1, floor((results.height - 38px) / root.line-height-px));
+        // The numbers are on the left and the rail is on the right.
+        out property <int> list-cols: max(1, floor((results.width - 113px) / root.cell));
         callback find-changed();
         callback find-next(bool);
         callback replace(string);

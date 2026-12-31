@@ -41,6 +41,7 @@ pub struct Find {
 pub struct List {
     pub first: usize,
     pub rows: usize,
+    pub columns: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1236,10 +1237,10 @@ impl Document {
     }
 
     /// What to tell about the search along with a page.
-    pub(super) fn found(&mut self, width: usize) -> io::Result<Found> {
+    pub(super) fn found(&mut self) -> io::Result<Found> {
         let at = self.caret.range();
         let list = match self.finder.list {
-            Some(list) if self.finder.query.is_some() => Some(self.list(list, width, &at)?),
+            Some(list) if self.finder.query.is_some() => Some(self.list(list, &at)?),
             Some(_) => Some(Listed::default()),
             None => None,
         };
@@ -1262,8 +1263,8 @@ impl Document {
         })
     }
 
-    fn list(&mut self, list: List, width: usize, at: &Range<u64>) -> io::Result<Listed> {
-        let near = (width.saturating_sub(ROOM) as u64).clamp(BEFORE, NEAR);
+    fn list(&mut self, list: List, at: &Range<u64>) -> io::Result<Listed> {
+        let near = (list.columns.saturating_sub(ROOM) as u64).clamp(BEFORE, NEAR);
         let finder = &mut self.finder;
         let (total, cut, current, first, rows) = {
             let hits = finder.hits.lock().expect("matches");
@@ -1358,8 +1359,8 @@ fn line_of(buffer: &Buffer, spots: &[Range<u64>], near: u64) -> io::Result<Line>
     let number = buffer.line(first.start)?;
     let row = buffer.row(number)?;
     let ahead = first.start - row.start;
-    let mut before = if ahead > near { BEFORE } else { ahead };
-    // Tabs take more columns than bytes.
+    let mut before = if ahead > NEAR { BEFORE } else { ahead };
+    // Tabs take more columns than bytes, and most other characters fewer.
     let part = loop {
         let part = buffer.around(row, first.start, before, AFTER)?;
         let at = part.find(first.start);
@@ -1367,7 +1368,7 @@ fn line_of(buffer: &Buffer, spots: &[Range<u64>], near: u64) -> io::Result<Line>
         if before == 0 || place.iter().all(|s| s.0 as u64 <= near) {
             break part;
         }
-        before /= 2;
+        before = if before > BEFORE { BEFORE } else { before / 2 };
     };
     let cut = part.offset(0) > row.start;
     let end = part.offset(part.text().len());

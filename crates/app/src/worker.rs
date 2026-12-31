@@ -1121,7 +1121,11 @@ mod tests {
     fn the_list_goes_on_from_the_match_unless_the_reader_moved_it() {
         let mut req = Request::initial(Instant::now());
         req.find = Some(Arc::default());
-        req.list = Some(List { first: 3, rows: 5 });
+        req.list = Some(List {
+            first: 3,
+            rows: 5,
+            ..List::default()
+        });
         let asked = req.clone();
         let shown = Listed {
             first: 40,
@@ -1129,7 +1133,11 @@ mod tests {
         };
         req.scrolled(&asked, Some(&shown));
         assert_eq!(req.list.unwrap().first, 40);
-        req.list = Some(List { first: 7, rows: 5 });
+        req.list = Some(List {
+            first: 7,
+            rows: 5,
+            ..List::default()
+        });
         req.scrolled(&asked, Some(&shown));
         assert_eq!(req.list.unwrap().first, 7);
         // The list of another search starts at its top.
