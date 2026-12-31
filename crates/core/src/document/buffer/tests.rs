@@ -814,9 +814,10 @@ fn a_landmark_is_known_before_the_first_edit() {
         .encode_utf16()
         .flat_map(u16::to_le_bytes)
         .collect();
-    let file = tempfile::NamedTempFile::new().unwrap();
-    std::fs::write(file.path(), &text).unwrap();
-    let mut buffer = open(file.path(), "utf-16le");
+    // An open file could not be held for the edit.
+    let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+    std::fs::write(&path, &text).unwrap();
+    let mut buffer = open(&path, "utf-16le");
     let at = buffer.offset(2500).unwrap();
     buffer.edit(at..at, "x", Edit::Other, at..at).unwrap();
     assert_eq!(buffer.landmark(1500), Some((1001, 6000)));
