@@ -115,6 +115,8 @@ pub struct Snapshot {
     pub(super) added: Arc<String>,
     pub(super) pieces: Arc<Vec<Piece>>,
     pub(super) format: Format,
+    /// The pieces know their lines.
+    pub(super) counted: bool,
 }
 
 /// Remove the version that a save replaced. Return false and keep it if it is
@@ -258,6 +260,7 @@ impl Snapshot {
                 encoding: source.encoding,
                 bom: start > 0,
             },
+            counted: false,
         }
     }
 

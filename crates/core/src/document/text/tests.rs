@@ -175,6 +175,22 @@ fn a_new_text_that_ends_within_a_character_is_refused() {
 }
 
 #[test]
+fn a_file_that_was_never_counted_is_not_replaced_in() {
+    sample(b"a\nb", |path| {
+        let (never, done) = (AtomicBool::new(false), AtomicU64::new(0));
+        let text = Snapshot::of(&FileSource::open(path).unwrap());
+        let (start, len) = (2, 1);
+        let spot = Spot {
+            start,
+            len,
+            text: 1,
+        };
+        let new = text.replace(&[spot], "x".into(), &never, &done);
+        assert_eq!(new.err().unwrap().kind(), io::ErrorKind::InvalidInput);
+    });
+}
+
+#[test]
 fn a_long_text_for_one_range_comes_in_pieces() {
     sample(b"axb", |path| {
         let mut buffer = open(path, "utf-8");

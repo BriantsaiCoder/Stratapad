@@ -342,8 +342,8 @@ impl Caret {
         let range = self.range();
         let collapse = !select && !range.is_empty();
         let at = match to {
-            Go::Left if collapse => range.start,
-            Go::Right if collapse => range.end,
+            Go::Left if collapse => buffer.edge(range.start, false)?,
+            Go::Right if collapse => buffer.edge(range.end, true)?,
             Go::Left | Go::Right => buffer.step(self.head, to == Go::Right)?,
             Go::WordLeft | Go::WordRight => buffer.word(self.head, to == Go::WordRight)?,
             Go::Home => buffer.row(buffer.line(self.head)?)?.start,

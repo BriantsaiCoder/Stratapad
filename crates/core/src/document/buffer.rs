@@ -384,6 +384,7 @@ impl Buffer {
             added: self.added.clone(),
             pieces: self.pieces.clone(),
             format: self.format,
+            counted: true,
         }
     }
 
@@ -1209,6 +1210,19 @@ impl Buffer {
         let i = stops.partition_point(|s| s.0 <= at).max(1) - 1;
         let inside = stops[i].0 < at && i + 1 < stops.len();
         Ok(((line, stops[i].1), (line, stops[i + usize::from(inside)].1)))
+    }
+
+    /// The caret position at a place, or beside it if that is in a character. A
+    /// match can start or end there.
+    pub fn edge(&mut self, at: u64, forward: bool) -> io::Result<u64> {
+        let (_, row) = self.row_of(at)?;
+        if at >= row.end {
+            return Ok(at);
+        }
+        let stops = self.stops(row, Goal::Offset(at))?;
+        let i = stops.partition_point(|s| s.0 <= at).max(1) - 1;
+        let next = stops.get(i + 1).filter(|_| forward && stops[i].0 < at);
+        Ok(next.unwrap_or(&stops[i]).0)
     }
 
     /// The caret position closest to a column.

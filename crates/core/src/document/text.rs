@@ -441,7 +441,8 @@ impl Snapshot {
 
     /// Prepare to replace many ranges at once. They are in order, do not
     /// overlap and touch no line ending. `text` holds what comes instead, all
-    /// in one, without line endings. Only the text of a `Buffer` knows its lines.
+    /// in one, without line endings. Only the text of a `Buffer` knows its
+    /// lines, so there is an error for any other.
     pub fn replace(
         &self,
         spots: &[Spot],
@@ -449,6 +450,9 @@ impl Snapshot {
         cancel: &AtomicBool,
         progress: &AtomicU64,
     ) -> io::Result<Replacement> {
+        if !self.counted {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         let mut plan = Plan {
             snapshot: self,
             window: Window::default(),

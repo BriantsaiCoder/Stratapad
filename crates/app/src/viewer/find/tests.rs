@@ -1173,3 +1173,53 @@ fn a_search_without_news_shows_no_other_page() {
     assert!(desk.doc.step_search() && busy(&desk));
     assert!(!desk.doc.step_search() && busy(&desk));
 }
+
+#[test]
+fn a_single_match_that_takes_long_holds_up_no_page() {
+    // On a computer of any speed, this takes much longer than a page may.
+    let long = if cfg!(debug_assertions) {
+        30_000
+    } else {
+        400_000
+    };
+    let bit = |i: u32| if i.count_ones() & 1 == 0 { '0' } else { '1' };
+    let text: String = (0..long).map(bit).collect();
+    let mut desk = Desk::new(text);
+    desk.settle();
+    let slow = find("[01]*1[01]{20000}[23]", regex());
+    desk.doc.look_for(&slow, None, false);
+    let start = Instant::now();
+    assert!(desk.frame().looks[0].found.is_empty() && desk.doc.finder.tough);
+    assert!(start.elapsed() < 2 * PATIENCE);
+    // The next page does not try again.
+    let start = Instant::now();
+    desk.frame();
+    assert!(start.elapsed() < PATIENCE / 2);
+    desk.look("0", regex());
+    assert!(!desk.frame().looks[0].found.is_empty());
+}
+
+#[test]
+fn a_caret_never_stays_inside_a_character() {
+    let go = |to| Command::Go { to, select: false };
+    let mut desk = Desk::new("ae\u{301}b");
+    desk.look("e", Options::default());
+    assert_eq!(desk.next(true).0, 1..2);
+    desk.run(go(crate::editor::Go::Right));
+    assert_eq!(desk.doc.caret.range(), 4..4);
+    desk.look("\u{301}", Options::default());
+    desk.next(true);
+    desk.run(go(crate::editor::Go::Left));
+    assert_eq!(desk.doc.caret.range(), 1..1);
+}
+
+#[test]
+fn a_file_that_is_to_be_read_again_is_not_searched() {
+    let mut desk = Desk::new("ab");
+    desk.settle();
+    desk.doc.stale = true;
+    desk.doc
+        .look_for(&find("ab", Options::default()), None, false);
+    assert!(desk.doc.finder.due.is_some());
+    assert!(desk.doc.interval(false) >= Duration::from_secs(1));
+}

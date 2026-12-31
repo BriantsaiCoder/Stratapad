@@ -153,10 +153,11 @@ impl Drop for Running {
     }
 }
 
-/// Do something that takes no time except in a very long line. Then it is given
-/// up, because a save has to wait for it, too.
+/// Do something that hardly takes any time except in a very long line. Then it
+/// is given up, because a save has to wait for it, too.
 fn within<T: Send + 'static>(
     room: Room,
+    stop: &AtomicBool,
     work: impl FnOnce(&AtomicBool) -> T + Send + 'static,
 ) -> Option<T> {
     let running = room.start()?;
@@ -170,7 +171,13 @@ fn within<T: Send + 'static>(
             let _ = done.send(result);
         }
     });
-    let result = result.recv_timeout(PATIENCE).ok();
+    let end = Instant::now() + PATIENCE;
+    let result = loop {
+        let found = result.recv_timeout(Duration::from_millis(5));
+        if found.is_ok() || stop.load(Ordering::Relaxed) || Instant::now() > end {
+            break found.ok();
+        }
+    };
     cancel.store(true, Ordering::Relaxed);
     result
 }
@@ -201,6 +208,8 @@ pub struct Finder {
     /// Where the text ends that came in place of the last match, and what was
     /// looked for. A match without text would be found there again and again.
     filled: Option<(u64, Option<Arc<Find>>)>,
+    /// A single match took too long for a page, so there are no more marks.
+    tough: bool,
     /// The caret went to a match, so the page has to show it.
     pub(super) reached: bool,
     /// The list has to show it, too.
@@ -492,6 +501,36 @@ impl Finder {
         None
     }
 
+    /// The marks of each part of a page. What is left without marks after a
+    /// while would hold up everything else.
+    fn marks<T: Send + 'static>(
+        &mut self,
+        parts: Vec<T>,
+        cancel: &AtomicBool,
+        find: impl Fn(&Query, &T, &dyn Fn() -> bool) -> Vec<(usize, usize)> + Send + 'static,
+    ) -> Vec<Vec<(usize, usize)>> {
+        let Some(query) = self.query.clone() else {
+            return Vec::new();
+        };
+        let start = Instant::now();
+        let all = move |cancel: &AtomicBool| {
+            let late = || cancel.load(Ordering::Relaxed) || start.elapsed() > PATIENCE / 2;
+            let row = |part| match late() {
+                true => Vec::new(),
+                false => find(&query, part, &late),
+            };
+            parts.iter().map(row).collect()
+        };
+        let regex = self.find.as_ref().is_some_and(|find| find.options.regex);
+        if !regex {
+            return all(cancel);
+        }
+        // A single match can take minutes, and nothing ends that.
+        let found = within(self.room, cancel, all);
+        self.tough = found.is_none() && start.elapsed() > PATIENCE;
+        found.unwrap_or_default()
+    }
+
     /// The caret is still behind the text that was put in for this search.
     fn filled(&self, at: &Range<u64>) -> bool {
         let last = self.filled.as_ref();
@@ -572,6 +611,7 @@ impl Document {
         finder.follow = follow;
         finder.clear();
         (finder.query, finder.due, finder.going) = (None, None, None);
+        finder.tough = false;
         finder.wrong.clear();
         finder.find.clone_from(find);
         let Some(find) = find.as_ref().filter(|find| !find.text.is_empty()) else {
@@ -773,7 +813,9 @@ impl Document {
         self.finder.stay();
         if self.finder.stale {
             // Only the place is certain, and not that it still matches.
-            self.select(hit.start..hit.start);
+            let at = self.index.as_mut().map(|b| b.edge(hit.start, false));
+            let at = at.and_then(Result::ok).unwrap_or(hit.start);
+            self.select(at..at);
         } else {
             self.go_to(Some((hit, false)), true);
         }
@@ -851,7 +893,7 @@ impl Document {
         };
         let line = buffer.offset(buffer.line(range.start)?)?;
         let (text, at, sure) = (buffer.now(), range.start, self.on_match());
-        let found = within(self.finder.room, move |cancel| {
+        let found = within(self.finder.room, &AtomicBool::new(false), move |cancel| {
             let found = query.expand(&text, line, range.clone(), &new, cancel)?;
             let there = sure || found.is_some() && query.finds(&text, line, range, cancel)?;
             Ok(found.filter(|_| there))
@@ -1109,32 +1151,24 @@ impl Document {
         numbered: bool,
         cancel: &AtomicBool,
     ) -> io::Result<Vec<Vec<(usize, usize)>>> {
-        let Some(query) = self.finder.query.clone() else {
+        if self.finder.query.is_none() || self.finder.tough {
             return Ok(Vec::new());
-        };
-        // What is left without marks after that would hold up everything else.
-        let start = Instant::now();
-        let late = || cancel.load(Ordering::Relaxed) || start.elapsed() > PATIENCE;
+        }
         let index = self
             .index
             .as_mut()
             .filter(|_| numbered && !self.finder.follow);
         let Some(buffer) = index else {
-            let row = |text: &String| {
-                if late() {
-                    return Vec::new();
-                }
+            let rows = page.rows.clone();
+            return Ok(self.finder.marks(rows, cancel, |query, text, late| {
                 let found = query.find(text, (false, false), late);
                 let mut spots = stratapad_core::spans(text, 0, &found);
                 spots.dedup();
                 spots
-            };
-            return Ok(page.rows.iter().map(row).collect());
+            }));
         };
-        let row = |part: &stratapad_core::Excerpt| {
-            if late() {
-                return Vec::new();
-            }
+        let parts = buffer.excerpts(view, cancel)?;
+        let found = self.finder.marks(parts, cancel, move |query, part, late| {
             let shown = |at: usize| at.saturating_sub(view.left).min(view.width);
             let spots = part
                 .columns(&query.find(part.text(), part.cut, late))
@@ -1149,8 +1183,7 @@ impl Document {
             // Many can be in one place if their characters have no width.
             spots.dedup();
             spots
-        };
-        let found = buffer.excerpts(view, cancel)?.iter().map(row).collect();
+        });
         if cancel.load(Ordering::Relaxed) {
             return Err(io::ErrorKind::Interrupted.into());
         }

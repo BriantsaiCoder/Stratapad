@@ -1179,7 +1179,8 @@ fn a_replacement_stops_with_the_bar(desk: &Desk) {
     desk.ui.invoke_open_find(true);
     desk.until(|desk| desk.ui.get_find_busy());
     desk.ui.invoke_replace_all("x".into());
-    // No frame has shown yet that there is work to stop.
+    desk.until(|desk| desk.ui.get_find_note().contains("全部取代中"));
+    // As if no frame had shown yet that there is work to stop.
     desk.ui.set_find_busy(false);
     press(desk, Key::Escape);
     assert!(!desk.ui.get_finding());

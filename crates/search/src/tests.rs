@@ -180,18 +180,9 @@ fn an_edit_moves_the_matches_that_it_does_not_touch() {
         found.shift(&(9..13), 0);
         assert_eq!(all(&found), std::slice::from_ref(&(0..2)));
         assert_eq!(found.rows(), 1);
-        assert_eq!(found.last().unwrap().start, 0);
         found.shift(&(0..20), 1);
-        assert_eq!((found.total(), found.rows(), found.last()), (0, 0, None));
+        assert_eq!((found.total(), found.rows()), (0, 0));
     });
-    // The last one may not be kept.
-    let mut found = Matches::default();
-    (0..=KEPT as u64).for_each(|i| found.push(i * 2, 1, true));
-    let last = found.last();
-    found.shift(&(KEPT as u64 * 2 + 1..KEPT as u64 * 2 + 1), 1);
-    assert_eq!(found.last(), last);
-    found.shift(&(1..1), 1);
-    assert_eq!(found.last().unwrap().start, KEPT as u64 * 2 + 1);
 }
 
 #[test]

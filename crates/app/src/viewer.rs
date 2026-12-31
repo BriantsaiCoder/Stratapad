@@ -464,7 +464,9 @@ impl Document {
     }
 
     pub fn interval(&self, follow: bool) -> Duration {
-        let search = self.finder.interval(self.index.is_some());
+        // A file that is to be read again is not searched before.
+        let ready = self.index.is_some() && !self.stale;
+        let search = self.finder.interval(ready);
         let rest = self.rest(follow);
         search.map_or(rest, |search| search.min(rest))
     }

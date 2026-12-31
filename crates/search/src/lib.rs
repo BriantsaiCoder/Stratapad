@@ -391,27 +391,7 @@ impl Query {
         new: &Template,
         cancel: &AtomicBool,
     ) -> Result<Option<String>, ReplaceError> {
-        let mut text = String::new();
-        let found = self.starts(document, line, range.start, cancel, |chunk, m| {
-            if chunk.offset(m.end) != range.end {
-                return Ok(false);
-            }
-            self.fill(chunk, m.start, new, &mut Spare::default(), &mut text)
-                .map(|()| true)
-        })?;
-        Ok(found.unwrap_or(false).then_some(text))
-    }
-
-    /// Hand over the match that starts at a place, if there is one.
-    fn starts<T>(
-        &self,
-        document: &Snapshot,
-        line: u64,
-        start: u64,
-        cancel: &AtomicBool,
-        mut then: impl FnMut(&Chunk, Range<usize>) -> Result<T, ReplaceError>,
-    ) -> Result<Option<T>, ReplaceError> {
-        let (mut result, mut cut) = (Ok(None), false);
+        let (mut result, mut cut, start) = (Ok(None), false, range.start);
         document.read_at((line, start), cancel, self.open, |chunk| {
             // The search took the line in parts then, and not this one.
             cut |= chunk.cut || chunk.long((line, start));
@@ -426,11 +406,14 @@ impl Query {
             let at = chunk.find(start);
             let found = self.matcher.find_at(chunk.text, at).ok().flatten();
             let found = found.filter(|m| {
-                chunk.offset(m.start()) == start
+                (chunk.offset(m.start()), chunk.offset(m.end())) == (start, range.end)
                     && self.accepts(chunk.text, m, &|at| chunk.splits(at))
             });
             if let Some(m) = found {
-                result = then(chunk, m.start()..m.end()).map(Some);
+                let mut text = String::new();
+                result = self
+                    .fill(chunk, m.start(), new, &mut Spare::default(), &mut text)
+                    .map(|()| Some(text));
             }
             ControlFlow::Break(())
         })?;

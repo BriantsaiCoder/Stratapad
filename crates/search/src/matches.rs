@@ -106,7 +106,8 @@ impl Matches {
             .filter(|_| hit.start == at.start && u64::from(hit.len) == at.end - at.start)
     }
 
-    /// Follow an edit until the next search. What it touches is gone.
+    /// Follow an edit until the next search. What it touches is gone, and the
+    /// last one is not known.
     pub fn shift(&mut self, old: &Range<u64>, added: u64) {
         let from = self.starts.partition_point(|&start| start < old.start);
         // One that starts before the edit can reach into it.
@@ -135,22 +136,6 @@ impl Matches {
                 self.rows.pop();
             }
         }
-        // Those that are not kept are not known, so the last one is a guess.
-        self.last = match self.last {
-            Some(last) if self.total > self.starts.len() as u64 && last.start >= old.end => {
-                Some(Hit {
-                    nth: Some(self.total - 1),
-                    start: last.start - (old.end - old.start) + added,
-                    ..last
-                })
-            }
-            Some(last)
-                if self.total > self.starts.len() as u64
-                    && last.start + u64::from(last.len) <= old.start =>
-            {
-                Some(last)
-            }
-            _ => self.starts.len().checked_sub(1).and_then(|i| self.hit(i)),
-        };
+        self.last = None;
     }
 }
