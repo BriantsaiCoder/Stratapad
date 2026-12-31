@@ -53,8 +53,7 @@ impl Desk {
     fn settle(&mut self) -> Frame {
         let start = Instant::now();
         loop {
-            // A million matches take seconds without optimization.
-            assert!(start.elapsed() < Duration::from_secs(60));
+            assert!(start.elapsed() < Duration::from_secs(10));
             self.doc.advance().unwrap();
             let frame = self.frame();
             let finder = &self.doc.finder;
@@ -84,6 +83,15 @@ impl Desk {
             find: self.doc.finder.find.clone(),
             text: text.into(),
         }
+    }
+
+    /// Only the first match is known, as if the search had been stopped there.
+    fn stop_after(&mut self, first: u64) {
+        let finder = &mut self.doc.finder;
+        let mut hits = finder.hits.lock().unwrap();
+        hits.shift(&(first + 1..u64::MAX), 0);
+        assert_eq!(hits.total(), 1);
+        finder.state = State::Stopped;
     }
 
     fn text(&self) -> String {
@@ -185,53 +193,44 @@ fn one_match_after_the_other_is_replaced() {
 
 #[test]
 fn a_place_without_text_is_filled_only_once() {
-    // The last lines are not in the list.
-    let mut desk = Desk::new("a\n".repeat(KEPT + 5));
+    let mut desk = Desk::new("a\n".repeat(6));
     desk.look("$", regex());
-    let end = |n: u64| (KEPT as u64 + n) * 2 + 1;
-    let swap = Command::ReplaceNext(desk.swap(";"), ROWS);
-    desk.run(Command::Point {
-        line: KEPT as u64 + 1,
-        column: 0,
-        select: false,
-    });
-    desk.run(swap.clone());
-    assert_eq!(desk.doc.caret.range(), end(0)..end(0));
-    desk.run(swap.clone());
-    assert_eq!(desk.doc.caret.range(), end(1) + 1..end(1) + 1);
-    // Somebody does not wait for the next one, and it is not filled unseen.
-    desk.doc.run(vec![swap.clone(); 3], false).unwrap();
-    desk.settle();
-    assert_eq!(desk.doc.caret.range(), end(2) + 2..end(2) + 2);
-    let text = desk.text();
-    let tail = &text[end(0) as usize - 1..];
-    assert_eq!(tail, "a;\na;\na\na\na\n");
+    let run = |desk: &mut Desk, swaps: usize| {
+        let swap = Command::ReplaceNext(desk.swap(";"), ROWS);
+        desk.stop_after(1);
+        // Nobody waits for the next one in between.
+        desk.doc.run(vec![swap; swaps], false).unwrap();
+        desk.settle();
+        (desk.text(), desk.doc.caret.range())
+    };
+    assert!(desk.doc.select(2..2));
+    let text = |filled: usize| format!("a\n{}{}", "a;\n".repeat(filled), "a\n".repeat(5 - filled));
+    assert_eq!(run(&mut desk, 1), (text(0), 3..3));
+    assert_eq!(run(&mut desk, 1), (text(1), 6..6));
+    assert_eq!(run(&mut desk, 3), (text(2), 9..9));
     // Nor when the search goes away and comes back, unless it is another one.
+    let swap = Command::ReplaceNext(desk.swap(";"), ROWS);
+    desk.stop_after(1);
     desk.doc.run(vec![swap.clone()], false).unwrap();
     desk.doc.look_for(&None, None, false);
     desk.look("$", regex());
-    desk.run(swap.clone());
-    assert!(desk.text().ends_with("a;\na;\na;\na\na\n"));
-    assert_eq!(desk.doc.caret.range(), end(3) + 3..end(3) + 3);
+    assert_eq!(run(&mut desk, 1), (text(3), 12..12));
+    desk.stop_after(1);
     desk.doc.run(vec![swap], false).unwrap();
     desk.look("a?$", regex());
     desk.run(Command::ReplaceNext(desk.swap("!"), ROWS));
-    assert!(desk.text().ends_with("a;\na;\na;\na;!\na\n"));
+    assert_eq!(desk.text(), "a\na;\na;\na;\na;!\na\n");
 }
 
 #[test]
 fn no_place_is_passed_when_the_new_text_is_empty() {
-    let mut desk = Desk::new("\n".repeat(KEPT + 5));
+    let mut desk = Desk::new("\n".repeat(6));
     desk.look("$", regex());
-    let start = KEPT as u64 + 1;
-    desk.run(Command::Point {
-        line: start,
-        column: 0,
-        select: false,
-    });
+    assert!(desk.doc.select(1..1));
     let swap = Command::ReplaceNext(desk.swap(""), ROWS);
     let mut places = Vec::new();
     for _ in 0..3 {
+        desk.stop_after(0);
         desk.run(swap.clone());
         places.push(desk.doc.caret.range().start);
     }
@@ -676,4 +675,66 @@ fn a_replacement_can_start_at_the_very_end() {
             "{label}"
         );
     }
+}
+
+#[test]
+fn a_match_that_an_edit_ended_is_not_gone_to() {
+    let mut desk = Desk::new("cat dog cat cat");
+    let word = Options {
+        word: true,
+        ..Options::default()
+    };
+    desk.look("cat", word);
+    assert!(desk.doc.select(3..3));
+    let back = Command::FindNext {
+        forward: false,
+        rows: ROWS,
+    };
+    desk.doc
+        .run(vec![Command::Insert("s".into()), back], false)
+        .unwrap();
+    assert_eq!(desk.frame().found.note, "正在找下一筆…");
+    desk.settle();
+    assert_eq!(desk.doc.caret.range(), 13..16);
+    // Whoever exports what is left from before gets to know it.
+    let path = desk.dir.path().join("out.txt");
+    let export = Command::Export {
+        path,
+        replace: false,
+    };
+    let edit = Command::Insert("x".into());
+    desk.doc
+        .run(vec![edit, Command::StopSearch], false)
+        .unwrap();
+    let told = desk.run(export).notice.unwrap();
+    assert!(told.contains("編輯前"), "{told}");
+}
+
+#[test]
+fn nothing_is_put_behind_a_match_that_reaches_the_caret() {
+    let mut desk = Desk::new("abc");
+    desk.look(".*", regex());
+    assert!(desk.doc.select(3..3));
+    desk.run(Command::ReplaceNext(desk.swap("x"), ROWS));
+    assert_eq!(desk.text(), "abc");
+}
+
+#[test]
+fn a_part_of_a_long_line_has_no_start_and_end_of_its_own() {
+    let mut desk = Desk::new(format!("b{}b", "a".repeat(300_000)));
+    let mut found = |text| {
+        desk.look(text, regex());
+        let view = Viewport {
+            left: 150_000,
+            ..VIEW
+        };
+        let cancel = AtomicBool::new(false);
+        let frame = desk
+            .doc
+            .frame(view, Spot::Line(1), false, false, true, &cancel);
+        frame.unwrap().looks[0].found.clone()
+    };
+    assert_eq!(found("a+"), [(0, 40)]);
+    assert_eq!(found("^a+"), []);
+    assert_eq!(found("a+$"), []);
 }

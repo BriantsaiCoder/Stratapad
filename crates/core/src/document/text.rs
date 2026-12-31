@@ -3,6 +3,7 @@ use super::{
     buffer::{Piece, Slice, decode, endings, marks::Move},
     *,
 };
+use crate::file_source::draft;
 use std::{
     io::Write,
     ops::{ControlFlow, Range},
@@ -561,6 +562,8 @@ impl Snapshot {
     /// Write the lines that hold the given positions to a new file, each behind
     /// its number. Return how many there are. A file of that name stays as it
     /// is until all of them are written, or for good unless it may be replaced.
+    /// The new one has its rights. Of a link only the name is taken, because the
+    /// file that it leads to can be open here.
     pub fn export(
         &self,
         path: &Path,
@@ -570,7 +573,8 @@ impl Snapshot {
         cancel: &AtomicBool,
     ) -> io::Result<u64> {
         let folder = path.parent().filter(|p| !p.as_os_str().is_empty());
-        let mut file = tempfile::NamedTempFile::new_in(folder.unwrap_or(Path::new(".")))?;
+        let old = replace.then_some(path);
+        let mut file = draft(folder.unwrap_or(Path::new(".")), old)?;
         let mut out = io::BufWriter::new(&mut file);
         let mut count = 0;
         self.lines(spots, cancel, |line, text| {
@@ -581,7 +585,14 @@ impl Snapshot {
                 count += 1;
                 write!(out, "{line}\t")?;
             }
-            out.write_all(text)
+            // Damaged bytes become signs, as on the page.
+            for part in text.utf8_chunks() {
+                out.write_all(part.valid().as_bytes())?;
+                if !part.invalid().is_empty() {
+                    write!(out, "{}", char::REPLACEMENT_CHARACTER)?;
+                }
+            }
+            Ok(())
         })?;
         if count > 0 {
             out.write_all(ending.as_bytes())?;
@@ -589,6 +600,9 @@ impl Snapshot {
         out.flush()?;
         drop(out);
         file.as_file().sync_all()?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(cancelled());
+        }
         if replace {
             file.persist(path)?;
         } else {

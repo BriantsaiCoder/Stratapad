@@ -461,6 +461,17 @@ mod tests {
             .save(&path, &Expected::Same(stamp.clone()), &cancel, &progress)
             .unwrap();
         assert_eq!(icacls(&path, &[]), private);
+
+        // The same goes for a list of matches that takes its place.
+        let copy = dir.path().join("copy.txt");
+        fs::copy(&path, &copy).unwrap();
+        let source = FileSource::open(&copy).unwrap();
+        let index = source.start_index().unwrap().finish(&source).unwrap();
+        let other = Buffer::new(index).unwrap().now();
+        drop((snapshot, buffer));
+        other.export(&path, true, "\n", [0], &cancel).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"1\txsecret\n");
+        assert_eq!(icacls(&path, &[]), private);
     }
     #[test]
     fn the_right_to_change_files_is_enough() {

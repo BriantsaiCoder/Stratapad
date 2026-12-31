@@ -130,6 +130,8 @@ impl Slice {
 pub struct Excerpt {
     slice: Slice,
     column: usize,
+    /// Whether the line goes on before and behind the text.
+    pub cut: (bool, bool),
 }
 
 impl Excerpt {
@@ -791,7 +793,9 @@ impl Buffer {
         let i = self.ends.partition_point(|end| end.1 < want);
         let p = self.pieces.get(i)?;
         // Typed text will take another number of bytes there.
-        if format.encoding != UTF_8 && self.pieces[..i].iter().any(|p| p.added) {
+        let counted = format.encoding == UTF_8 || !self.pieces[..i].iter().any(|p| p.added);
+        // The index knows no line of typed text.
+        if p.added || !counted {
             return None;
         }
         let (base, count) = self.base(i);
@@ -799,7 +803,7 @@ impl Buffer {
         let (start, rest) = index.anchor(p.before + nth + 1);
         // Other text can come before the piece on its first line.
         let whole = start > p.start || start == p.start && base == 0;
-        let inside = !p.added && whole && start < p.start + p.len;
+        let inside = whole && start < p.start + p.len;
         (inside && rest <= want).then(|| (line - rest, bom + base + start - p.start))
     }
 
@@ -1111,7 +1115,8 @@ impl Buffer {
             to = cells.get(last + 1).map_or(row.end, |c| c.1);
         }
         let slice = self.slice(block, from, to, u64::MAX, cancel)?;
-        Ok(Excerpt { slice, column })
+        let cut = (from > row.start, to < row.end);
+        Ok(Excerpt { slice, column, cut })
     }
 
     /// The text of a row from about `before` bytes before a position, which is
@@ -1146,7 +1151,12 @@ impl Buffer {
         let limit = at - from + after;
         let cancel = AtomicBool::new(false);
         let slice = self.slice(&mut Block::default(), from, row.end, limit, &cancel)?;
-        Ok(Excerpt { slice, column: 0 })
+        let cut = (from > row.start, slice.end < row.end);
+        Ok(Excerpt {
+            slice,
+            column: 0,
+            cut,
+        })
     }
 
     /// Caret positions with their columns around the goal.

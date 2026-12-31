@@ -113,6 +113,8 @@ pub struct Finder {
     wrong: String,
     hits: Arc<Mutex<Matches>>,
     state: State,
+    /// The matches are those of the text before an edit. Some can be none now.
+    stale: bool,
     job: Option<Job>,
     seek: Option<Seek>,
     task: Option<Task>,
@@ -217,7 +219,7 @@ impl Finder {
     fn clear(&mut self) {
         self.stop();
         self.hits = Arc::default();
-        self.state = State::New;
+        (self.state, self.stale) = (State::New, false);
         (self.current, self.turned) = (None, None);
         self.version += 1;
         self.listed = None;
@@ -252,7 +254,7 @@ impl Finder {
             hits.shift(&change.old, change.added);
             hits.total()
         };
-        (self.current, self.turned) = (None, None);
+        (self.current, self.turned, self.stale) = (None, None, true);
         self.version += 1;
         if left == 0 {
             // The new text can hold some, so do not tell that there is none.
@@ -345,10 +347,13 @@ impl Finder {
             let known = whole || hits.after(at).is_some();
             hits.before(at).filter(|_| known)
         };
-        if let Some(hit) = found {
+        if let Some(hit) = found.filter(|hit| !self.stale || self.holds(buffer, hit)) {
             return Some(Some((hit, false)));
         }
-        if self.state == State::Done && (whole || !forward && hits.before(at).is_none()) {
+        if !self.stale
+            && self.state == State::Done
+            && (whole || !forward && hits.before(at).is_none())
+        {
             let end = if forward { hits.first() } else { hits.last() };
             return Some(end.map(|hit| (hit, true)));
         }
@@ -382,6 +387,20 @@ impl Finder {
         });
         self.seek = Some(Seek { thread, cancel });
         None
+    }
+
+    /// Whether what was a match before an edit is still one.
+    fn holds(&self, buffer: &Buffer, hit: &Hit) -> bool {
+        let Some(query) = &self.query else {
+            return false;
+        };
+        let line = buffer.line(hit.start).and_then(|line| buffer.offset(line));
+        let (Ok(line), Ok(new)) = (line, query.template("")) else {
+            return false;
+        };
+        let found = query.expand(&buffer.now(), line, span(hit), &new);
+        // Only the search of the whole text knows more about a very long line.
+        matches!(found, Ok(Some(_)) | Err(ReplaceError::LongLine(_)))
     }
 
     /// The caret is still behind the text that was put in for this search.
@@ -514,7 +533,7 @@ impl Document {
             };
             if let Some(next) = job.next {
                 finder.hits = next;
-                finder.current = None;
+                (finder.current, finder.stale) = (None, false);
             }
             finder.version += 1;
             new = true;
@@ -760,6 +779,9 @@ impl Document {
         if matches!(finder.state, State::Stopped | State::Failed(_)) {
             note.push_str("搜尋沒有完成，後面的內容可能還有符合。");
         }
+        if finder.stale {
+            note.push_str("其中可能有編輯前的符合。");
+        }
         if rough {
             note.push_str(ROUGH);
         }
@@ -928,7 +950,7 @@ impl Document {
         let Some(buffer) = index else {
             let row = |text: &String| {
                 let shown = |at: usize| stratapad_core::columns(&text[..at]);
-                let found = query.find(text);
+                let found = query.find(text, (false, false), cancel);
                 found
                     .iter()
                     .map(|m| (shown(m.start), shown(m.end)))
@@ -938,7 +960,9 @@ impl Document {
         };
         let row = |part: &stratapad_core::Excerpt| {
             let shown = |at: usize| at.saturating_sub(view.left).min(view.width);
-            let spots = part.columns(&query.find(part.text())).into_iter();
+            let spots = part
+                .columns(&query.find(part.text(), part.cut, cancel))
+                .into_iter();
             let right = view.left + view.width;
             // One without text is a line, which can be at either edge.
             let inside = spots.filter(|s| match s.0 == s.1 {
@@ -947,7 +971,11 @@ impl Document {
             });
             inside.map(|s| (shown(s.0), shown(s.1))).collect()
         };
-        Ok(buffer.excerpts(view, cancel)?.iter().map(row).collect())
+        let found = buffer.excerpts(view, cancel)?.iter().map(row).collect();
+        if cancel.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        Ok(found)
     }
 
     /// What to tell about the search along with a page.

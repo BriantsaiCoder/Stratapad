@@ -31,6 +31,9 @@ const SHORT: usize = 16_000;
 /// For a pattern, and for what it keeps to be faster. Some would take many
 /// times as much, and be very slow if only the second was limited.
 const MEMORY: usize = 10 << 20;
+/// Plain text beyond this never fits in there. To find that out takes seconds
+/// and many times as much memory.
+const LONGEST: usize = MEMORY / 32;
 /// The library reports this in the same way as a mistake.
 const TOO_LARGE: &str = "compiled regex exceeds size limit";
 
@@ -113,6 +116,27 @@ impl Captures for Used {
     }
 }
 
+/// The groups of a match, as long as there is room for them.
+struct Room<'a> {
+    groups: &'a RegexCaptures,
+    left: Cell<Option<usize>>,
+}
+
+impl Captures for Room<'_> {
+    fn len(&self) -> usize {
+        self.groups.len()
+    }
+    fn get(&self, i: usize) -> Option<Match> {
+        let group = self.groups.get(i)?;
+        let left = self
+            .left
+            .get()
+            .and_then(|left| left.checked_sub(group.len()));
+        self.left.set(left);
+        left.map(|_| group)
+    }
+}
+
 /// A match in the document, and how many are before it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Hit {
@@ -163,6 +187,9 @@ impl Query {
     pub fn new(text: &str, options: Options) -> Result<Self, QueryError> {
         if line_ending(text.as_bytes()) {
             return Err(QueryError::LineEnding);
+        }
+        if text.len() > LONGEST {
+            return Err(QueryError::TooLarge);
         }
         let matcher = RegexMatcherBuilder::new()
             .case_insensitive(!options.case)
@@ -301,15 +328,47 @@ impl Query {
         last
     }
 
-    /// The matches in a part of a line.
-    pub fn find(&self, text: &str) -> Vec<Range<usize>> {
-        let mut found = Vec::new();
-        let (all, splits) = (0..text.len() + 1, |at| !text.is_char_boundary(at));
-        self.scan(text.as_bytes(), all, None, &splits, &NEVER, |m| {
-            found.push(m);
+    /// The matches in a line, or in a part that is `cut` at its start or end.
+    /// It is not all of them if that was cancelled.
+    pub fn find(&self, text: &str, cut: (bool, bool), cancel: &AtomicBool) -> Vec<Range<usize>> {
+        let (mut found, end) = (Vec::new(), text.len());
+        // With another character at a cut, no line starts or ends there.
+        let longer = cut.1.then(|| format!("{text}\0"));
+        let text = longer.as_deref().unwrap_or(text);
+        let first = if cut.0 {
+            next_char(text.as_bytes(), 0)
+        } else {
+            0
+        };
+        let (all, splits) = (first..text.len() + 1, |at| !text.is_char_boundary(at));
+        self.scan(text.as_bytes(), all, None, &splits, cancel, |m| {
+            if m.start < end || !cut.1 {
+                found.push(m.start..m.end.min(end));
+            }
             true
         });
         found
+    }
+
+    /// Whether there is a match without text at a place. There is none where
+    /// the one before ends.
+    fn empty_at(&self, document: &Snapshot, line: u64, at: u64) -> io::Result<bool> {
+        let (mut found, mut walk) = (false, self.walk(&NEVER));
+        document.read_at((line, line), &NEVER, self.open, |chunk| {
+            let mut over = false;
+            let done = walk.scan(chunk, |m| {
+                let start = chunk.offset(m.start);
+                over = start >= at;
+                found = start == at && m.is_empty();
+                !over
+            });
+            if over || chunk.offset(chunk.range.end.min(chunk.text.len())) > at {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(done)
+            }
+        })?;
+        Ok(found)
     }
 
     /// The text for the match at a range, or None if there is no such match.
@@ -321,6 +380,9 @@ impl Query {
         range: Range<u64>,
         new: &Template,
     ) -> Result<Option<String>, ReplaceError> {
+        if range.is_empty() && !self.empty_at(document, line, range.start)? {
+            return Ok(None);
+        }
         let mut result = Ok(None);
         document.read_at((line, range.start), &NEVER, self.open, |chunk| {
             let end = chunk.range.end;
@@ -368,7 +430,14 @@ impl Query {
             .expect("groups");
         let name = |name: &str| self.matcher.capture_index(name);
         spare.text.clear();
-        groups.interpolate(name, chunk.text, new.text.as_bytes(), &mut spare.text);
+        let room = Room {
+            groups,
+            left: Cell::new(MOST.checked_sub(out.len())),
+        };
+        room.interpolate(name, chunk.text, new.text.as_bytes(), &mut spare.text);
+        if room.left.get().is_none() {
+            return Err(ReplaceError::TooLong);
+        }
         let signs = |text: &str| text.matches(char::REPLACEMENT_CHARACTER).count();
         match str::from_utf8(&spare.text) {
             Ok(text) if !chunk.decoded() || signs(text) == signs(&new.text) => {

@@ -105,6 +105,9 @@ fn a_query_that_cannot_work_says_why() {
     assert_eq!(error(r"(\w{100}){100}", REGEX), Some(QueryError::TooLarge));
     // Without a limit for its size, this would be many times slower.
     assert_eq!(error(r"\w{1000}", REGEX), Some(QueryError::TooLarge));
+    assert_eq!(error(&"a".repeat(10_000), PLAIN), None);
+    let long = "a".repeat(LONGEST + 1);
+    assert_eq!(error(&long, PLAIN), Some(QueryError::TooLarge));
     let groups = query("(?<name>a)(b)", REGEX);
     let error = |text: &str| groups.template(text).err();
     assert_eq!(error("$name ${2}x $$3 $"), None);
@@ -196,6 +199,18 @@ fn too_much_new_text_is_refused() {
 }
 
 #[test]
+fn a_group_is_not_put_in_more_often_than_there_is_room() {
+    open("a".repeat(1000).as_bytes(), "utf-8", |buffer| {
+        let query = query("a+", REGEX);
+        let new = query.template(&"$0".repeat(MOST / 1000 + 1)).unwrap();
+        let one = query.expand(&buffer.now(), 0, 0..1000, &new);
+        assert!(matches!(one, Err(ReplaceError::TooLong)));
+        let all = query.replace(&buffer.now(), &new, &NEVER, &AtomicU64::new(0));
+        assert!(matches!(all.err(), Some(ReplaceError::TooLong)));
+    });
+}
+
+#[test]
 fn groups_fill_the_new_text() {
     open("2026-12-31 中-文\r\n1-2-3".as_bytes(), "utf-8", |buffer| {
         let query = query(r"(\w+)-(?<b>\w+)", REGEX);
@@ -256,7 +271,10 @@ fn a_match_never_splits_a_character() {
     open("中b\nc".as_bytes(), "utf-8", |buffer| {
         let bytes = query("(?-u:.)", REGEX);
         assert_eq!(all(&search(&bytes, buffer)), [3..4, 5..6]);
-        assert_eq!(bytes.find("中b"), std::slice::from_ref(&(3..4)));
+        assert_eq!(
+            bytes.find("中b", (false, false), &NEVER),
+            std::slice::from_ref(&(3..4))
+        );
         let second = query("(?-u:[\\x80-\\xbf]b)", REGEX);
         assert_eq!(all(&search(&second, buffer)), []);
         let new = bytes.template("${0}!").unwrap();
@@ -318,6 +336,21 @@ fn one_match_is_judged_like_all_of_them() {
 }
 
 #[test]
+fn no_match_without_text_follows_another_at_its_end() {
+    for label in ["utf-8", "big5"] {
+        open(b"e\nabc\n\nx", label, |buffer| {
+            let query = query(".*", REGEX);
+            let new = query.template("x").unwrap();
+            let found = all(&search(&query, buffer));
+            for (line, at) in [(0, 1), (2, 5), (6, 6), (7, 8)] {
+                let done = query.expand(&buffer.now(), line, at..at, &new).unwrap();
+                assert_eq!(done.is_some(), found.contains(&(at..at)), "{at}");
+            }
+        });
+    }
+}
+
+#[test]
 fn a_search_can_be_stopped_within_a_line() {
     // Each attempt reads the rest of the line and is refused in the end.
     let text = "中".repeat(1 << 20);
@@ -347,7 +380,7 @@ fn a_long_line_is_searched_like_a_short_one() {
             let mut start = 0;
             let mut want = Vec::new();
             for line in text.split("\r\n") {
-                let found = query.find(line);
+                let found = query.find(line, (false, false), &NEVER);
                 want.extend(
                     found
                         .iter()
@@ -406,6 +439,13 @@ fn a_match_in_a_long_line_is_whole() {
     });
 }
 
+#[test]
+fn looking_for_matches_in_a_line_can_be_stopped() {
+    let query = query("x.*y|a", REGEX);
+    let find = |stop| query.find("xaxa", (false, false), &AtomicBool::new(stop));
+    assert_eq!((find(false).len(), find(true).len()), (2, 0));
+}
+
 /// The library only asks for the sides of a match, so the two ways to look for
 /// a word have to agree.
 #[test]
@@ -416,7 +456,7 @@ fn a_literal_word_is_the_same_as_in_a_pattern() {
             word: true,
             ..PLAIN
         };
-        let find = |options| query(wanted, options).find(text);
+        let find = |options| query(wanted, options).find(text, (false, false), &NEVER);
         assert_eq!(
             find(word),
             find(Options {
@@ -468,7 +508,7 @@ proptest! {
                 width: 999,
             };
             for part in buffer.excerpts(whole, &NEVER).unwrap() {
-                let found = query.find(part.text());
+                let found = query.find(part.text(), part.cut, &NEVER);
                 want.extend(found.iter().map(|m| part.offset(m.start)..part.offset(m.end)));
             }
             assert_eq!(all(&found), want, "{pattern} in {text:?} with {typed:?}");

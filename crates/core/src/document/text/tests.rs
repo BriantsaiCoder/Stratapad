@@ -205,6 +205,52 @@ fn wanted_lines_come_whole_and_with_their_number() {
 }
 
 #[test]
+fn an_export_can_be_stopped_until_the_end_and_holds_only_text() {
+    sample(b"ab\xffc\nb\n", |path| {
+        let snapshot = open(path, "utf-8").now();
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.txt");
+        std::fs::write(&out, "old").unwrap();
+        let stop = AtomicBool::new(false);
+        let last = [0]
+            .into_iter()
+            .inspect(|_| stop.store(true, Ordering::Relaxed));
+        assert!(snapshot.export(&out, true, "\n", last, &stop).is_err());
+        assert_eq!(std::fs::read(&out).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        let never = AtomicBool::new(false);
+        snapshot.export(&out, true, "\n", [0], &never).unwrap();
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "1\tab\u{fffd}c\n");
+    });
+}
+
+/// On Windows `a_private_file_stays_private` looks at the access list.
+#[cfg(unix)]
+#[test]
+fn an_export_has_the_rights_of_the_old_file_and_follows_no_link() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    sample(b"one\n", |path| {
+        let snapshot = open(path, "utf-8").now();
+        let dir = tempfile::tempdir().unwrap();
+        let (out, link) = (dir.path().join("out.txt"), dir.path().join("link"));
+        std::fs::write(&out, "old").unwrap();
+        symlink(&out, &link).unwrap();
+        let never = AtomicBool::new(false);
+        for mode in [0o640, 0o600] {
+            let rights = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(&out, rights).unwrap();
+            snapshot.export(&out, true, "\n", [0], &never).unwrap();
+            assert_eq!(std::fs::read(&out).unwrap(), b"1\tone\n");
+            assert_eq!(out.metadata().unwrap().permissions().mode() & 0o777, mode);
+        }
+        std::fs::write(&out, "old").unwrap();
+        snapshot.export(&link, true, "\n", [0], &never).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"old");
+        assert_eq!(std::fs::read(&link).unwrap(), b"1\tone\n");
+    });
+}
+
+#[test]
 fn a_line_is_whole_even_if_only_its_end_is_wanted() {
     let long = "中y".repeat(BLOCK);
     let text = format!("one\n{long}x\nend");

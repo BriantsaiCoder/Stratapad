@@ -808,6 +808,21 @@ proptest! {
 }
 
 #[test]
+fn typed_lines_have_no_landmark() {
+    for label in ["utf-8", "big5"] {
+        sample(b"a\nb\n", |path| {
+            let source = FileSource::open_as(path, label).unwrap();
+            let index = source.start_index().unwrap().finish(&source).unwrap();
+            let mut buffer = Buffer::new(index).unwrap();
+            buffer
+                .edit(0..0, &"new\n".repeat(5000), Edit::Other, 0..0)
+                .unwrap();
+            assert_eq!(buffer.landmark(4500), None, "{label}");
+        });
+    }
+}
+
+#[test]
 fn a_landmark_is_known_before_the_first_edit() {
     let text: Vec<u8> = "ab\n"
         .repeat(3000)
