@@ -319,7 +319,7 @@ impl Finder {
         let hits: Arc<Mutex<Matches>> = next.clone().unwrap_or_default();
         if next.is_none() {
             // An earlier search may have found a part of them.
-            self.hits = hits.clone();
+            (self.hits, self.stale) = (hits.clone(), false);
             self.version += 1;
         }
         let (cancel, done) = <(Arc<AtomicBool>, Arc<AtomicU64>)>::default();

@@ -826,3 +826,42 @@ fn only_so_many_searches_run_at_a_time() {
     drop(others);
     assert_eq!(desk.settle().found.note, "第 1 / 2 筆");
 }
+
+#[test]
+fn an_edit_during_the_first_search_leaves_no_doubt_about_the_next() {
+    let mut desk = Desk::new("ab\n".repeat(100_000));
+    desk.settle();
+    desk.doc
+        .look_for(&find("ab", Options::default()), None, false);
+    desk.doc.advance().unwrap();
+    let start = Instant::now();
+    while desk.doc.finder.hits.lock().unwrap().total() == 0 {
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+    let edit = Command::Insert("x".into());
+    desk.doc.run(vec![edit], false).unwrap();
+    assert!(desk.doc.finder.stale);
+    desk.settle();
+    assert!(desk.doc.finder.state == State::Done && !desk.doc.finder.stale);
+}
+
+#[test]
+fn marks_that_take_long_can_be_given_up() {
+    let mut desk = Desk::new(format!("{}\n", "xa".repeat(30_000)).repeat(40));
+    desk.settle();
+    // Each attempt reads the rest of the line.
+    desk.doc.look_for(&find("x.*y|a", regex()), None, false);
+    let cancel = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(200));
+            cancel.store(true, Ordering::Relaxed);
+        });
+        let start = Instant::now();
+        let view = Spot::Line(1);
+        let frame = desk.doc.frame(VIEW, view, false, false, true, &cancel);
+        let failed = frame.err().map(|e| e.kind());
+        assert_eq!(failed, Some(io::ErrorKind::Interrupted));
+        assert!(start.elapsed() < Duration::from_secs(2));
+    });
+}

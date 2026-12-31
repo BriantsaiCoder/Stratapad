@@ -587,13 +587,7 @@ impl Snapshot {
                 write!(out, "{line}\t")?;
             }
             // Damaged bytes become signs, as on the page.
-            for part in text.utf8_chunks() {
-                out.write_all(part.valid().as_bytes())?;
-                if !part.invalid().is_empty() {
-                    write!(out, "{}", char::REPLACEMENT_CHARACTER)?;
-                }
-            }
-            Ok(())
+            out.write_all(String::from_utf8_lossy(text).as_bytes())
         })?;
         if count > 0 {
             out.write_all(ending.as_bytes())?;
