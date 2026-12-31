@@ -125,9 +125,9 @@ pub struct Finder {
     /// The match that was gone to, and whether that led past an end.
     current: Option<Hit>,
     turned: Option<bool>,
-    /// Where the text ends that came in place of the last match. A match
-    /// without text would be found there again and again.
-    filled: Option<u64>,
+    /// Where the text ends that came in place of the last match, and what was
+    /// looked for. A match without text would be found there again and again.
+    filled: Option<(u64, Option<Arc<Find>>)>,
     /// The caret went to a match, so the page has to show it.
     pub(super) reached: bool,
     /// The list has to show it, too.
@@ -218,7 +218,7 @@ impl Finder {
         self.stop();
         self.hits = Arc::default();
         self.state = State::New;
-        (self.current, self.turned, self.filled) = (None, None, None);
+        (self.current, self.turned) = (None, None);
         self.version += 1;
         self.listed = None;
     }
@@ -359,7 +359,8 @@ impl Finder {
             return None;
         }
         let query = self.query.clone()?;
-        let filled = forward && self.filled(from);
+        // Everything at `from` is already passed if the search starts behind it.
+        let filled = forward && at == from.start && self.filled(from);
         let (text, wake) = (buffer.now(), wake.clone());
         let cancel = Arc::<AtomicBool>::default();
         let thread = std::thread::spawn({
@@ -383,9 +384,10 @@ impl Finder {
         None
     }
 
-    /// The caret is still behind the text that was put in.
+    /// The caret is still behind the text that was put in for this search.
     fn filled(&self, at: &Range<u64>) -> bool {
-        at.is_empty() && self.filled == Some(at.start)
+        let last = self.filled.as_ref();
+        at.is_empty() && last.is_some_and(|(end, find)| *end == at.start && *find == self.find)
     }
 
     /// Tell how far the search is, for the caret or selection at `at`.
@@ -686,7 +688,7 @@ impl Document {
             Ok(Some(new)) => {
                 self.apply(Command::Insert(new), follow);
                 self.index.iter_mut().for_each(Buffer::seal);
-                self.finder.filled = Some(self.caret.range().end);
+                self.finder.filled = Some((self.caret.range().end, self.finder.find.clone()));
             }
             Ok(None) => {}
             Err(e) => return self.unreplaced(e),
@@ -902,6 +904,7 @@ impl Document {
         }
         self.edits += 1;
         self.finder.clear();
+        self.finder.filled = None;
         self.finder.due = Some(Instant::now());
         let count = grouped(count as u64);
         self.tell(&format!("已取代 {count} 筆。按「復原」可一次還原。"));

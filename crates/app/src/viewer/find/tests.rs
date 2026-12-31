@@ -53,7 +53,8 @@ impl Desk {
     fn settle(&mut self) -> Frame {
         let start = Instant::now();
         loop {
-            assert!(start.elapsed() < Duration::from_secs(10));
+            // A million matches take seconds without optimization.
+            assert!(start.elapsed() < Duration::from_secs(60));
             self.doc.advance().unwrap();
             let frame = self.frame();
             let finder = &self.doc.finder;
@@ -205,6 +206,32 @@ fn a_place_without_text_is_filled_only_once() {
     let text = desk.text();
     let tail = &text[end(0) as usize - 1..];
     assert_eq!(tail, "a;\na;\na\na\na\n");
+    // Nor when the search goes away and comes back, unless it is another one.
+    desk.doc.run(vec![swap.clone()], false).unwrap();
+    desk.doc.look_for(&None, None, false);
+    desk.look("$", regex());
+    desk.run(swap);
+    assert!(desk.text().ends_with("a;\na;\na;\na\na\n"));
+    assert_eq!(desk.doc.caret.range(), end(3) + 3..end(3) + 3);
+}
+
+#[test]
+fn no_place_is_passed_when_the_new_text_is_empty() {
+    let mut desk = Desk::new("\n".repeat(KEPT + 5));
+    desk.look("$", regex());
+    let start = KEPT as u64 + 1;
+    desk.run(Command::Point {
+        line: start,
+        column: 0,
+        select: false,
+    });
+    let swap = Command::ReplaceNext(desk.swap(""), ROWS);
+    let mut places = Vec::new();
+    for _ in 0..3 {
+        desk.run(swap.clone());
+        places.push(desk.doc.caret.range().start);
+    }
+    assert!(places.windows(2).all(|p| p[1] == p[0] + 1), "{places:?}");
 }
 
 #[test]
