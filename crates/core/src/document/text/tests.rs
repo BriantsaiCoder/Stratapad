@@ -1,5 +1,8 @@
 use super::*;
-use crate::document::{buffer::Buffer, tests::sample};
+use crate::document::{
+    buffer::{Buffer, Edit},
+    tests::sample,
+};
 use proptest::{collection::vec, prelude::*, sample::Index};
 
 fn open(path: &Path, encoding: &str) -> Buffer {
@@ -62,6 +65,49 @@ fn long_lines_are_cut_between_characters_and_keep_their_context() {
         read.unwrap();
         assert!(cuts > 2);
     });
+}
+
+#[test]
+fn blocks_that_are_read_ahead_fit_together() {
+    let line = format!("x{}\n", "中文".repeat(20));
+    for encoding in ["utf-8", "big5", "utf-16le"] {
+        let mut text = line.repeat(6 * BLOCK / 160);
+        let raw = match encoding {
+            "utf-16le" => text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+            _ => Encoding::for_label(encoding.as_bytes())
+                .unwrap()
+                .encode(&text)
+                .0
+                .into_owned(),
+        };
+        sample(&raw, |path| {
+            let mut buffer = open(path, encoding);
+            let source = buffer.now().source.clone();
+            let before = source.reads.load(Ordering::Relaxed);
+            assert!(joined(&buffer.now()).0 == text);
+            let reads = source.reads.load(Ordering::Relaxed) - before;
+            assert_eq!(reads, raw.len().div_ceil(BLOCK), "each block once");
+            // Behind an edit the text goes on elsewhere, near and far.
+            let gone = [0..line.len(), text.len() / 2..text.len() - line.len()];
+            let start = text[..gone[1].start].rfind('\n').unwrap() + 1;
+            let unit = raw.len() / (text.len() / line.len());
+            let at = |i: usize| (i / line.len() * unit) as u64;
+            for (from, to) in [(start, gone[1].end), (0, gone[0].end)] {
+                buffer
+                    .edit(at(from)..at(to), "new\n", Edit::Other, 0..0)
+                    .unwrap();
+                text.replace_range(from..to, "new\n");
+            }
+            assert!(joined(&buffer.now()).0 == text);
+            // Nobody waits for a block that is not read any more.
+            let (now, stop) = (buffer.now(), AtomicBool::new(false));
+            let read = now.read(&stop, false, |chunk| {
+                stop.store(true, Ordering::Relaxed);
+                ControlFlow::Continue(chunk.range.end)
+            });
+            assert!(read.is_err());
+        });
+    }
 }
 
 #[test]

@@ -7,7 +7,11 @@ use std::{
     io::Write,
     ops::{ControlFlow, Range},
     path::Path,
-    sync::atomic::AtomicU64,
+    sync::{
+        atomic::AtomicU64,
+        mpsc::{Receiver, Sender, channel},
+    },
+    thread::Scope,
 };
 
 /// How much of a long line is looked at twice, where it had to be cut.
@@ -84,11 +88,69 @@ fn splits(text: &[u8], at: usize) -> bool {
             })
 }
 
+/// A smaller file is read before a thread for that could help.
+const LARGE: u64 = 2 * BLOCK as u64;
+
+/// A block of the file, and memory for it or what it holds.
+type Block<T> = (u64, usize, T);
+
+/// Reads the next block while somebody looks at the last one.
+struct Ahead {
+    asked: Option<u64>,
+    ask: Sender<Block<Vec<u8>>>,
+    got: Receiver<io::Result<Vec<u8>>>,
+    spare: Vec<u8>,
+}
+
+impl Ahead {
+    /// The thread ends along with this.
+    fn new<'s>(scope: &'s Scope<'s, '_>, source: &'s FileSource, cancel: &'s AtomicBool) -> Self {
+        let (ask, asked) = channel::<Block<Vec<u8>>>();
+        let (give, got) = channel();
+        scope.spawn(move || {
+            for (at, size, mut data) in asked {
+                data.resize(size, 0);
+                let read = source.read_block(at, &mut data, cancel).map(|()| data);
+                if give.send(read).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            asked: None,
+            ask,
+            got,
+            spare: Vec::new(),
+        }
+    }
+
+    /// The block at a position, if that is what was read. Whoever needs one
+    /// that could not be read tries again, and learns why.
+    fn take(&mut self, at: u64) -> Option<Vec<u8>> {
+        let asked = self.asked.take()?;
+        let data = self.got.recv().ok()?.ok()?;
+        if asked == at {
+            return Some(data);
+        }
+        self.spare = data;
+        None
+    }
+
+    fn ask(&mut self, source: &FileSource, at: u64) {
+        let size = (source.bytes - at).min(BLOCK as u64) as usize;
+        let block = (at, size, std::mem::take(&mut self.spare));
+        if size > 0 && self.ask.send(block).is_ok() {
+            self.asked = Some(at);
+        }
+    }
+}
+
 /// Reads neighbouring parts of the file together.
 #[derive(Default)]
 pub(super) struct Window {
     at: u64,
     data: Vec<u8>,
+    ahead: Option<Ahead>,
 }
 
 impl Window {
@@ -126,14 +188,43 @@ impl Window {
         cancel: &AtomicBool,
     ) -> io::Result<()> {
         if at < self.at || at + need > self.at + self.data.len() as u64 {
-            let size = (source.bytes - at).min(BLOCK as u64) as usize;
-            self.data.resize(size, 0);
-            // It holds nothing if this fails.
-            self.at = u64::MAX;
-            source.read_block(at, &mut self.data, cancel)?;
-            self.at = at;
+            if !self.go_on(at, need) {
+                let size = (source.bytes - at).min(BLOCK as u64) as usize;
+                self.data.resize(size, 0);
+                // It holds nothing if this fails.
+                self.at = u64::MAX;
+                source.read_block(at, &mut self.data, cancel)?;
+                self.at = at;
+            }
+            if let Some(ahead) = &mut self.ahead {
+                ahead.ask(source, self.at + self.data.len() as u64);
+            }
         }
         Ok(())
+    }
+
+    /// Take over the block that was read ahead, if that is enough.
+    fn go_on(&mut self, at: u64, need: u64) -> bool {
+        let Some(ahead) = &mut self.ahead else {
+            return false;
+        };
+        let end = self.at.saturating_add(self.data.len() as u64);
+        let Some(mut next) = ahead.take(end) else {
+            return false;
+        };
+        let fits = (self.at..=end).contains(&at) && at + need <= end + next.len() as u64;
+        if fits {
+            // A character can begin in one block and end in the next.
+            self.data.drain(..(at - self.at) as usize);
+            if self.data.is_empty() {
+                std::mem::swap(&mut self.data, &mut next);
+            } else {
+                self.data.extend_from_slice(&next);
+            }
+            self.at = at;
+        }
+        ahead.spare = next;
+        fits
     }
 }
 
@@ -225,7 +316,16 @@ impl Snapshot {
         whole: bool,
         each: impl FnMut(&Chunk) -> ControlFlow<(), usize>,
     ) -> io::Result<()> {
-        self.read_from(0, cancel, whole, each)
+        if self.source.bytes < LARGE {
+            return self.read_from(0, Window::default(), cancel, whole, each);
+        }
+        std::thread::scope(|scope| {
+            let window = Window {
+                ahead: Some(Ahead::new(scope, &self.source, cancel)),
+                ..Window::default()
+            };
+            self.read_from(0, window, cancel, whole, each)
+        })
     }
 
     /// The same for what starts at `at` or behind it. `line` is the start of
@@ -243,13 +343,14 @@ impl Snapshot {
             // Not every encoding tells where a character starts.
             line
         };
-        self.read_from(start, cancel, whole, each)
+        self.read_from(start, Window::default(), cancel, whole, each)
     }
 
     /// The same from the start of a line on, or from any byte of UTF-8.
     fn read_from(
         &self,
         start: u64,
+        window: Window,
         cancel: &AtomicBool,
         whole: bool,
         mut each: impl FnMut(&Chunk) -> ControlFlow<(), usize>,
@@ -260,7 +361,7 @@ impl Snapshot {
         }
         let mut feed = Feed {
             snapshot: self,
-            window: Window::default(),
+            window,
             piece,
             inner,
             at: start,
@@ -447,7 +548,7 @@ impl Snapshot {
         each: &mut impl FnMut(u64, &[u8]) -> io::Result<()>,
     ) -> io::Result<()> {
         let (mut line, mut failed) = (line, Ok(()));
-        self.read_from(range.start, cancel, false, |chunk| {
+        self.read_from(range.start, Window::default(), cancel, false, |chunk| {
             let mut end = chunk.range.end.min(chunk.text.len());
             let last = chunk.offset(end) >= range.end;
             if last {
