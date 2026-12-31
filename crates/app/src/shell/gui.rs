@@ -1287,6 +1287,9 @@ fn the_list_of_matches_leads_to_their_lines(desk: &Desk) {
     desk.until(|desk| desk.ui.get_find_note().contains("沒有符合"));
     assert_eq!(desk.ui.get_list_total(), 0);
     desk.shell.select(a);
+    // The list of the other one is still on screen.
+    let row = Command::GoMatch(0, 0);
+    assert!(!desk.shell.submit(Action::Do(row)));
     desk.until(|desk| desk.ui.get_list_total() == 200);
     desk.shell.close(vec![a, b], false);
     desk.rest();
@@ -1343,6 +1346,7 @@ fn an_undone_edit_leaves_no_trace_behind(desk: &Desk) {
     desk.edit(id);
     desk.shell.submit(Action::Do(Command::Undo));
     desk.shell.select(other);
+    desk.until(|desk| !unanswered(desk, id));
     desk.rest();
     assert!(!desk.dirty(id));
 }

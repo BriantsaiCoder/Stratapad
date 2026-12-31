@@ -585,6 +585,8 @@ impl Finder {
             (State::Done, _) => {
                 let nth = self.current.filter(|hit| span(hit) == *at);
                 let nth = nth.and_then(|hit| hit.nth).or_else(|| hits.nth(at));
+                // The list is from before the edit, and the place is not.
+                let nth = nth.filter(|_| !self.stale);
                 let turned = match self.turned {
                     Some(true) => "（從頭繼續）",
                     Some(false) => "（從結尾繼續）",
@@ -782,25 +784,6 @@ impl Document {
         self.finder.current.is_some_and(|hit| span(&hit) == range)
     }
 
-    /// A match can start or end in a character. The page shows all of that as
-    /// selected, so an edit by hand takes all of it.
-    pub(super) fn take_whole(&mut self) -> io::Result<()> {
-        let range = self.caret.range();
-        let Some(buffer) = self.index.as_mut() else {
-            return Ok(());
-        };
-        let start = buffer.edge(range.start, false)?;
-        let end = if range.is_empty() {
-            start
-        } else {
-            buffer.edge(range.end, true)?
-        };
-        if (start..end) != range {
-            self.caret.select(buffer, start..end)?;
-        }
-        Ok(())
-    }
-
     /// Whether the caret went to a match since the last call.
     pub fn take_reached(&mut self) -> bool {
         std::mem::take(&mut self.finder.reached)
@@ -853,8 +836,13 @@ impl Document {
 
     /// Stop before anything else happens. What was ready in the meantime would
     /// change the text after the reader said no.
-    pub fn stop_first(&mut self, commands: &[Command]) {
-        if commands.contains(&Command::StopSearch) && self.finder.replacing() {
+    pub fn stop_first(&mut self, commands: Option<&mut Vec<Command>>) {
+        let Some(commands) = commands.filter(|_| self.finder.replacing()) else {
+            return;
+        };
+        // It does not stop the search, too.
+        if let Some(at) = commands.iter().position(|c| *c == Command::StopSearch) {
+            commands.remove(at);
             self.cancel_work();
         }
     }
@@ -896,7 +884,7 @@ impl Document {
             Ok(Some(new)) => {
                 // It is no part of what was typed before.
                 self.index.iter_mut().for_each(Buffer::seal);
-                if !self.apply(Command::Insert(new), follow) {
+                if !self.apply(Command::Insert(new), false, follow) {
                     return;
                 }
                 self.index.iter_mut().for_each(Buffer::seal);
@@ -976,7 +964,7 @@ impl Document {
     }
 
     /// Write the lines with a match to a text file.
-    pub(super) fn export(&mut self, path: PathBuf, old: Option<Stamp>, open: Vec<PathBuf>) {
+    pub(super) fn export(&mut self, path: PathBuf, asked: Instant, open: Vec<PathBuf>) {
         let finder = &mut self.finder;
         if finder.task.is_some() {
             return self.tell(WORKING);
@@ -1012,11 +1000,18 @@ impl Document {
         let thread = std::thread::spawn({
             let cancel = cancel.clone();
             move || {
-                let result = if old.is_some() && open.iter().any(|path| same(path, &to)) {
-                    Err(io::Error::from(io::ErrorKind::ResourceBusy).into())
-                } else {
-                    let expected = old.map_or(Expected::Free, Expected::Same);
-                    text.export(&to, &expected, platform::newline(), firsts, &cancel)
+                // The version that the reader has just agreed to replace. A newer
+                // one can have come after the question.
+                let result = match Stamp::unless_new(&to, asked) {
+                    Ok(Some(_)) if open.iter().any(|path| same(path, &to)) => {
+                        Err(io::Error::from(io::ErrorKind::ResourceBusy).into())
+                    }
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
+                    old => {
+                        let old = old.ok().flatten();
+                        let expected = old.map_or(Expected::Free, Expected::Same);
+                        text.export(&to, &expected, platform::newline(), firsts, &cancel)
+                    }
                 };
                 drop(text);
                 let _ = wake.try_send(());
@@ -1109,6 +1104,9 @@ impl Document {
             }
             SaveError::Io(e) if e.kind() == io::ErrorKind::ResourceBusy => {
                 self.tell("這個檔案開啟在分頁中，或正由其他程式使用。請選擇其他檔名。");
+            }
+            SaveError::Io(e) if e.kind() == io::ErrorKind::Unsupported => {
+                self.tell("這個磁碟無法確認檔案剛剛有沒有被換掉，沒有覆蓋它。請選擇其他檔名。");
             }
             _ => self.tell(&trouble(&e, cancelled).1),
         }

@@ -71,9 +71,9 @@ pub(crate) fn examine(path: &Path) -> io::Result<(Metadata, Option<(u64, u64)>)>
 
 /// When the file or its name changed last. Unlike the time of the last write,
 /// this tells of a file that was moved here. It is an error if the disk does not
-/// know it. `follow` is for the file that a link leads to, and not for the link.
+/// know it. A link has a time of its own.
 #[cfg(windows)]
-pub(crate) fn touched(path: &Path, follow: bool) -> io::Result<SystemTime> {
+pub(crate) fn touched(path: &Path) -> io::Result<SystemTime> {
     use std::{
         ffi::c_void,
         os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
@@ -92,9 +92,8 @@ pub(crate) fn touched(path: &Path, follow: bool) -> io::Result<SystemTime> {
     const OPEN_LINK: u32 = 0x20_0000;
     // From 1601 to 1970, in steps of 100 ns.
     const EPOCH: i64 = 116_444_736_000_000_000;
-    let flags = if follow { 0 } else { OPEN_LINK };
     let mut options = File::options();
-    let options = options.access_mode(0).custom_flags(flags);
+    let options = options.access_mode(0).custom_flags(OPEN_LINK);
     let file = options.open(path)?;
     // Four times, the last one being that of the change, and the attributes.
     let mut info = [0; 5];
@@ -115,13 +114,9 @@ pub(crate) fn touched(path: &Path, follow: bool) -> io::Result<SystemTime> {
 }
 
 #[cfg(not(windows))]
-pub(crate) fn touched(path: &Path, follow: bool) -> io::Result<SystemTime> {
+pub(crate) fn touched(path: &Path) -> io::Result<SystemTime> {
     use std::{os::unix::fs::MetadataExt, time::Duration};
-    let meta = if follow {
-        path.metadata()?
-    } else {
-        path.symlink_metadata()?
-    };
+    let meta = path.symlink_metadata()?;
     let time = u64::try_from(meta.ctime()).ok().and_then(|secs| {
         SystemTime::UNIX_EPOCH.checked_add(Duration::new(secs, meta.ctime_nsec() as u32))
     });

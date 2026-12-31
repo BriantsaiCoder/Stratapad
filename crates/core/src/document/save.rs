@@ -53,12 +53,19 @@ impl Stamp {
     /// link counts, too. It is an error if the disk cannot tell.
     pub fn unless_new(path: &Path, since: Instant) -> io::Result<Option<Self>> {
         let stamp = Self::of(path)?;
-        let times = [touched(path, true)?, touched(path, false)?];
-        // Another computer can have the disk, and only its clock counts there.
-        let folder = path.parent().unwrap_or(Path::new(""));
-        let now = touched(tempfile::NamedTempFile::new_in(folder)?.path(), true)?;
-        let asked = now.checked_sub(since.elapsed()).unwrap_or(now);
-        let new = times.iter().any(|time| *time >= asked);
+        let new = |path: &Path| {
+            let time = touched(path)?;
+            // Another computer can have the disk, and only its clock counts there.
+            let folder = path.parent().unwrap_or(Path::new(""));
+            let now = touched(tempfile::NamedTempFile::new_in(folder)?.path())?;
+            io::Result::Ok(
+                now.checked_sub(since.elapsed())
+                    .is_none_or(|asked| time >= asked),
+            )
+        };
+        // A link can lead to another disk.
+        let link = path.symlink_metadata()?.is_symlink();
+        let new = new(path)? || link && new(&fs::canonicalize(path)?)?;
         Ok((!new).then_some(stamp))
     }
 }

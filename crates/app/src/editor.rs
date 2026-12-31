@@ -5,8 +5,9 @@ use std::{
     ops::Range,
     path::PathBuf,
     sync::{Arc, atomic::AtomicBool},
+    time::Instant,
 };
-use stratapad_core::{Buffer, Change, Edit, Eol, Stamp, Viewport, columns};
+use stratapad_core::{Buffer, Change, Edit, Eol, Viewport, columns};
 
 /// The clipboard gets its own copy of the text, so keep it bounded.
 const COPY_LIMIT: u64 = 64 << 20;
@@ -81,10 +82,10 @@ pub enum Command {
     /// Stop searching, replacing or exporting.
     StopSearch,
     /// Write the lines with a match to a file. If there is one already, it has
-    /// to be the `old` one that the reader agreed to replace.
+    /// to be from before the reader was `asked` to replace it.
     Export {
         path: PathBuf,
-        old: Option<Stamp>,
+        asked: Instant,
         /// The files in the tabs. Another path can lead to one of them.
         open: Vec<PathBuf>,
     },
@@ -212,6 +213,22 @@ impl Caret {
     /// The selection from its fixed end to the caret.
     pub fn ends(&self) -> Range<u64> {
         self.anchor..self.head
+    }
+
+    /// A match can start or end in a character, also when the search is over. The
+    /// page shows all of that as selected, so an edit by hand takes all of it.
+    pub fn take_whole(&mut self, buffer: &mut Buffer) -> io::Result<()> {
+        let range = self.range();
+        let start = buffer.edge(range.start, false)?;
+        let end = if range.is_empty() {
+            start
+        } else {
+            buffer.edge(range.end, true)?
+        };
+        if (start..end) != range {
+            self.select(buffer, start..end)?;
+        }
+        Ok(())
     }
 
     pub fn select(&mut self, buffer: &mut Buffer, range: Range<u64>) -> io::Result<()> {

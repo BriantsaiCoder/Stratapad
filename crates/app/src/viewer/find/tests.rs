@@ -310,10 +310,15 @@ fn the_list_is_exported_with_line_numbers() {
     let mut desk = Desk::new("ab ab\nc\n中ab");
     let path = desk.dir.path().join("out.txt");
     let file = desk.doc.path().to_owned();
-    let export = |path: &Path, replace: bool| Command::Export {
-        path: path.into(),
-        old: replace.then(|| Stamp::of(path).unwrap()),
-        open: vec![file.clone()],
+    let start = Instant::now();
+    let export = |path: &Path, replace: bool| {
+        let pause = Duration::from_millis(if replace { 50 } else { 0 });
+        std::thread::sleep(pause);
+        Command::Export {
+            path: path.into(),
+            asked: if replace { Instant::now() } else { start },
+            open: vec![file.clone()],
+        }
     };
     assert!(
         desk.run(export(&path, false))
@@ -336,6 +341,16 @@ fn the_list_is_exported_with_line_numbers() {
     desk.doc.finder.state = State::Failed("");
     let told = desk.run(export(&path, true)).notice.unwrap();
     assert!(told.contains("搜尋沒有完成"), "{told}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = desk.dir.path().to_owned();
+        let allow = |mode| fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).unwrap();
+        allow(0o500);
+        let told = desk.run(export(&path, true)).notice.unwrap();
+        allow(0o700);
+        assert!(told.contains("沒有寫入權限"), "{told}");
+    }
     // Another name for the file in the tab is no way around that.
     let alias = desk.dir.path().join("alias.txt");
     fs::hard_link(&file, &alias).unwrap();
@@ -477,7 +492,7 @@ fn a_file_that_changed_ends_what_reads_it() {
         .run(
             vec![Command::Export {
                 path: path.clone(),
-                old: None,
+                asked: Instant::now(),
                 open: Vec::new(),
             }],
             false,
@@ -747,7 +762,7 @@ fn a_match_that_an_edit_ended_is_not_gone_to() {
     let path = desk.dir.path().join("out.txt");
     let export = Command::Export {
         path,
-        old: None,
+        asked: Instant::now(),
         open: Vec::new(),
     };
     let edit = Command::Insert("x".into());
@@ -1134,6 +1149,20 @@ fn a_row_from_before_an_edit_only_leads_to_its_place() {
 }
 
 #[test]
+fn a_new_place_is_not_counted_in_an_old_list() {
+    let mut desk = Desk::new("a a");
+    desk.look("a", Options::default());
+    let typed = Command::Insert("a a ".into());
+    desk.doc.run(vec![typed], false).unwrap();
+    let due = desk.doc.finder.due.take();
+    assert_eq!(desk.next(true).0, 4..5);
+    assert!(desk.doc.finder.stale);
+    assert_eq!(desk.frame().found.note, "共 1 筆");
+    desk.doc.finder.due = due;
+    assert_eq!(desk.settle().found.note, "第 3 / 4 筆");
+}
+
+#[test]
 fn the_same_text_for_a_match_is_no_edit() {
     let mut desk = Desk::new("ab ab");
     desk.look("a(b)", regex());
@@ -1263,7 +1292,10 @@ fn a_replacement_that_is_ready_can_still_be_stopped() {
     while !ready(&desk.doc) {
         std::thread::yield_now();
     }
-    desk.doc.stop_first(&[Command::StopSearch]);
+    let mut commands = vec![Command::StopSearch];
+    desk.doc.stop_first(Some(&mut commands));
+    // The search goes on.
+    assert!(commands.is_empty());
     assert!(desk.settle().notice.unwrap().contains("已停止全部取代"));
     assert_eq!(desk.text(), "ab ab");
 }
@@ -1289,12 +1321,17 @@ fn a_match_from_before_an_edit_does_not_hide_one_at_the_caret() {
 #[test]
 fn typing_over_a_match_takes_all_of_a_character() {
     let type_x = |text: &str, times: usize, over: &str| {
-        let mut desk = Desk::new("ae\u{301}b");
-        desk.look(text, regex());
-        (0..times).for_each(|_| drop(desk.next(true)));
-        assert!(desk.doc.on_match());
-        desk.run(Command::Insert("x".into()));
-        assert_eq!(desk.text(), over);
+        for closed in [false, true] {
+            let mut desk = Desk::new("ae\u{301}b");
+            desk.look(text, regex());
+            (0..times).for_each(|_| drop(desk.next(true)));
+            assert!(desk.doc.on_match());
+            if closed {
+                desk.look("", regex());
+            }
+            desk.run(Command::Insert("x".into()));
+            assert_eq!(desk.text(), over);
+        }
     };
     type_x("e", 1, "axb");
     type_x("\u{301}", 1, "axb");

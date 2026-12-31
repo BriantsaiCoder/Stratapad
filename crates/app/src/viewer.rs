@@ -675,12 +675,10 @@ impl Document {
                 Command::ReplaceAll(new) => self.replace_all(&new, follow),
                 Command::GoMatch(row, list) => self.go_match(row, list),
                 Command::StopSearch => self.stop_search(),
-                Command::Export { path, old, open } => self.export(path, old, open),
+                Command::Export { path, asked, open } => self.export(path, asked, open),
                 command => {
-                    if command.edits() && self.on_match() {
-                        self.take_whole()?;
-                    }
-                    self.apply(command, follow);
+                    let whole = command.edits();
+                    self.apply(command, whole, follow);
                 }
             }
         }
@@ -690,9 +688,9 @@ impl Document {
         Ok(())
     }
 
-    /// Run a command of the caret.
-    /// Return whether it was done.
-    fn apply(&mut self, command: Command, follow: bool) -> bool {
+    /// Run a command of the caret, first with all of each character that is
+    /// selected in part if it asks for the `whole`. Return whether it was done.
+    fn apply(&mut self, command: Command, whole: bool, follow: bool) -> bool {
         if command.edits()
             && let Some(why) = self.locked(follow)
         {
@@ -714,7 +712,12 @@ impl Document {
         self.moved |= command.reveals();
         self.edits += u64::from(command.edits());
         let lost = command.edits().then_some(LOST);
-        let result = self.caret.run(buffer, command);
+        let whole = if whole {
+            self.caret.take_whole(buffer)
+        } else {
+            Ok(())
+        };
+        let result = whole.and_then(|()| self.caret.run(buffer, command));
         if let Some(change) = self.caret.change.take() {
             self.finder.edited(&change);
         }

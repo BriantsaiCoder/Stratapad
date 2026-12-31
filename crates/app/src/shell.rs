@@ -27,7 +27,6 @@ use std::{
     thread::JoinHandle,
     time::{Duration, Instant},
 };
-use stratapad_core::Stamp;
 use stratapad_search::Options;
 use stratapad_session::{Entry, Session, Settings, Store, Version, fold};
 
@@ -1282,6 +1281,8 @@ impl Shell {
                     req.generation += 1;
                 }
             }
+            // The reader points at the list on screen, not at one on its way.
+            Action::Do(Command::GoMatch(..)) if req.fresh => return false,
             Action::Do(next) => {
                 // Selecting everything must not lead away from what is being read.
                 req.reveal = next != Command::SelectAll && (req.reveal || next.reveals());
@@ -1409,7 +1410,7 @@ impl Shell {
         let Some((path, generation)) = known else {
             return;
         };
-        let start = Instant::now();
+        let asked = Instant::now();
         // The dialog runs its own event loop, so hold nothing here.
         match platform::pick(ui.window(), Some(&path)) {
             Ok(Some(path)) => {
@@ -1419,19 +1420,6 @@ impl Shell {
                 } else if self.active() == id
                     && self.with(id, |tab| tab.request().generation) == Some(generation)
                 {
-                    // The version that the reader has just agreed to replace.
-                    // A newer one can have come after the question.
-                    let old = Stamp::unless_new(&path, start);
-                    if old
-                        .as_ref()
-                        .is_err_and(|e| e.kind() == io::ErrorKind::Unsupported)
-                    {
-                        self.tell(
-                            "這個磁碟無法確認檔案剛剛有沒有被換掉，沒有覆蓋它。請選擇其他檔名。",
-                        );
-                        return ui.invoke_focus_document();
-                    }
-                    let old = old.ok().flatten();
                     let state = self.state.borrow();
                     let open = state
                         .tabs
@@ -1439,7 +1427,7 @@ impl Shell {
                         .filter_map(|tab| tab.request().path.clone());
                     let open = open.collect();
                     drop(state);
-                    self.submit(Action::Do(Command::Export { path, old, open }));
+                    self.submit(Action::Do(Command::Export { path, asked, open }));
                 } else {
                     self.tell("文件已經更換，沒有匯出。請再試一次。");
                 }

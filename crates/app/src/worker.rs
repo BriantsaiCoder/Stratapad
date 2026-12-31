@@ -594,7 +594,8 @@ pub fn worker(
             if req.hidden {
                 doc.put_away();
             }
-            doc.stop_first(commands);
+            // This comes before `ready`, which puts in a finished replacement.
+            doc.stop_first(waiting.as_mut());
             // Nobody goes to a match of what was looked for before.
             doc.look_for(&find, req.list, follow);
         }
