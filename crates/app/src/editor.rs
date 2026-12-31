@@ -223,7 +223,7 @@ impl Caret {
         self.to = if start == end {
             self.from
         } else {
-            buffer.place(end)?
+            buffer.place_end(end)?
         };
         self.at = if self.head == start {
             self.from

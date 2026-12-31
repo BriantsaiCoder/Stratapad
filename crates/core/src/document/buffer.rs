@@ -1208,11 +1208,22 @@ impl Buffer {
 
     /// Line and column of a position.
     pub fn place(&mut self, at: u64) -> io::Result<(u64, usize)> {
+        Ok(self.sides(at)?.0)
+    }
+
+    /// The same for the end of a range. A part of a character shows as all of
+    /// it.
+    pub fn place_end(&mut self, at: u64) -> io::Result<(u64, usize)> {
+        Ok(self.sides(at)?.1)
+    }
+
+    fn sides(&mut self, at: u64) -> io::Result<((u64, usize), (u64, usize))> {
         let (line, row) = self.row_of(at)?;
         let at = at.min(row.end);
         let stops = self.stops(row, Goal::Offset(at))?;
         let i = stops.partition_point(|s| s.0 <= at).max(1) - 1;
-        Ok((line, stops[i].1))
+        let inside = stops[i].0 < at && i + 1 < stops.len();
+        Ok(((line, stops[i].1), (line, stops[i + usize::from(inside)].1)))
     }
 
     /// The caret position closest to a column.

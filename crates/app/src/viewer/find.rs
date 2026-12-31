@@ -212,8 +212,17 @@ impl Drop for Finder {
         }) = self.task.take()
         {
             // It has to remove the unfinished file before the program ends.
-            if let Err(e @ SaveError::Moved { .. }) = ended(thread) {
-                tracing::error!("{e}");
+            match ended(thread) {
+                Err(e @ SaveError::Moved { .. }) => tracing::error!("{e}"),
+                Ok((
+                    _,
+                    Saved {
+                        left: Some(left), ..
+                    },
+                )) => {
+                    tracing::warn!("an earlier version is now {}", left.display());
+                }
+                _ => {}
             }
         }
     }
@@ -558,11 +567,11 @@ fn span(hit: &Hit) -> Range<u64> {
 impl Document {
     /// Take over what the reader looks for now.
     pub fn look_for(&mut self, find: &Option<Arc<Find>>, list: Option<List>, follow: bool) {
-        let finder = &mut self.finder;
-        finder.list = list;
-        if follow && finder.replacing() {
-            finder.cancel_task();
+        self.finder.list = list;
+        if follow && self.finder.replacing() {
+            self.cancel_work();
         }
+        let finder = &mut self.finder;
         if finder.find == *find && finder.follow == follow {
             return;
         }
@@ -757,11 +766,10 @@ impl Document {
     }
 
     pub(super) fn stop_search(&mut self) {
-        let finder = &mut self.finder;
-        if finder.task.is_some() {
-            finder.cancel_task();
-            return;
+        if self.finder.task.is_some() {
+            return self.cancel_work();
         }
+        let finder = &mut self.finder;
         if finder.job.is_some() || finder.due.is_some() {
             finder.state = State::Stopped;
         }
@@ -820,8 +828,9 @@ impl Document {
         };
         let line = buffer.offset(buffer.line(range.start)?)?;
         let (text, at, sure) = (buffer.now(), range.start, self.on_match());
+        let fresh = sure && !self.finder.stale;
         let found = within(self.finder.room, move |cancel| {
-            let doubt = range.is_empty() && !sure;
+            let doubt = range.is_empty() && !fresh;
             let found = query.expand(&text, line, range, &new, cancel)?;
             let there = !doubt || found.is_some() && query.empty_at(&text, line, at, cancel)?;
             Ok(found.filter(|_| there))
@@ -848,6 +857,9 @@ impl Document {
             Some(Err(why)) => return self.tell(&why),
             Some(Ok(both)) => both,
         };
+        let Some(running) = self.finder.room.start() else {
+            return self.tell("先前停止的搜尋還沒結束，沒有取代。請稍後再試。");
+        };
         let Some(buffer) = self.index.as_mut() else {
             return;
         };
@@ -856,7 +868,9 @@ impl Document {
         self.finder.stay();
         self.finder
             .start(size, &self.wake, move |cancel, progress| {
-                query.replace(&text, &new, cancel, progress)
+                let result = query.replace(&text, &new, cancel, progress);
+                drop((text, running));
+                result
             });
     }
 
@@ -924,21 +938,28 @@ impl Document {
         self.finish_task(true);
     }
 
+    fn cancel_work(&mut self) {
+        self.finder.cancel_task();
+        self.finish_task(false);
+    }
+
     fn finish_task(&mut self, wait: bool) -> bool {
         let Some(task) = &self.finder.task else {
             return false;
         };
+        let cancelled = task.cancel.load(Ordering::Relaxed);
         let finished = wait
             || match &task.work {
-                Work::Replace(thread) => thread.is_finished(),
+                // It can be busy with a single match for minutes.
+                Work::Replace(thread) => cancelled || thread.is_finished(),
                 Work::Export(thread, ..) => thread.is_finished(),
             };
         if let Some(task) = self.finder.task.take_if(|_| finished) {
-            let cancelled = task.cancel.load(Ordering::Relaxed);
             match task.work {
-                Work::Replace(thread) => {
-                    self.replaced(ended(thread), cancelled);
+                Work::Replace(_) if cancelled => {
+                    self.tell("已停止全部取代，內容沒有變更。");
                 }
+                Work::Replace(thread) => self.replaced(ended(thread)),
                 Work::Export(thread, path, note) => {
                     self.exported(ended(thread), &path, &note, cancelled);
                 }
@@ -1021,9 +1042,8 @@ impl Document {
         self.tell(&why);
     }
 
-    fn replaced(&mut self, result: Result<(Replacement, usize), ReplaceError>, cancelled: bool) {
+    fn replaced(&mut self, result: Result<(Replacement, usize), ReplaceError>) {
         let (new, count) = match result {
-            _ if cancelled => return self.tell("已停止全部取代，內容沒有變更。"),
             Ok(done) => done,
             Err(e) => return self.unreplaced(e),
         };

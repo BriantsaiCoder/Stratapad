@@ -961,3 +961,48 @@ fn a_page_does_not_wait_for_all_marks_if_they_take_long() {
     let looks = desk.frame().looks;
     assert!(marked(&looks[0]) && !looks.last().is_some_and(marked));
 }
+
+#[test]
+fn a_replacement_that_was_stopped_holds_up_nothing() {
+    let mut desk = Desk::new("01".repeat(100_000));
+    desk.look("[01]*1[01]{5000}[23]", regex());
+    let all = Command::ReplaceAll(desk.swap("x"));
+    desk.doc.run(vec![all], false).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(desk.doc.unsaved() && desk.doc.finder.replacing());
+    let start = Instant::now();
+    let edit = Command::Insert("ab".into());
+    desk.doc
+        .run(vec![Command::StopSearch, edit], false)
+        .unwrap();
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(desk.doc.take_notice().unwrap().contains("已停止全部取代"));
+    assert_eq!(desk.doc.index.as_ref().unwrap().len(), 200_002);
+    // The thread still counts.
+    assert_eq!(desk.doc.finder.room.0.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn an_end_that_an_edit_moved_behind_a_match_is_no_other_one() {
+    let mut desk = Desk::new("a\n");
+    desk.look(".*", regex());
+    assert!(desk.doc.select(1..2));
+    let cut = Command::Erase {
+        forward: true,
+        word: false,
+    };
+    desk.doc.run(vec![cut], false).unwrap();
+    desk.doc.go_match(1);
+    assert_eq!(desk.doc.caret.range(), 1..1);
+    desk.run(Command::ReplaceNext(desk.swap("x"), ROWS));
+    assert_eq!(desk.text(), "a");
+}
+
+#[test]
+fn a_part_of_a_character_shows_as_selected() {
+    let mut desk = Desk::new("xe\u{301}z");
+    desk.look("e", Options::default());
+    assert_eq!(desk.next(true).0, 1..2);
+    let looks = desk.frame().looks;
+    assert_eq!(looks[0].select, Some((1, 2)));
+}

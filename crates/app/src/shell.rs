@@ -1409,6 +1409,7 @@ impl Shell {
         let Some((path, generation)) = known else {
             return;
         };
+        let start = std::time::SystemTime::now();
         // The dialog runs its own event loop, so hold nothing here.
         match platform::pick(ui.window(), Some(&path)) {
             Ok(Some(path)) => {
@@ -1419,7 +1420,9 @@ impl Shell {
                     && self.with(id, |tab| tab.request().generation) == Some(generation)
                 {
                     // The version that the reader has just agreed to replace.
-                    let old = Stamp::of(&path).ok();
+                    // A newer one can have come after the question.
+                    let known = |old: &Stamp| old.modified.is_none_or(|time| time < start);
+                    let old = Stamp::of(&path).ok().filter(known);
                     let state = self.state.borrow();
                     let open = state
                         .tabs
