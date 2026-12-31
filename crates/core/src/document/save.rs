@@ -75,6 +75,9 @@ impl Stamp {
 pub enum Expected {
     /// The version that was read or saved last.
     Same(Stamp),
+    /// This version, and nobody touched the file since then. This tells of a
+    /// change that keeps the size and the time of the last write, too.
+    Untouched(Stamp, Instant),
     /// No file.
     Free,
     /// Any file or none, because the caller agreed to replace it.
@@ -152,7 +155,7 @@ pub(super) fn put(
     write: impl FnOnce(&mut io::BufWriter<&mut fs::File>) -> Result<(), SaveError>,
 ) -> Result<Saved, SaveError> {
     let known = match expected {
-        Expected::Same(stamp) => Some(stamp),
+        Expected::Same(stamp) | Expected::Untouched(stamp, _) => Some(stamp),
         Expected::Free | Expected::Any => None,
     };
     // Replace the file that a link names, not the link.
@@ -181,7 +184,12 @@ pub(super) fn put(
         (Some(stamp), Ok(found)) if *stamp != found => Err(SaveError::Changed),
         (Some(_), Err(e)) if e.kind() == io::ErrorKind::NotFound => Err(SaveError::Changed),
         (Some(_), Err(e)) => Err(e.into()),
-        _ => Ok(()),
+        _ => match expected {
+            Expected::Untouched(_, since) if Stamp::unless_new(&path, *since)?.is_none() => {
+                Err(SaveError::Changed)
+            }
+            _ => Ok(()),
+        },
     };
     check()?;
     let parent = path.parent().unwrap_or(Path::new(""));

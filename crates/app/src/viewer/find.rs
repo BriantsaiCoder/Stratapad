@@ -1013,7 +1013,8 @@ impl Document {
                     Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
                     old => {
                         let old = old.ok().flatten();
-                        let expected = old.map_or(Expected::Free, Expected::Same);
+                        let expected =
+                            old.map_or(Expected::Free, |old| Expected::Untouched(old, asked));
                         text.export(&to, &expected, platform::newline(), starts, &cancel)
                     }
                 };

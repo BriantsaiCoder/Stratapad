@@ -321,6 +321,22 @@ fn an_export_can_be_stopped_until_the_end_and_holds_only_text() {
         let failed = snapshot.export(&out, &Expected::Same(agreed), "\n", [0], &never);
         assert!(failed.is_err());
         assert_eq!(std::fs::read(&out).unwrap(), b"newest");
+        // Not even if the size and the time of the last write stay the same.
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(50));
+        pause();
+        let asked = std::time::Instant::now();
+        let agreed = Stamp::of(&out).unwrap();
+        let untouched = Expected::Untouched(agreed.clone(), asked);
+        let last = [0].into_iter().inspect(|_| {
+            pause();
+            std::fs::write(&out, "secret").unwrap();
+            let file = std::fs::File::options().write(true).open(&out).unwrap();
+            file.set_modified(agreed.modified.unwrap()).unwrap();
+        });
+        let failed = snapshot.export(&out, &untouched, "\n", last, &never);
+        assert_eq!(Stamp::of(&out).unwrap(), agreed);
+        assert!(matches!(failed, Err(SaveError::Changed)), "{failed:?}");
+        assert_eq!(std::fs::read(&out).unwrap(), b"secret");
         snapshot
             .export(
                 &out,
