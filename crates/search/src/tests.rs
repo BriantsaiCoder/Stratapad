@@ -454,6 +454,28 @@ fn a_match_in_a_long_line_is_whole() {
 }
 
 #[test]
+fn a_part_of_a_match_in_a_long_line_is_not_replaced() {
+    // Where the search has to cut the line depends on what is before it.
+    let short = "a\n".repeat(320 << 10);
+    let text = format!("{short}{}\n中", "中".repeat(1_000 << 10));
+    let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    open(&bytes, "utf-16le", |buffer| {
+        let query = query("中+", REGEX);
+        let new = query.template("X").unwrap();
+        let hits = all(&search(&query, buffer));
+        assert_eq!(hits.len(), 3);
+        let (now, line) = (buffer.now(), hits[0].start);
+        for hit in &hits[..2] {
+            let one = query.expand(&now, line, hit.clone(), &new, &NEVER);
+            assert!(matches!(one, Err(ReplaceError::LongLine(_))), "{hit:?}");
+        }
+        let last = hits[2].clone();
+        let one = query.expand(&now, last.start, last, &new, &NEVER);
+        assert_eq!(one.unwrap().unwrap(), "X");
+    });
+}
+
+#[test]
 fn looking_for_matches_in_a_line_can_be_stopped() {
     let query = query("x.*y|a", REGEX);
     let find = |stop| query.find("xaxa", (false, false), || stop);

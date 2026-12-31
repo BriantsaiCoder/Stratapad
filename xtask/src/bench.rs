@@ -119,6 +119,10 @@ pub fn search(
         "kept_bytes=unavailable peak_bytes=unavailable".into()
     };
     let first = first.map_or("none".into(), |ms| format!("{ms:.3}"));
+    if found.rough() {
+        let why = "a line is too long to find all of its matches";
+        return Err(io::Error::new(io::ErrorKind::InvalidData, why));
+    }
     // The app knows the encoding from the whole file. To find it out before the
     // search would warm the cache, so look only now whether this was the same.
     let index = doc.start_index().and_then(|job| job.finish(&doc));

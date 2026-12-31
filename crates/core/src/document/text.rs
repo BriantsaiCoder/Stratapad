@@ -56,6 +56,17 @@ impl Chunk<'_> {
         self.map.is_some()
     }
 
+    /// Whether the line that starts at `line` can come in several parts when
+    /// all of the text is read. For `Snapshot::read_at`.
+    pub fn long(&self, line: u64) -> bool {
+        let size = self.text.len();
+        if self.decoded() {
+            memchr::memchr2(CR, LF, self.text).unwrap_or(size) >= LONG[1]
+        } else {
+            self.offset(size) - line >= LONG[0] as u64
+        }
+    }
+
     /// Whether a place in the text is inside something that has to stay whole.
     pub fn splits(&self, at: usize) -> bool {
         let Some(slice) = self.map else {
@@ -425,9 +436,6 @@ impl Snapshot {
     pub fn is_empty(&self) -> bool {
         self.pieces.is_empty()
     }
-
-    /// A line with this many bytes or more can come in several parts.
-    pub const LONG: u64 = LONG[0] as u64;
 
     /// Prepare to replace many ranges at once. They are in order, do not
     /// overlap and touch no line ending. `text` holds what comes instead, all

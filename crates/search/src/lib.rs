@@ -425,8 +425,7 @@ impl Query {
         let (mut result, mut cut) = (Ok(None), false);
         document.read_at((line, start), cancel, self.open, |chunk| {
             // The search took the line in parts then, and not this one.
-            let long = |end| chunk.offset(end) - line >= Snapshot::LONG;
-            cut |= chunk.cut || long(chunk.text.len());
+            cut |= chunk.cut || chunk.long(line);
             let end = chunk.range.end;
             if end <= chunk.text.len() && chunk.offset(end) <= start {
                 return ControlFlow::Continue(end);

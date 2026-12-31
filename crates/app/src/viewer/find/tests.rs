@@ -1101,3 +1101,37 @@ fn a_page_reads_only_so_much_of_characters_without_a_width() {
     let rows = index.excerpts(VIEW, &never).unwrap();
     assert!(rows[0].text().len() < 3 << 17 && rows[0].cut.1);
 }
+
+#[test]
+fn a_row_that_an_edit_changed_leads_nowhere() {
+    let mut desk = Desk::new("cat\ncat");
+    let word = Options {
+        word: true,
+        ..Options::default()
+    };
+    desk.look("cat", word);
+    assert!(desk.doc.select(3..3));
+    desk.doc
+        .run(vec![Command::Insert("s".into())], false)
+        .unwrap();
+    desk.frame();
+    assert!(desk.doc.finder.stale);
+    desk.doc.go_match(0, desk.doc.finder.version);
+    assert!(desk.doc.take_notice().unwrap().contains("無法確定"));
+    assert_eq!(desk.doc.caret.range(), 4..4);
+    desk.doc.go_match(1, desk.doc.finder.version);
+    assert_eq!(desk.doc.caret.range(), 5..8);
+}
+
+#[test]
+fn the_same_text_for_a_match_is_no_edit() {
+    let mut desk = Desk::new("ab ab");
+    desk.look("a(b)", regex());
+    desk.next(true);
+    desk.run(Command::ReplaceNext(desk.swap("a$1"), ROWS));
+    assert_eq!(desk.doc.caret.range(), 3..5);
+    assert!(!desk.doc.dirty());
+    desk.run(Command::Undo);
+    assert_eq!(desk.text(), "ab ab");
+    assert!(!desk.doc.dirty());
+}

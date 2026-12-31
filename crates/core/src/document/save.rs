@@ -4,7 +4,7 @@ use super::{
     text::Window,
     *,
 };
-use crate::file_source::{draft, examine, replace, settle};
+use crate::file_source::{draft, examine, replace, settle, touched};
 use std::{
     fs,
     io::{Seek, Write},
@@ -47,6 +47,15 @@ impl Stamp {
             modified: meta.modified().ok(),
             id,
         })
+    }
+
+    /// Describe the file, unless it changed or came to this name since then.
+    pub fn unless_new(path: &Path, since: SystemTime) -> io::Result<Option<Self>> {
+        let stamp = Self::of(path)?;
+        let time = touched(path)?;
+        // A clock that is ahead can have set it to a time to come.
+        let new = (since..=SystemTime::now()).contains(&time);
+        Ok((!new).then_some(stamp))
     }
 }
 
@@ -601,6 +610,37 @@ mod tests {
                 assert_eq!(fs::read(path).unwrap(), data);
             });
         }
+    }
+
+    #[test]
+    fn an_old_file_that_just_got_this_name_is_new_here() {
+        use std::time::Duration;
+        alone(b"agreed", |path| {
+            let pause = || std::thread::sleep(Duration::from_millis(50));
+            let other = path.with_file_name("other");
+            fs::write(&other, b"never seen").unwrap();
+            let old = SystemTime::now() - Duration::from_secs(3600);
+            let file = File::options().write(true).open(&other).unwrap();
+            file.set_modified(old).unwrap();
+            drop(file);
+            pause();
+            let start = SystemTime::now();
+            let known = Stamp::unless_new(path, start).unwrap();
+            assert_eq!(known, Some(Stamp::of(path).unwrap()));
+            pause();
+            fs::rename(&other, path).unwrap();
+            pause();
+            assert!(Stamp::of(path).unwrap().modified.unwrap() < start);
+            assert_eq!(Stamp::unless_new(path, start).unwrap(), None);
+            // A time to come says nothing.
+            let file = File::options().write(true).open(path).unwrap();
+            file.set_modified(start + Duration::from_secs(3600))
+                .unwrap();
+            drop(file);
+            pause();
+            let known = Stamp::unless_new(path, SystemTime::now()).unwrap();
+            assert!(known.is_some());
+        });
     }
 
     #[test]

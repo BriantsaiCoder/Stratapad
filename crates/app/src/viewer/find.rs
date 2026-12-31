@@ -488,12 +488,22 @@ impl Finder {
             // Another match can cover its start now. A search finds it soon.
             return false;
         }
+        let text = buffer.now();
+        let other = move |cancel: &_| query.starts_at(&text, here, at, cancel);
+        // Only the search of the whole text knows more about a very long line.
+        let none = |found| matches!(found, Some(Ok(false) | Err(ReplaceError::LongLine(_))));
+        // Only there the edit can have made another one.
+        (at >= hit.start || none(within(self.room, other))) && self.lasts(buffer, hit)
+    }
+
+    /// Whether what was a match before an edit still is one.
+    fn lasts(&self, buffer: &Buffer, hit: &Hit) -> bool {
+        let line = buffer.line(hit.start).and_then(|line| buffer.offset(line));
+        let (Some(query), Ok(line)) = (self.query.clone(), line) else {
+            return false;
+        };
         let (text, range) = (buffer.now(), span(hit));
         let found = within(self.room, move |cancel| {
-            // Only there the edit can have made another one.
-            if at < range.start && query.starts_at(&text, here, at, cancel)? {
-                return Ok(false);
-            }
             let new = query.template("").expect("no group");
             Ok(query
                 .expand(&text, line, range.clone(), &new, cancel)?
@@ -779,7 +789,11 @@ impl Document {
                 None
             }
         };
-        if let Some(hit) = hit {
+        let index = self.index.as_ref().filter(|_| self.finder.stale);
+        let gone = |hit| index.is_some_and(|buffer| !self.finder.lasts(buffer, hit));
+        if hit.as_ref().is_some_and(gone) {
+            self.tell("編輯後無法確定這一筆仍然符合。請等搜尋更新。");
+        } else if let Some(hit) = hit {
             self.finder.stay();
             self.go_to(Some((hit, false)), true);
         }
@@ -818,6 +832,7 @@ impl Document {
             Some(Ok(both)) => both,
         };
         match self.replacement(query, new) {
+            Ok(Some(new)) if self.is_same(&new) => {}
             Ok(Some(new)) => {
                 // It is no part of what was typed before.
                 self.index.iter_mut().for_each(Buffer::seal);
@@ -833,6 +848,16 @@ impl Document {
             Err(e) => return self.unreplaced(e),
         }
         self.find_next(true, rows, follow);
+    }
+
+    /// Whether this text is selected already.
+    fn is_same(&self, new: &str) -> bool {
+        let (range, cancel) = (self.caret.range(), AtomicBool::new(false));
+        let index = self.index.as_ref();
+        // A sign can stand for damaged bytes, so it is never the same.
+        range.end - range.start <= new.len() as u64 * 2
+            && !new.contains('\u{fffd}')
+            && index.is_some_and(|b| b.text(range, &cancel).is_ok_and(|old| old == new))
     }
 
     /// The text for the selection, if that is a match.

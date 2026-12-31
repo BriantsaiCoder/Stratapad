@@ -1,6 +1,6 @@
 //! Protect an edited file from other writers, and swap in its saved version.
 use super::{File, Path, io};
-use std::fs::Metadata;
+use std::{fs::Metadata, time::SystemTime};
 
 /// Whether nobody can write into a file that `hold` keeps.
 pub(crate) const DENIES_WRITING: bool = cfg!(windows);
@@ -67,6 +67,57 @@ pub(crate) fn examine(path: &Path) -> io::Result<(Metadata, Option<(u64, u64)>)>
     let meta = path.metadata()?;
     let id = (meta.dev(), meta.ino());
     Ok((meta, Some(id)))
+}
+
+/// When the file or its name changed last. Unlike the time of the last write,
+/// this tells of a file that was moved here. Not every disk knows it.
+#[cfg(windows)]
+pub(crate) fn touched(path: &Path) -> io::Result<SystemTime> {
+    use std::{
+        ffi::c_void,
+        os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+        time::Duration,
+    };
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandleEx(
+            file: *mut c_void,
+            class: i32,
+            info: *mut [i64; 5],
+            size: u32,
+        ) -> i32;
+    }
+    const BASIC_INFO: i32 = 0;
+    // From 1601 to 1970, in steps of 100 ns.
+    const EPOCH: i64 = 116_444_736_000_000_000;
+    let written = path.metadata()?.modified()?;
+    let Ok(file) = File::options().access_mode(0).open(path) else {
+        return Ok(written);
+    };
+    // Four times, the last one being that of the change, and the attributes.
+    let mut info = [0; 5];
+    let size = size_of_val(&info) as u32;
+    // SAFETY: The file stays open. The system writes no more than `size` bytes.
+    let known = unsafe {
+        GetFileInformationByHandleEx(file.as_raw_handle(), BASIC_INFO, &mut info, size) != 0
+    };
+    let steps = info[3].saturating_sub(EPOCH);
+    let time = u64::try_from(steps).ok().filter(|_| known);
+    let time = time.and_then(|steps| {
+        let time = Duration::new(steps / 10_000_000, (steps % 10_000_000) as u32 * 100);
+        SystemTime::UNIX_EPOCH.checked_add(time)
+    });
+    Ok(time.unwrap_or(written))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn touched(path: &Path) -> io::Result<SystemTime> {
+    use std::{os::unix::fs::MetadataExt, time::Duration};
+    let meta = path.metadata()?;
+    let time = u64::try_from(meta.ctime()).ok().and_then(|secs| {
+        SystemTime::UNIX_EPOCH.checked_add(Duration::new(secs, meta.ctime_nsec() as u32))
+    });
+    time.map_or_else(|| meta.modified(), Ok)
 }
 
 /// Open the same file again and deny writing to others while it stays open.

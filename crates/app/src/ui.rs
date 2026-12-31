@@ -272,8 +272,8 @@ slint::slint! {
         }
         public function focus-list() { results.focus(); }
         public function close-find() {
-            // The button for that goes, too.
-            if (root.find-busy) { root.stop-search(); }
+            // The button for that goes, too. It may not even be there yet.
+            root.stop-search();
             root.finding = false;
             root.listing = false;
             root.focus-document();
