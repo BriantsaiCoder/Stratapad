@@ -172,6 +172,7 @@ pub(super) fn put(
     file.as_file().set_len(room)?;
     let mut out = io::BufWriter::with_capacity(SAMPLE, file.as_file_mut());
     write(&mut out)?;
+    out.flush()?;
     let size = out.stream_position()?;
     drop(out);
     file.as_file().set_len(size)?;
