@@ -1,4 +1,5 @@
 use super::*;
+use crate::editor::Go;
 
 const VIEW: Viewport = Viewport {
     top: 1,
@@ -1106,7 +1107,7 @@ fn the_caret_is_at_the_same_end_after_undoing_everything() {
     let mut desk = Desk::new("ab ab");
     desk.look("ab", Options::default());
     assert!(desk.doc.select(3..3));
-    let to = crate::editor::Go::Home;
+    let to = Go::Home;
     desk.run(Command::Go { to, select: true });
     assert!(desk.doc.caret.ends().start > desk.doc.caret.ends().end);
     desk.run(Command::ReplaceAll(desk.swap("x")));
@@ -1202,6 +1203,32 @@ fn the_same_text_for_a_match_is_no_edit() {
 }
 
 #[test]
+fn letters_that_join_what_follows_stay_in_the_order_of_typing() {
+    let go = |to| Command::Go { to, select: false };
+    let back = Command::Erase {
+        forward: false,
+        word: false,
+    };
+    let type_at = |text: &str, place: [Go; 2], keys: [Command; 2]| {
+        let mut desk = Desk::new(text);
+        let commands = place.map(go).into_iter().chain(keys);
+        commands.for_each(|command| drop(desk.run(command)));
+        desk.text()
+    };
+    let key = |text: &str| Command::Insert(text.into());
+    let (word, second) = ("सकष", [Go::Right, Go::Right]);
+    let typed = type_at(word, second, [key("\u{94d}"), key("र")]);
+    assert_eq!(typed, "सक\u{94d}रष");
+    let typed = type_at(word, second, [key("\u{94d}"), back.clone()]);
+    // This takes the whole letter that was just completed, and no other one.
+    assert_eq!(typed, "सष");
+    let (accent, below) = ("z\n\u{301}", [Go::Rows(1), Go::Home]);
+    let typed = type_at(accent, below, [key("a"), key("b")]);
+    assert_eq!(typed, "z\nab\u{301}");
+    assert_eq!(type_at(accent, below, [key("a"), back]), accent);
+}
+
+#[test]
 fn a_part_of_a_match_is_not_replaced() {
     let mut desk = Desk::new("abc d");
     desk.look(r"\w+", regex());
@@ -1274,19 +1301,16 @@ fn a_caret_never_stays_inside_a_character() {
     let mut desk = Desk::new("ae\u{301}b");
     desk.look("e", Options::default());
     assert_eq!(desk.next(true).0, 1..2);
-    desk.run(go(crate::editor::Go::Right));
+    desk.run(go(Go::Right));
     assert_eq!(desk.doc.caret.range(), 4..4);
     desk.look("\u{301}", Options::default());
     desk.next(true);
-    desk.run(go(crate::editor::Go::Left));
+    desk.run(go(Go::Left));
     assert_eq!(desk.doc.caret.range(), 1..1);
     // A row from before an edit leads to the same place.
     desk.settle();
     desk.doc
-        .run(
-            vec![go(crate::editor::Go::Home), Command::Insert("x".into())],
-            false,
-        )
+        .run(vec![go(Go::Home), Command::Insert("x".into())], false)
         .unwrap();
     assert!(desk.doc.finder.stale);
     desk.doc.go_match(0, desk.doc.finder.version);
@@ -1306,24 +1330,28 @@ fn a_file_that_is_to_be_read_again_is_not_searched() {
 
 #[test]
 fn a_replacement_that_is_ready_can_still_be_stopped() {
-    let mut desk = Desk::new("ab ab");
-    desk.look("ab", Options::default());
-    desk.settle();
-    let all = Command::ReplaceAll(desk.swap("x"));
-    desk.doc.run(vec![all], false).unwrap();
     let ready = |doc: &Document| match doc.finder.task.as_ref().map(|task| &task.work) {
         Some(Work::Replace(thread)) => thread.is_finished(),
         _ => panic!("no replacement"),
     };
-    while !ready(&desk.doc) {
-        std::thread::yield_now();
+    for again in [false, true] {
+        let mut desk = Desk::new("ab ab");
+        desk.look("ab", Options::default());
+        let all = Command::ReplaceAll(desk.swap("x"));
+        desk.doc.run(vec![all.clone()], false).unwrap();
+        while !ready(&desk.doc) {
+            std::thread::yield_now();
+        }
+        let mut commands = if again { vec![all] } else { Vec::new() };
+        commands.push(Command::StopSearch);
+        desk.doc.stop_first(Some(&mut commands));
+        // Alone it leaves the search alone, but one more must not start.
+        assert_eq!(commands.len(), if again { 2 } else { 0 });
+        desk.doc.run(commands, false).unwrap();
+        let told = desk.settle().notice.unwrap();
+        assert!(told.contains("已停止全部取代"), "{told}");
+        assert_eq!(desk.text(), "ab ab");
     }
-    let mut commands = vec![Command::StopSearch];
-    desk.doc.stop_first(Some(&mut commands));
-    // The search goes on.
-    assert!(commands.is_empty());
-    assert!(desk.settle().notice.unwrap().contains("已停止全部取代"));
-    assert_eq!(desk.text(), "ab ab");
 }
 
 #[test]
@@ -1332,7 +1360,7 @@ fn a_match_from_before_an_edit_does_not_hide_one_at_the_caret() {
     desk.look(r"^foo|\b", regex());
     desk.settle();
     desk.run(Command::Go {
-        to: crate::editor::Go::Home,
+        to: Go::Home,
         select: false,
     });
     let cut = Command::Erase {

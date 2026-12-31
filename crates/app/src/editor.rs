@@ -149,6 +149,8 @@ pub struct Look {
 pub struct Caret {
     anchor: u64,
     head: u64,
+    /// A search put it there, so it can be in a character.
+    found: bool,
     /// The column that vertical moves try to keep.
     goal: Option<usize>,
     /// Line and column of both ends of the selection and of the caret.
@@ -169,7 +171,7 @@ impl Caret {
         if !select {
             self.anchor = head;
         }
-        self.goal = None;
+        (self.goal, self.found) = (None, false);
     }
 
     fn replace(&mut self, buffer: &mut Buffer, text: &str, kind: Edit) -> io::Result<()> {
@@ -217,8 +219,12 @@ impl Caret {
 
     /// A match can start or end in a character, also when the search is over. The
     /// page shows all of that as selected, so an edit by hand and a copy take all of it.
+    /// What was just typed can be in one, too, and the next letter comes after it.
     pub fn take_whole(&mut self, buffer: &mut Buffer) -> io::Result<()> {
         let range = self.range();
+        if range.is_empty() && !self.found {
+            return Ok(());
+        }
         let start = buffer.edge(range.start, false)?;
         let end = if range.is_empty() {
             start
@@ -234,6 +240,7 @@ impl Caret {
     pub fn select(&mut self, buffer: &mut Buffer, range: Range<u64>) -> io::Result<()> {
         self.jump(range.start, false);
         self.jump(range.end, true);
+        self.found = true;
         buffer.seal();
         self.settle(buffer)
     }

@@ -842,9 +842,12 @@ impl Document {
         let Some(commands) = commands.filter(|_| self.finder.replacing()) else {
             return;
         };
-        // It does not stop the search, too.
         if let Some(at) = commands.iter().position(|c| *c == Command::StopSearch) {
-            commands.remove(at);
+            // It does not stop the search, too, but whatever starts before it.
+            let more = |c: &Command| matches!(c, Command::ReplaceAll(_) | Command::Export { .. });
+            if !commands[..at].iter().any(more) {
+                commands.remove(at);
+            }
             self.cancel_work();
         }
     }
