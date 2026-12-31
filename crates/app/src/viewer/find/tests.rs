@@ -210,9 +210,13 @@ fn a_place_without_text_is_filled_only_once() {
     desk.doc.run(vec![swap.clone()], false).unwrap();
     desk.doc.look_for(&None, None, false);
     desk.look("$", regex());
-    desk.run(swap);
+    desk.run(swap.clone());
     assert!(desk.text().ends_with("a;\na;\na;\na\na\n"));
     assert_eq!(desk.doc.caret.range(), end(3) + 3..end(3) + 3);
+    desk.doc.run(vec![swap], false).unwrap();
+    desk.look("a?$", regex());
+    desk.run(Command::ReplaceNext(desk.swap("!"), ROWS));
+    assert!(desk.text().ends_with("a;\na;\na;\na;!\na\n"));
 }
 
 #[test]
