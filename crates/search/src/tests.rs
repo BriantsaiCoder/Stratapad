@@ -227,6 +227,26 @@ fn groups_fill_the_new_text() {
 }
 
 #[test]
+fn groups_have_names_of_any_language() {
+    open("中-文".as_bytes(), "utf-8", |buffer| {
+        let query = query(r"(?<左>\w)-(?<r.1>\w)", REGEX);
+        let expand = |new| {
+            let new = query.template(new).unwrap();
+            query.expand(&buffer.now(), 0, 0..7, &new, &NEVER).unwrap()
+        };
+        assert_eq!(expand("${r.1}${左}${1}$2").unwrap(), "文中中文");
+        // A sign that stands for itself, and brackets that hold no name.
+        assert_eq!(expand("$${左} $左 ${} ${左").unwrap(), "${左} $左 ${} ${左");
+        let missing = |new: &str| match query.template(new).err() {
+            Some(QueryError::NoGroup(name)) => name,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(missing("a${右}"), "右");
+        assert_eq!(missing("${左}${3}"), "3");
+    });
+}
+
+#[test]
 fn a_group_with_damaged_text_replaces_nothing() {
     open(b"ok\na\xffb", "utf-8", |buffer| {
         let query = query(r"a(?-u:(.))", REGEX);

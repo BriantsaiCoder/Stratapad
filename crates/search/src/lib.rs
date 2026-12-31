@@ -231,7 +231,9 @@ impl Query {
             return Err(QueryError::LineEnding);
         }
         let groups = self.regex && text.contains('$');
+        let mut text = text.to_owned();
         if groups {
+            text = self.numbered(&text)?;
             // A group that does not exist would silently become nothing.
             let (used, mut missing) = (Used::default(), None);
             let name = |name: &str| {
@@ -253,6 +255,37 @@ impl Query {
             text: text.into(),
             groups,
         })
+    }
+
+    /// Put numbers in the place of names in brackets, because `interpolate`
+    /// takes a name that is not in ASCII for plain text.
+    fn numbered(&self, mut text: &str) -> Result<String, QueryError> {
+        let mut new = String::new();
+        while let Some(at) = text.find('$') {
+            let (before, sign) = text.split_at(at);
+            new.push_str(before);
+            let group = sign.strip_prefix("${").and_then(|s| s.split_once('}'));
+            text = match group {
+                _ if sign.starts_with("$$") => {
+                    new.push_str("$$");
+                    &sign[2..]
+                }
+                Some((name, rest)) if !name.is_empty() => {
+                    let index = match self.matcher.capture_index(name) {
+                        Some(index) => index.to_string(),
+                        None if name.bytes().all(|b| b.is_ascii_digit()) => name.into(),
+                        None => return Err(QueryError::NoGroup(name.into())),
+                    };
+                    new.extend(["${", &index, "}"]);
+                    rest
+                }
+                _ => {
+                    new.push('$');
+                    &sign[1..]
+                }
+            };
+        }
+        Ok(new + text)
     }
 
     /// Whether a match of the pattern is one for the reader. A pattern can ask
