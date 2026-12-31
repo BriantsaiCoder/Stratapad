@@ -326,7 +326,7 @@ fn the_list_is_exported_with_line_numbers() {
     // It was not there when the reader chose the name.
     let told = desk.run(export(&path, false)).notice.unwrap();
     assert!(
-        told.contains("沒有匯出") && told.contains("同名檔案"),
+        told.contains("沒有匯出") && told.contains("沒有覆蓋"),
         "{told}"
     );
     desk.doc.finder.state = State::Failed("");
@@ -737,4 +737,92 @@ fn a_part_of_a_long_line_has_no_start_and_end_of_its_own() {
     assert_eq!(found("a+"), [(0, 40)]);
     assert_eq!(found("^a+"), []);
     assert_eq!(found("a+$"), []);
+}
+
+#[test]
+fn a_document_with_a_replacement_on_its_way_is_not_left_without_asking() {
+    let mut desk = Desk::new("ab\n".repeat(100_000));
+    desk.look("ab", Options::default());
+    let all = Command::ReplaceAll(desk.swap("x"));
+    desk.doc.run(vec![all.clone()], false).unwrap();
+    // Whoever follows the file now would lose what comes in a moment.
+    assert!(desk.doc.unsaved() && !desk.doc.dirty());
+    desk.run(Command::StopSearch);
+    if !desk.doc.dirty() {
+        assert!(!desk.doc.unsaved());
+        desk.run(all);
+    }
+    assert!(desk.doc.unsaved() && desk.doc.dirty());
+}
+
+#[test]
+fn a_match_that_could_not_be_replaced_stays_selected() {
+    let mut desk = Desk::new("ab ab");
+    desk.look("ab", Options::default());
+    assert_eq!(desk.next(true).0, 0..2);
+    let one = Command::ReplaceNext(desk.swap("x"), ROWS);
+    let writer = fs::File::options()
+        .append(true)
+        .open(desk.doc.path())
+        .unwrap();
+    let told = desk.run(one.clone()).notice;
+    if desk.text() != "ab ab" {
+        // Only Windows can keep others from writing while a document is edited.
+        return;
+    }
+    assert!(told.unwrap().contains("正在寫入"));
+    assert_eq!(
+        (desk.text().as_str(), desk.doc.caret.range()),
+        ("ab ab", 0..2)
+    );
+    drop(writer);
+    desk.run(one);
+    assert_eq!(
+        (desk.text().as_str(), desk.doc.caret.range()),
+        ("x ab", 2..4)
+    );
+}
+
+#[test]
+fn a_caret_far_into_a_line_does_not_hold_up_the_text() {
+    let mut desk = Desk::new("xa".repeat(200_000));
+    desk.settle();
+    let end = desk.doc.index.as_ref().unwrap().len();
+    for text in ["x.*y|a", "(x.*y|a)?"] {
+        // The search itself takes long, so it does not get to start here.
+        desk.doc.look_for(&find(text, regex()), None, false);
+        assert!(desk.doc.select(end..end));
+        let start = Instant::now();
+        let one = Command::ReplaceNext(desk.swap("-"), ROWS);
+        desk.doc.run(vec![one], false).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(2), "{text}");
+        assert!(!desk.doc.dirty());
+    }
+}
+
+#[test]
+fn only_so_many_searches_run_at_a_time() {
+    let mut desk = Desk::new("ab ab");
+    desk.settle();
+    let mut others = Vec::new();
+    let start = Instant::now();
+    while others.len() < MAX_RUNNING {
+        // Other tests search as well.
+        assert!(start.elapsed() < Duration::from_secs(10));
+        others.extend(Running::start());
+    }
+    let list = Some(List { first: 0, rows: 5 });
+    desk.doc
+        .look_for(&find("ab", Options::default()), list, false);
+    let next = Command::FindNext {
+        forward: true,
+        rows: ROWS,
+    };
+    desk.doc.run(vec![next], false).unwrap();
+    desk.doc.advance().unwrap();
+    let finder = &desk.doc.finder;
+    let none = finder.job.is_none() && finder.seek.is_none();
+    assert!(none && finder.due.is_some());
+    drop(others);
+    assert_eq!(desk.settle().found.note, "第 1 / 2 筆");
 }

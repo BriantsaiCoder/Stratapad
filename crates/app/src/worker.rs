@@ -642,7 +642,7 @@ pub fn worker(
             ended = Some((Ended::Failed, why.into()));
         }
         saving = busy;
-        req.dirty = document.as_ref().is_some_and(Document::dirty);
+        req.dirty = document.as_ref().is_some_and(Document::unsaved);
         // This page may never be shown, but the messages have to be.
         let mut notice = Vec::from_iter(told);
         notice.extend(match &mut result {

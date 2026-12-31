@@ -530,6 +530,11 @@ impl Document {
         self.gone || self.index.as_ref().is_some_and(Buffer::dirty)
     }
 
+    /// Whether there is something to lose, now or once everything is replaced.
+    pub fn unsaved(&self) -> bool {
+        self.dirty() || self.finder.replacing()
+    }
+
     /// The text is not simply that of the file any more, or the file is locked
     /// against the program that writes it, even after everything was undone.
     pub fn detached(&self) -> bool {
@@ -669,7 +674,9 @@ impl Document {
                 Command::GoMatch(row) => self.go_match(row),
                 Command::StopSearch => self.stop_search(),
                 Command::Export { path, replace } => self.export(path, replace),
-                command => self.apply(command, follow),
+                command => {
+                    self.apply(command, follow);
+                }
             }
         }
         if let Some(buffer) = self.index.as_mut() {
@@ -679,11 +686,13 @@ impl Document {
     }
 
     /// Run a command of the caret.
-    fn apply(&mut self, command: Command, follow: bool) {
+    /// Return whether it was done.
+    fn apply(&mut self, command: Command, follow: bool) -> bool {
         if command.edits()
             && let Some(why) = self.locked(follow)
         {
-            return self.tell(&refusal(why));
+            self.tell(&refusal(why));
+            return false;
         }
         if !matches!(command, Command::Copy(_) | Command::Reveal) {
             self.finder.stay();
@@ -692,7 +701,7 @@ impl Document {
             if let Command::Point { line, column, .. } | Command::Word { line, column } = command {
                 self.home = (line, column);
             }
-            return;
+            return false;
         };
         if command.edits() && !buffer.dirty() {
             self.places = (self.caret.at, buffer.marks.clone());
@@ -704,6 +713,7 @@ impl Document {
         if let Some(change) = self.caret.change.take() {
             self.finder.edited(&change);
         }
+        let done = result.is_ok();
         match result {
             Ok(note) => note.into_iter().for_each(|note| self.tell(note)),
             Err(e) => {
@@ -711,6 +721,7 @@ impl Document {
                 self.tell(platform::edit_error(&e));
             }
         }
+        done
     }
 
     fn marks_mut(&mut self) -> &mut BTreeSet<u64> {

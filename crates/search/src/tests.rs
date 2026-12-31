@@ -343,8 +343,10 @@ fn no_match_without_text_follows_another_at_its_end() {
             let new = query.template("x").unwrap();
             let found = all(&search(&query, buffer));
             for (line, at) in [(0, 1), (2, 5), (6, 6), (7, 8)] {
-                let done = query.expand(&buffer.now(), line, at..at, &new).unwrap();
-                assert_eq!(done.is_some(), found.contains(&(at..at)), "{at}");
+                let now = buffer.now();
+                assert!(query.expand(&now, line, at..at, &new).unwrap().is_some());
+                let there = query.empty_at(&now, line, at).unwrap();
+                assert_eq!(there, found.contains(&(at..at)), "{at}");
             }
         });
     }

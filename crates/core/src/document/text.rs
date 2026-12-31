@@ -574,6 +574,7 @@ impl Snapshot {
     ) -> io::Result<u64> {
         let folder = path.parent().filter(|p| !p.as_os_str().is_empty());
         let old = replace.then_some(path);
+        let known = old.map(Stamp::of).transpose()?;
         let mut file = draft(folder.unwrap_or(Path::new(".")), old)?;
         let mut out = io::BufWriter::new(&mut file);
         let mut count = 0;
@@ -603,7 +604,11 @@ impl Snapshot {
         if cancel.load(Ordering::Relaxed) {
             return Err(cancelled());
         }
-        if replace {
+        if known.is_some() {
+            // Somebody else's text is not what the reader agreed to replace.
+            if Stamp::of(path).ok() != known {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
             file.persist(path)?;
         } else {
             file.persist_noclobber(path)?;

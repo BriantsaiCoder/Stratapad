@@ -219,6 +219,14 @@ fn an_export_can_be_stopped_until_the_end_and_holds_only_text() {
         assert_eq!(std::fs::read(&out).unwrap(), b"old");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
         let never = AtomicBool::new(false);
+        // Nobody agreed to replace what somebody else has just written.
+        let last = [0]
+            .into_iter()
+            .inspect(|_| std::fs::write(&out, "newer").unwrap());
+        let failed = snapshot.export(&out, true, "\n", last, &never).err();
+        let kind = failed.map(|e| e.kind());
+        assert_eq!(kind, Some(std::io::ErrorKind::AlreadyExists));
+        assert_eq!(std::fs::read(&out).unwrap(), b"newer");
         snapshot.export(&out, true, "\n", [0], &never).unwrap();
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "1\tab\u{fffd}c\n");
     });

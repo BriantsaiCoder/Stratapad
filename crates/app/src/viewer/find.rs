@@ -1,6 +1,6 @@
 //! Search in one document, the list of what it found, and replacements.
 use super::*;
-use std::sync::Mutex;
+use std::sync::{Mutex, atomic::AtomicUsize};
 use stratapad_core::{Change, Replacement};
 use stratapad_search::{
     Hit, KEPT, MOST, Matches, Options, Query, QueryError, ReplaceError, Template,
@@ -104,6 +104,29 @@ struct Task {
     cancel: Arc<AtomicBool>,
     progress: Arc<AtomicU64>,
     size: u64,
+}
+
+/// How often to look after what runs in the background.
+const SOON: Duration = Duration::from_millis(50);
+
+/// A thread that searches. One that is given up can still be busy with a single
+/// match for minutes, so there are only so many of them at a time.
+struct Running;
+static RUNNING: AtomicUsize = AtomicUsize::new(0);
+const MAX_RUNNING: usize = 8;
+
+impl Running {
+    fn start() -> Option<Self> {
+        let more = |n| (n < MAX_RUNNING).then_some(n + 1);
+        let started = RUNNING.try_update(Ordering::Relaxed, Ordering::Relaxed, more);
+        started.ok().map(|_| Self)
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        RUNNING.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 #[derive(Default)]
@@ -270,13 +293,13 @@ impl Finder {
 
     /// Something is running that can be stopped.
     fn busy(&self) -> bool {
-        self.job.is_some() || self.seek.is_some() || self.task.is_some()
+        self.job.is_some() || self.seek.is_some() || self.task.is_some() || self.going.is_some()
     }
 
     /// How soon there can be something new, if at all.
     pub(super) fn interval(&self, ready: bool) -> Option<Duration> {
         if self.busy() {
-            return Some(Duration::from_millis(50));
+            return Some(SOON);
         }
         let due = self.due.filter(|_| ready && !self.follow)?;
         Some(due.saturating_duration_since(Instant::now()))
@@ -288,6 +311,10 @@ impl Finder {
             return;
         };
         self.stop();
+        let Some(running) = Running::start() else {
+            self.due = Some(Instant::now() + SOON);
+            return;
+        };
         let next = (self.state != State::New).then(Arc::default);
         let hits: Arc<Mutex<Matches>> = next.clone().unwrap_or_default();
         if next.is_none() {
@@ -302,7 +329,7 @@ impl Finder {
             move || {
                 let tick = |at| done.store(at, Ordering::Relaxed);
                 let result = query.search(&text, &cancel, &hits, tick);
-                drop(text);
+                drop((text, running));
                 let _ = wake.try_send(());
                 result
             }
@@ -347,7 +374,10 @@ impl Finder {
             let known = whole || hits.after(at).is_some();
             hits.before(at).filter(|_| known)
         };
-        if let Some(hit) = found.filter(|hit| !self.stale || self.holds(buffer, hit)) {
+        // Typing can have made a nearer one, but not what came in place of one.
+        let replaced = forward && self.filled(from);
+        let known = |hit: &Hit| !self.stale || replaced && self.holds(buffer, hit);
+        if let Some(hit) = found.filter(known) {
             return Some(Some((hit, false)));
         }
         if !self.stale
@@ -364,6 +394,7 @@ impl Finder {
             return None;
         }
         let query = self.query.clone()?;
+        let running = Running::start()?;
         // Everything at `from` is already passed if the search starts behind it.
         let filled = forward && at == from.start && self.filled(from);
         let (text, wake) = (buffer.now(), wake.clone());
@@ -380,7 +411,7 @@ impl Finder {
                         Ok(hit.map(|hit| (hit, true)))
                     }
                 });
-                drop(text);
+                drop((text, running));
                 let _ = wake.try_send(());
                 result
             }
@@ -398,9 +429,14 @@ impl Finder {
         let (Ok(line), Ok(new)) = (line, query.template("")) else {
             return false;
         };
-        let found = query.expand(&buffer.now(), line, span(hit), &new);
-        // Only the search of the whole text knows more about a very long line.
-        matches!(found, Ok(Some(_)) | Err(ReplaceError::LongLine(_)))
+        let (text, range) = (buffer.now(), span(hit));
+        match query.expand(&text, line, range.clone(), &new) {
+            Ok(Some(_)) if range.is_empty() => {
+                query.empty_at(&text, line, range.start).unwrap_or(false)
+            }
+            // Only the search of the whole text knows more about a very long line.
+            found => matches!(found, Ok(Some(_)) | Err(ReplaceError::LongLine(_))),
+        }
     }
 
     /// The caret is still behind the text that was put in for this search.
@@ -705,7 +741,9 @@ impl Document {
         };
         match self.replacement(&query, &new) {
             Ok(Some(new)) => {
-                self.apply(Command::Insert(new), follow);
+                if !self.apply(Command::Insert(new), follow) {
+                    return;
+                }
                 self.index.iter_mut().for_each(Buffer::seal);
                 self.finder.filled = Some((self.caret.range().end, self.finder.find.clone()));
             }
@@ -723,9 +761,14 @@ impl Document {
             return Ok(None);
         };
         let line = buffer.offset(buffer.line(range.start)?)?;
-        match query.expand(&buffer.now(), line, range, new) {
+        let (text, at) = (buffer.now(), range.start);
+        let empty = range.is_empty();
+        match query.expand(&text, line, range, new) {
             // It does not have to be one.
             Err(ReplaceError::LongLine(_)) if !self.on_match() => Ok(None),
+            Ok(Some(new)) if empty && !self.on_match() => {
+                Ok(query.empty_at(&text, line, at)?.then_some(new))
+            }
             result => result,
         }
     }
@@ -856,7 +899,7 @@ impl Document {
                         platform::read_error(&e)
                     }
                     io::ErrorKind::AlreadyExists => {
-                        "其他程式剛剛建立了同名檔案，沒有覆蓋它。請選擇其他檔名。"
+                        "其他程式剛剛建立或變更了這個檔案，沒有覆蓋它。請選擇其他檔名。"
                     }
                     _ => platform::save_error(&e),
                 });

@@ -35,6 +35,9 @@ const MEMORY: usize = 10 << 20;
 /// and many times as much memory.
 const LONGEST: usize = MEMORY / 32;
 /// The library reports this in the same way as a mistake.
+/// How far into its line a match without text is looked for while the reader
+/// waits. An unfavorable pattern takes the square of it.
+const FAR: u64 = 32 << 10;
 const TOO_LARGE: &str = "compiled regex exceeds size limit";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -350,9 +353,13 @@ impl Query {
         found
     }
 
-    /// Whether there is a match without text at a place. There is none where
-    /// the one before ends.
-    fn empty_at(&self, document: &Snapshot, line: u64, at: u64) -> io::Result<bool> {
+    /// Whether a match without text can be at a place, which there is none
+    /// where the one before ends. That takes the matches from the start of the
+    /// line, so the answer is no if that is `FAR`.
+    pub fn empty_at(&self, document: &Snapshot, line: u64, at: u64) -> io::Result<bool> {
+        if at - line > FAR {
+            return Ok(false);
+        }
         let (mut found, mut walk) = (false, self.walk(&NEVER));
         document.read_at((line, line), &NEVER, self.open, |chunk| {
             let mut over = false;
@@ -372,7 +379,7 @@ impl Query {
     }
 
     /// The text for the match at a range, or None if there is no such match.
-    /// `line` is the start of its line.
+    /// `line` is the start of its line. For one without text see `empty_at`.
     pub fn expand(
         &self,
         document: &Snapshot,
@@ -380,9 +387,6 @@ impl Query {
         range: Range<u64>,
         new: &Template,
     ) -> Result<Option<String>, ReplaceError> {
-        if range.is_empty() && !self.empty_at(document, line, range.start)? {
-            return Ok(None);
-        }
         let mut result = Ok(None);
         document.read_at((line, range.start), &NEVER, self.open, |chunk| {
             let end = chunk.range.end;
@@ -418,6 +422,8 @@ impl Query {
         spare: &mut Spare,
         out: &mut String,
     ) -> Result<(), ReplaceError> {
+        let left = MOST.checked_sub(out.len() + new.text.len());
+        let left = left.ok_or(ReplaceError::TooLong)?;
         if !new.groups {
             out.push_str(&new.text);
             return Ok(());
@@ -432,7 +438,7 @@ impl Query {
         spare.text.clear();
         let room = Room {
             groups,
-            left: Cell::new(MOST.checked_sub(out.len())),
+            left: Cell::new(Some(left)),
         };
         room.interpolate(name, chunk.text, new.text.as_bytes(), &mut spare.text);
         if room.left.get().is_none() {
@@ -541,8 +547,6 @@ impl Query {
                     failed = Some(e);
                 } else if spots.len() == KEPT {
                     failed = Some(ReplaceError::TooMany);
-                } else if text.len() > MOST {
-                    failed = Some(ReplaceError::TooLong);
                 }
                 spots.push(Spot {
                     start: chunk.offset(m.start),
