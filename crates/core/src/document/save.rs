@@ -5,7 +5,13 @@ use super::{
     *,
 };
 use crate::file_source::{draft, examine, replace, settle};
-use std::{fs, io::Write, path::PathBuf, sync::atomic::AtomicU64, time::SystemTime};
+use std::{
+    fs,
+    io::{Seek, Write},
+    path::PathBuf,
+    sync::atomic::AtomicU64,
+    time::SystemTime,
+};
 
 /// How the document is written. Unchanged parts keep their bytes as long as
 /// the encoding stays the one they were read with.
@@ -114,6 +120,114 @@ fn retire(backup: &Path, expected: Option<&Stamp>) -> bool {
     !foreign
 }
 
+/// Let `write` fill a new file, and give it the name `path`. It has about
+/// `room` bytes.
+pub(super) fn put(
+    path: &Path,
+    expected: &Expected,
+    cancel: &AtomicBool,
+    room: u64,
+    write: impl FnOnce(&mut io::BufWriter<&mut fs::File>) -> Result<(), SaveError>,
+) -> Result<Saved, SaveError> {
+    let known = match expected {
+        Expected::Same(stamp) => Some(stamp),
+        Expected::Free | Expected::Any => None,
+    };
+    // Replace the file that a link names, not the link.
+    let path = match path.canonicalize() {
+        Ok(path) => path,
+        // Where it leads is not what the reader agreed to replace.
+        Err(e) if e.kind() == io::ErrorKind::NotFound && path.is_symlink() => {
+            return Err(SaveError::Unlinked);
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound && known.is_none() => {
+            // Only the full form of a folder may be long on Windows.
+            let path = std::path::absolute(path)?;
+            match (path.parent().map(Path::canonicalize), path.file_name()) {
+                (Some(Ok(parent)), Some(name)) => parent.join(name),
+                _ => path,
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(SaveError::Changed),
+        // Some virtual disks cannot tell the final name of a file.
+        Err(_) if path.symlink_metadata().is_ok_and(|m| !m.is_symlink()) => {
+            std::path::absolute(path)?
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let check = || match (known, Stamp::of(&path)) {
+        (Some(stamp), Ok(found)) if *stamp != found => Err(SaveError::Changed),
+        (Some(_), Err(e)) if e.kind() == io::ErrorKind::NotFound => Err(SaveError::Changed),
+        (Some(_), Err(e)) => Err(e.into()),
+        _ => Ok(()),
+    };
+    check()?;
+    let parent = path.parent().unwrap_or(Path::new(""));
+    let old = path.try_exists()?.then_some(path.as_path());
+    if old.is_some() && *expected == Expected::Free {
+        return Err(SaveError::Changed);
+    }
+    let mut file = draft(parent, old)?;
+    // Find out about a full disk before writing.
+    file.as_file().set_len(room)?;
+    let mut out = io::BufWriter::with_capacity(SAMPLE, file.as_file_mut());
+    write(&mut out)?;
+    let size = out.stream_position()?;
+    drop(out);
+    file.as_file().set_len(size)?;
+    file.as_file().sync_all()?;
+    check()?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(cancelled().into());
+    }
+    // Look at once, so that nobody else's version is taken for this one.
+    // The file is saved, even if a lost connection hides it now.
+    let id = Stamp::of(file.path())?.id;
+    let look = || {
+        let own = |found: &Stamp| found.bytes == size && found.id == id;
+        let found = Stamp::of(&path).ok().filter(own);
+        found.unwrap_or(Stamp {
+            bytes: size,
+            modified: None,
+            id: None,
+        })
+    };
+    let (mut left, mut foreign) = (None, false);
+    let stamp;
+    if let Some(old) = old {
+        settle(file.as_file(), old)?;
+        // Keeping it first turns the scratch file into an ordinary one.
+        let new = file.into_temp_path().keep().map_err(|e| e.error)?;
+        let new = tempfile::TempPath::try_from_path(new)?;
+        let mut backup = PathBuf::from(&*new).into_os_string();
+        backup.push(".old");
+        let backup = PathBuf::from(backup);
+        let done = replace(&path, &new, &backup);
+        stamp = look();
+        if done.is_ok() {
+            foreign = !retire(&backup, known);
+        }
+        left = backup.try_exists().unwrap_or(false).then_some(backup);
+        match (done, left.clone()) {
+            (Err(source), Some(kept)) => return Err(SaveError::Moved { kept, source }),
+            (done, _) => done?,
+        }
+    } else {
+        file.persist_noclobber(&path)
+            .map_err(|e| match e.error.kind() {
+                // The name was free a moment ago.
+                io::ErrorKind::AlreadyExists => SaveError::Changed,
+                _ => e.error.into(),
+            })?;
+        stamp = look();
+    }
+    Ok(Saved {
+        stamp,
+        left,
+        foreign,
+    })
+}
+
 impl Snapshot {
     /// The unchanged content of a whole file.
     pub fn of(source: &Arc<FileSource>) -> Self {
@@ -155,112 +269,18 @@ impl Snapshot {
         cancel: &AtomicBool,
         progress: &AtomicU64,
     ) -> Result<Saved, SaveError> {
-        let known = match expected {
-            Expected::Same(stamp) => Some(stamp),
-            Expected::Free | Expected::Any => None,
-        };
-        // Replace the file that a link names, not the link.
-        let path = match path.canonicalize() {
-            Ok(path) => path,
-            // Where it leads is not what the reader agreed to replace.
-            Err(e) if e.kind() == io::ErrorKind::NotFound && path.is_symlink() => {
-                return Err(SaveError::Unlinked);
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound && known.is_none() => {
-                // Only the full form of a folder may be long on Windows.
-                let path = std::path::absolute(path)?;
-                match (path.parent().map(Path::canonicalize), path.file_name()) {
-                    (Some(Ok(parent)), Some(name)) => parent.join(name),
-                    _ => path,
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(SaveError::Changed),
-            // Some virtual disks cannot tell the final name of a file.
-            Err(_) if path.symlink_metadata().is_ok_and(|m| !m.is_symlink()) => {
-                std::path::absolute(path)?
-            }
-            Err(e) => return Err(e.into()),
-        };
-        let check = || match (known, Stamp::of(&path)) {
-            (Some(stamp), Ok(found)) if *stamp != found => Err(SaveError::Changed),
-            (Some(_), Err(e)) if e.kind() == io::ErrorKind::NotFound => Err(SaveError::Changed),
-            (Some(_), Err(e)) => Err(e.into()),
-            _ => Ok(()),
-        };
-        check()?;
-        let parent = path.parent().unwrap_or(Path::new(""));
-        let old = path.try_exists()?.then_some(path.as_path());
-        if old.is_some() && *expected == Expected::Free {
-            return Err(SaveError::Changed);
-        }
-        let mut file = draft(parent, old)?;
-        // Find out about a full disk before writing.
-        file.as_file().set_len(self.bytes())?;
-        let mut out = io::BufWriter::with_capacity(SAMPLE, file.as_file_mut());
-        let size = self.write(&mut out, cancel, progress)?;
-        out.flush()?;
-        drop(out);
-        file.as_file().set_len(size)?;
-        file.as_file().sync_all()?;
-        check()?;
-        if cancel.load(Ordering::Relaxed) {
-            return Err(cancelled().into());
-        }
-        // Look at once, so that nobody else's version is taken for this one.
-        // The file is saved, even if a lost connection hides it now.
-        let id = Stamp::of(file.path())?.id;
-        let look = || {
-            let own = |found: &Stamp| found.bytes == size && found.id == id;
-            let found = Stamp::of(&path).ok().filter(own);
-            found.unwrap_or(Stamp {
-                bytes: size,
-                modified: None,
-                id: None,
-            })
-        };
-        let (mut left, mut foreign) = (None, false);
-        let stamp;
-        if let Some(old) = old {
-            settle(file.as_file(), old)?;
-            // Keeping it first turns the scratch file into an ordinary one.
-            let new = file.into_temp_path().keep().map_err(|e| e.error)?;
-            let new = tempfile::TempPath::try_from_path(new)?;
-            let mut backup = PathBuf::from(&*new).into_os_string();
-            backup.push(".old");
-            let backup = PathBuf::from(backup);
-            let done = replace(&path, &new, &backup);
-            stamp = look();
-            if done.is_ok() {
-                foreign = !retire(&backup, known);
-            }
-            left = backup.try_exists().unwrap_or(false).then_some(backup);
-            match (done, left.clone()) {
-                (Err(source), Some(kept)) => return Err(SaveError::Moved { kept, source }),
-                (done, _) => done?,
-            }
-        } else {
-            file.persist_noclobber(&path)
-                .map_err(|e| match e.error.kind() {
-                    // The name was free a moment ago.
-                    io::ErrorKind::AlreadyExists => SaveError::Changed,
-                    _ => e.error.into(),
-                })?;
-            stamp = look();
-        }
-        Ok(Saved {
-            stamp,
-            left,
-            foreign,
+        put(path, expected, cancel, self.bytes(), |out| {
+            self.write(out, cancel, progress)
         })
     }
 
-    /// Write everything and return the number of bytes.
+    /// Write everything.
     fn write(
         &self,
         out: &mut impl Write,
         cancel: &AtomicBool,
         progress: &AtomicU64,
-    ) -> Result<u64, SaveError> {
+    ) -> Result<(), SaveError> {
         let to = self.format.encoding;
         let mut size = 0;
         let mut put = |data: &[u8]| -> io::Result<()> {
@@ -344,7 +364,7 @@ impl Snapshot {
         if let Some(mut open) = seam {
             open.end(to)?;
         }
-        Ok(size)
+        Ok(())
     }
 
     /// The bytes of a character that the end of an unchanged piece cuts off.

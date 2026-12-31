@@ -577,15 +577,18 @@ impl Query {
                 } else if count == KEPT {
                     failed = Some(ReplaceError::TooMany);
                 }
-                let spot = Spot {
-                    start: chunk.offset(m.start),
-                    len: length(chunk, &m),
-                    text: (text.len() - before) as u32,
-                };
                 count += 1;
-                // Nothing in the place of nothing is no change.
-                if spot.len > 0 || spot.text > 0 {
-                    spots.push(spot);
+                let (old, new) = (&chunk.text[m.clone()], &text.as_bytes()[before..]);
+                // A sign can stand for damaged bytes, so it is never the same.
+                let sign = || chunk.decoded() && old.windows(3).any(|s| s == "\u{fffd}".as_bytes());
+                if old == new && !sign() {
+                    text.truncate(before);
+                } else {
+                    spots.push(Spot {
+                        start: chunk.offset(m.start),
+                        len: length(chunk, &m),
+                        text: new.len() as u32,
+                    });
                 }
                 failed.is_none()
             });

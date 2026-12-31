@@ -1420,7 +1420,14 @@ impl Shell {
                 {
                     // The version that the reader has just agreed to replace.
                     let old = Stamp::of(&path).ok();
-                    self.submit(Action::Do(Command::Export { path, old }));
+                    let state = self.state.borrow();
+                    let open = state
+                        .tabs
+                        .iter()
+                        .filter_map(|tab| tab.request().path.clone());
+                    let open = open.collect();
+                    drop(state);
+                    self.submit(Action::Do(Command::Export { path, old, open }));
                 } else {
                     self.tell("文件已經更換，沒有匯出。請再試一次。");
                 }

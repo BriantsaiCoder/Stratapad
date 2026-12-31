@@ -213,17 +213,30 @@ fn wanted_lines_come_whole_and_with_their_number() {
         let stop = AtomicBool::new(true);
         assert!(
             snapshot
-                .export(&out, Some(&Stamp::of(&out).unwrap()), "\n", spots, &stop)
+                .export(
+                    &out,
+                    &Expected::Same(Stamp::of(&out).unwrap()),
+                    "\n",
+                    spots,
+                    &stop
+                )
                 .is_err()
         );
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "before");
-        let kept = snapshot.export(&out, None, "\n", spots, &never);
-        assert_eq!(kept.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        let kept = snapshot.export(&out, &Expected::Free, "\n", spots, &never);
+        assert!(matches!(kept, Err(SaveError::Changed)));
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "before");
         assert_eq!(
             snapshot
-                .export(&out, Some(&Stamp::of(&out).unwrap()), "\r\n", spots, &never)
-                .unwrap(),
+                .export(
+                    &out,
+                    &Expected::Same(Stamp::of(&out).unwrap()),
+                    "\r\n",
+                    spots,
+                    &never
+                )
+                .unwrap()
+                .0,
             3
         );
         let expected = format!("2\ttwo\r\n4\t{long}\r\n6\tlast\r\n");
@@ -245,7 +258,13 @@ fn an_export_can_be_stopped_until_the_end_and_holds_only_text() {
             .inspect(|_| stop.store(true, Ordering::Relaxed));
         assert!(
             snapshot
-                .export(&out, Some(&Stamp::of(&out).unwrap()), "\n", last, &stop)
+                .export(
+                    &out,
+                    &Expected::Same(Stamp::of(&out).unwrap()),
+                    "\n",
+                    last,
+                    &stop
+                )
                 .is_err()
         );
         assert_eq!(std::fs::read(&out).unwrap(), b"old");
@@ -256,51 +275,38 @@ fn an_export_can_be_stopped_until_the_end_and_holds_only_text() {
             .into_iter()
             .inspect(|_| std::fs::write(&out, "newer").unwrap());
         let failed = snapshot
-            .export(&out, Some(&Stamp::of(&out).unwrap()), "\n", last, &never)
+            .export(
+                &out,
+                &Expected::Same(Stamp::of(&out).unwrap()),
+                "\n",
+                last,
+                &never,
+            )
             .err();
-        let kind = failed.map(|e| e.kind());
-        assert_eq!(kind, Some(std::io::ErrorKind::AlreadyExists));
+        assert!(matches!(failed, Some(SaveError::Changed)));
         assert_eq!(std::fs::read(&out).unwrap(), b"newer");
         // Nor what came before the export began.
         let agreed = Stamp::of(&out).unwrap();
         std::fs::write(&out, "newest").unwrap();
-        let failed = snapshot.export(&out, Some(&agreed), "\n", [0], &never);
+        let failed = snapshot.export(&out, &Expected::Same(agreed), "\n", [0], &never);
         assert!(failed.is_err());
         assert_eq!(std::fs::read(&out).unwrap(), b"newest");
         snapshot
-            .export(&out, Some(&Stamp::of(&out).unwrap()), "\n", [0], &never)
+            .export(
+                &out,
+                &Expected::Same(Stamp::of(&out).unwrap()),
+                "\n",
+                [0],
+                &never,
+            )
             .unwrap();
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "1\tab\u{fffd}c\n");
     });
 }
 
-#[test]
-fn what_somebody_wrote_at_the_last_moment_gets_its_name_back() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("out.txt");
-    std::fs::write(&path, "old").unwrap();
-    let old = Stamp::of(&path).unwrap();
-    let scratch = || {
-        let mut file = draft(dir.path(), Some(&path)).unwrap();
-        std::io::Write::write_all(&mut file, b"new").unwrap();
-        file
-    };
-    // As if it was written between the look and the change.
-    let late = scratch();
-    std::fs::write(&path, "newer").unwrap();
-    let failed = take_place(late, &path, &old).unwrap_err();
-    assert_eq!(failed.kind(), std::io::ErrorKind::AlreadyExists);
-    assert_eq!(std::fs::read(&path).unwrap(), b"newer");
-    let now = Stamp::of(&path).unwrap();
-    take_place(scratch(), &path, &now).unwrap();
-    assert_eq!(std::fs::read(&path).unwrap(), b"new");
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
-}
-
-/// On Windows `a_private_file_stays_private` looks at the access list.
 #[cfg(unix)]
 #[test]
-fn an_export_has_the_rights_of_the_old_file_and_follows_no_link() {
+fn an_export_leaves_rights_and_links_as_they_are() {
     use std::os::unix::fs::{PermissionsExt, symlink};
     sample(b"one\n", |path| {
         let snapshot = open(path, "utf-8").now();
@@ -313,17 +319,57 @@ fn an_export_has_the_rights_of_the_old_file_and_follows_no_link() {
             let rights = std::fs::Permissions::from_mode(mode);
             std::fs::set_permissions(&out, rights).unwrap();
             snapshot
-                .export(&out, Some(&Stamp::of(&out).unwrap()), "\n", [0], &never)
+                .export(
+                    &out,
+                    &Expected::Same(Stamp::of(&out).unwrap()),
+                    "\n",
+                    [0],
+                    &never,
+                )
                 .unwrap();
             assert_eq!(std::fs::read(&out).unwrap(), b"1\tone\n");
             assert_eq!(out.metadata().unwrap().permissions().mode() & 0o777, mode);
         }
-        std::fs::write(&out, "old").unwrap();
+        // Nobody else reads what the owner closed off while it was written.
+        let mode = |mode| std::fs::set_permissions(&out, PermissionsExt::from_mode(mode)).unwrap();
+        mode(0o644);
+        let old = Stamp::of(&out).unwrap();
+        let last = [0].into_iter().inspect(|_| mode(0o600));
         snapshot
-            .export(&link, Some(&Stamp::of(&link).unwrap()), "\n", [0], &never)
+            .export(&out, &Expected::Same(old), "\n", last, &never)
             .unwrap();
+        assert_eq!(out.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        // A link still leads to the same file, which has the new content.
+        std::fs::write(&out, "old").unwrap();
+        let old = Expected::Same(Stamp::of(&link).unwrap());
+        snapshot.export(&link, &old, "\n", [0], &never).unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read(&out).unwrap(), b"1\tone\n");
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn a_protected_file_is_not_exported_over() {
+    sample(b"one\n", |path| {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.txt");
+        std::fs::write(&out, "old").unwrap();
+        let protect = |on| {
+            let mut rights = out.metadata().unwrap().permissions();
+            rights.set_readonly(on);
+            std::fs::set_permissions(&out, rights).unwrap();
+        };
+        protect(true);
+        let old = Expected::Same(Stamp::of(&out).unwrap());
+        let never = AtomicBool::new(false);
+        let failed = open(path, "utf-8")
+            .now()
+            .export(&out, &old, "\n", [0], &never);
+        assert!(matches!(failed, Err(SaveError::Io(_))), "{failed:?}");
         assert_eq!(std::fs::read(&out).unwrap(), b"old");
-        assert_eq!(std::fs::read(&link).unwrap(), b"1\tone\n");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        protect(false);
     });
 }
 

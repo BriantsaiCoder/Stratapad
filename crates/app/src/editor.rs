@@ -85,6 +85,8 @@ pub enum Command {
     Export {
         path: PathBuf,
         old: Option<Stamp>,
+        /// The files in the tabs. Another path can lead to one of them.
+        open: Vec<PathBuf>,
     },
 }
 

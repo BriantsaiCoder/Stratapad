@@ -472,7 +472,7 @@ mod tests {
         other
             .export(
                 &path,
-                Some(&crate::Stamp::of(&path).unwrap()),
+                &Expected::Same(crate::Stamp::of(&path).unwrap()),
                 "\n",
                 [0],
                 &cancel,

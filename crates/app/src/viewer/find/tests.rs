@@ -31,7 +31,8 @@ impl Desk {
         let path = dir.path().join("a.txt");
         fs::write(&path, text).unwrap();
         let (tx, _rx) = std::sync::mpsc::sync_channel(1);
-        let doc = Document::open(&path, None, tx).unwrap();
+        let mut doc = Document::open(&path, None, tx).unwrap();
+        doc.finder.room = Room(Box::leak(Box::default()));
         Self { doc, dir }
     }
 
@@ -279,7 +280,7 @@ fn everything_is_replaced_and_restored_in_one_step() {
     assert!(told.unwrap().contains("不能包含換行"));
     desk.look("nothing", Options::default());
     let told = desk.run(Command::ReplaceAll(desk.swap("x"))).notice;
-    assert!(told.unwrap().contains("沒有可以取代"));
+    assert!(told.unwrap().contains("沒有需要取代"));
 }
 
 #[test]
@@ -307,9 +308,11 @@ fn a_match_beside_the_page_leaves_no_mark() {
 fn the_list_is_exported_with_line_numbers() {
     let mut desk = Desk::new("ab ab\nc\n中ab");
     let path = desk.dir.path().join("out.txt");
+    let file = desk.doc.path().to_owned();
     let export = |path: &Path, replace: bool| Command::Export {
         path: path.into(),
         old: replace.then(|| Stamp::of(path).unwrap()),
+        open: vec![file.clone()],
     };
     assert!(
         desk.run(export(&path, false))
@@ -332,6 +335,16 @@ fn the_list_is_exported_with_line_numbers() {
     desk.doc.finder.state = State::Failed("");
     let told = desk.run(export(&path, true)).notice.unwrap();
     assert!(told.contains("搜尋沒有完成"), "{told}");
+    // Another name for the file in the tab is no way around that.
+    let alias = desk.dir.path().join("alias.txt");
+    fs::hard_link(&file, &alias).unwrap();
+    let told = desk.run(export(&alias, true)).notice.unwrap();
+    assert!(told.contains("開啟在分頁中"), "{told}");
+    // Where the former file went is told even after a stop.
+    let (kept, source) = ("kept.old".into(), io::ErrorKind::AlreadyExists.into());
+    let moved = SaveError::Moved { kept, source };
+    desk.doc.exported(Err(moved), &path, "", true);
+    assert!(desk.doc.take_notice().unwrap().contains("kept.old"));
     let nowhere = desk.dir.path().join("gone/out.txt");
     let told = desk.run(export(&nowhere, false)).notice.unwrap();
     assert!(told.contains("沒有匯出") && told.contains("找不到存放位置"));
@@ -455,6 +468,7 @@ fn a_file_that_changed_ends_what_reads_it() {
             vec![Command::Export {
                 path: path.clone(),
                 old: None,
+                open: Vec::new(),
             }],
             false,
         )
@@ -698,7 +712,11 @@ fn a_match_that_an_edit_ended_is_not_gone_to() {
     assert_eq!(desk.doc.caret.range(), 13..16);
     // Whoever exports what is left from before gets to know it.
     let path = desk.dir.path().join("out.txt");
-    let export = Command::Export { path, old: None };
+    let export = Command::Export {
+        path,
+        old: None,
+        open: Vec::new(),
+    };
     let edit = Command::Insert("x".into());
     desk.doc
         .run(vec![edit, Command::StopSearch], false)
@@ -802,13 +820,9 @@ fn a_caret_far_into_a_line_does_not_hold_up_the_text() {
 fn only_so_many_searches_run_at_a_time() {
     let mut desk = Desk::new("ab ab");
     desk.settle();
-    let mut others = Vec::new();
-    let start = Instant::now();
-    while others.len() < MAX_RUNNING {
-        // Other tests search as well.
-        assert!(start.elapsed() < Duration::from_secs(10));
-        others.extend(Running::start());
-    }
+    let room = desk.doc.finder.room;
+    let others: Vec<_> = std::iter::from_fn(|| room.start()).collect();
+    assert_eq!(others.len(), MAX_RUNNING);
     let list = Some(List { first: 0, rows: 5 });
     desk.doc
         .look_for(&find("ab", Options::default()), list, false);
@@ -883,11 +897,29 @@ fn a_match_that_a_replacement_made_is_not_passed() {
 }
 
 #[test]
+fn a_match_that_was_just_typed_is_not_passed() {
+    let mut desk = Desk::new("ab -- ab");
+    desk.look("ab", Options::default());
+    assert!(desk.doc.select(3..3));
+    let first = |doc: &mut Document| doc.select(0..2);
+    desk.doc
+        .run(vec![Command::Insert("ab".into())], false)
+        .unwrap();
+    assert!(first(&mut desk.doc));
+    let one = Command::ReplaceNext(desk.swap("x"), ROWS);
+    desk.run(one);
+    assert_eq!(
+        (desk.text().as_str(), desk.doc.caret.range()),
+        ("x ab-- ab", 2..4)
+    );
+}
+
+#[test]
 fn a_tab_behind_another_keeps_no_matches() {
     let mut desk = Desk::new("ab ab");
     desk.look("ab", Options::default());
     assert_eq!(desk.doc.finder.hits.lock().unwrap().total(), 2);
-    desk.doc.put_away();
+    desk.doc.look_for(&None, None, false);
     assert_eq!(desk.doc.finder.hits.lock().unwrap().total(), 0);
     assert!(desk.doc.finder.query.is_none() && !desk.doc.finder.busy());
 }
@@ -913,11 +945,16 @@ fn nothing_in_the_place_of_nothing_is_no_change() {
     let told = desk.run(Command::ReplaceAll(desk.swap(""))).notice;
     assert!(told.unwrap().contains("內容沒有變更"));
     assert!(!desk.doc.dirty());
+    // Neither is the same text again.
+    desk.look("[a-c]+", regex());
+    let told = desk.run(Command::ReplaceAll(desk.swap("$0"))).notice;
+    assert!(told.unwrap().contains("內容沒有變更"));
+    assert!(!desk.doc.dirty());
 }
 
 #[test]
 fn a_page_does_not_wait_for_all_marks_if_they_take_long() {
-    let mut desk = Desk::new(format!("{}\n", "xa".repeat(12_000)).repeat(40));
+    let mut desk = Desk::new(format!("{}\n", "xa".repeat(30_000)).repeat(4));
     desk.settle();
     desk.doc.look_for(&find("x.*y|a", regex()), None, false);
     let marked = |look: &Look| !look.found.is_empty();

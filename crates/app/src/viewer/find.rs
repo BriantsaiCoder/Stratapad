@@ -96,7 +96,7 @@ struct Seek {
 enum Work {
     Replace(JoinHandle<Result<(Replacement, usize), ReplaceError>>),
     /// Along with what the reader should know about the result.
-    Export(JoinHandle<io::Result<u64>>, PathBuf, String),
+    Export(JoinHandle<Result<(u64, Saved), SaveError>>, PathBuf, String),
 }
 
 struct Task {
@@ -113,28 +113,42 @@ const SOON: Duration = Duration::from_millis(50);
 
 /// A thread that searches. One that is given up can still be busy with a single
 /// match for minutes, so there are only so many of them at a time.
-struct Running;
-static RUNNING: AtomicUsize = AtomicUsize::new(0);
+struct Running(Room);
 const MAX_RUNNING: usize = 8;
 
-impl Running {
-    fn start() -> Option<Self> {
+/// Counts the threads. All tabs share one, but each test has its own.
+#[derive(Clone, Copy)]
+struct Room(&'static AtomicUsize);
+
+impl Default for Room {
+    fn default() -> Self {
+        static RUNNING: AtomicUsize = AtomicUsize::new(0);
+        Self(&RUNNING)
+    }
+}
+
+impl Room {
+    fn start(self) -> Option<Running> {
         let more = |n| (n < MAX_RUNNING).then_some(n + 1);
-        let started = RUNNING.try_update(Ordering::Relaxed, Ordering::Relaxed, more);
-        started.ok().map(|_| Self)
+        let order = Ordering::Relaxed;
+        self.0.try_update(order, order, more).ok()?;
+        Some(Running(self))
     }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        RUNNING.fetch_sub(1, Ordering::Relaxed);
+        self.0.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
 /// Do something that takes no time except in a very long line. Then it is given
 /// up, because a save has to wait for it, too.
-fn within<T: Send + 'static>(work: impl FnOnce(&AtomicBool) -> T + Send + 'static) -> Option<T> {
-    let running = Running::start()?;
+fn within<T: Send + 'static>(
+    room: Room,
+    work: impl FnOnce(&AtomicBool) -> T + Send + 'static,
+) -> Option<T> {
+    let running = room.start()?;
     let cancel = Arc::<AtomicBool>::default();
     let (done, result) = std::sync::mpsc::sync_channel(1);
     std::thread::spawn({
@@ -159,6 +173,9 @@ pub struct Finder {
     state: State,
     /// The matches are those of the text before an edit. Some can be none now.
     stale: bool,
+    /// Then others can be missing, because it was not just a replacement.
+    typed: bool,
+    room: Room,
     job: Option<Job>,
     seek: Option<Seek>,
     task: Option<Task>,
@@ -195,14 +212,23 @@ impl Drop for Finder {
         }) = self.task.take()
         {
             // It has to remove the unfinished file before the program ends.
-            let _ = ended(thread);
+            if let Err(e @ SaveError::Moved { .. }) = ended(thread) {
+                tracing::error!("{e}");
+            }
         }
     }
 }
 
-fn ended<T>(thread: JoinHandle<io::Result<T>>) -> io::Result<T> {
-    let gone = |_| Err(io::Error::other("the search stopped unexpectedly"));
+fn ended<T, E: From<io::Error>>(thread: JoinHandle<Result<T, E>>) -> Result<T, E> {
+    let gone = |_| Err(io::Error::other("the work stopped unexpectedly").into());
     thread.join().unwrap_or_else(gone)
+}
+
+/// Whether both paths lead to the same file, as links can.
+fn same(a: &Path, b: &Path) -> bool {
+    let id = |path| Stamp::of(path).ok().and_then(|found| found.id);
+    let real = |path: &Path| path.canonicalize().ok();
+    (id(a).is_some() && id(a) == id(b)) || (real(a).is_some() && real(a) == real(b))
 }
 
 pub fn grouped(n: u64) -> String {
@@ -236,10 +262,8 @@ fn wrong(e: &QueryError) -> String {
         QueryError::NoGroup(name) => {
             format!("搜尋文字沒有群組「{name}」。要取代成 $ 本身，請寫 $$。")
         }
-        QueryError::Syntax(e) => {
-            tracing::debug!("the pattern cannot be read: {e}");
-            "正規表示式不完整或寫錯了。".into()
-        }
+        // What it says holds the pattern, which is nothing for a log.
+        QueryError::Syntax(_) => "正規表示式不完整或寫錯了。".into(),
         QueryError::TooLarge => {
             "搜尋文字太長或太複雜。有重複次數時，請減少 {100} 這類數字。".into()
         }
@@ -298,7 +322,8 @@ impl Finder {
             hits.shift(&change.old, change.added);
             hits.total()
         };
-        (self.current, self.turned, self.stale) = (None, None, true);
+        (self.current, self.turned) = (None, None);
+        (self.stale, self.typed) = (true, true);
         self.version += 1;
         if left == 0 {
             // The new text can hold some, so do not tell that there is none.
@@ -319,7 +344,7 @@ impl Finder {
 
     /// How soon there can be something new, if at all.
     pub(super) fn interval(&self, ready: bool) -> Option<Duration> {
-        if self.busy() {
+        if self.task.is_some() || ready && self.busy() {
             return Some(SOON);
         }
         let due = self.due.filter(|_| ready && !self.follow)?;
@@ -331,11 +356,11 @@ impl Finder {
         let Some(query) = self.query.clone() else {
             return;
         };
-        self.stop();
-        let Some(running) = Running::start() else {
+        let Some(running) = self.room.start() else {
             self.due = Some(Instant::now() + SOON);
             return;
         };
+        self.stop();
         let next = (self.state != State::New).then(Arc::default);
         let hits: Arc<Mutex<Matches>> = next.clone().unwrap_or_default();
         if next.is_none() {
@@ -396,7 +421,7 @@ impl Finder {
             hits.before(at).filter(|_| known)
         };
         // Typing can have made a nearer one, but not what came in place of one.
-        let replaced = forward && self.filled(from);
+        let replaced = forward && !self.typed && self.filled(from);
         let known = |hit: &Hit| !self.stale || replaced && self.holds(buffer, from.start, hit);
         if let Some(hit) = found.filter(known) {
             return Some(Some((hit, false)));
@@ -415,7 +440,7 @@ impl Finder {
             return None;
         }
         let query = self.query.clone()?;
-        let running = Running::start()?;
+        let running = self.room.start()?;
         // Everything at `from` is already passed if the search starts behind it.
         let filled = forward && at == from.start && self.filled(from);
         let (text, wake) = (buffer.now(), wake.clone());
@@ -449,7 +474,7 @@ impl Finder {
             return false;
         };
         let (text, range) = (buffer.now(), span(hit));
-        let found = within(move |cancel| {
+        let found = within(self.room, move |cancel| {
             // Only there the edit can have made another one.
             if at < range.start && query.starts_at(&text, here, at, cancel)? {
                 return Ok(false);
@@ -768,9 +793,11 @@ impl Document {
             Ok(Some(new)) => {
                 // It is no part of what was typed before.
                 self.index.iter_mut().for_each(Buffer::seal);
+                let typed = self.finder.stale && self.finder.typed;
                 if !self.apply(Command::Insert(new), follow) {
                     return;
                 }
+                self.finder.typed = typed;
                 self.index.iter_mut().for_each(Buffer::seal);
                 self.finder.filled = Some((self.caret.range().end, self.finder.find.clone()));
             }
@@ -793,7 +820,7 @@ impl Document {
         };
         let line = buffer.offset(buffer.line(range.start)?)?;
         let (text, at, sure) = (buffer.now(), range.start, self.on_match());
-        let found = within(move |cancel| {
+        let found = within(self.finder.room, move |cancel| {
             let doubt = range.is_empty() && !sure;
             let found = query.expand(&text, line, range, &new, cancel)?;
             let there = !doubt || found.is_some() && query.empty_at(&text, line, at, cancel)?;
@@ -834,7 +861,7 @@ impl Document {
     }
 
     /// Write the lines with a match to a text file.
-    pub(super) fn export(&mut self, path: PathBuf, old: Option<Stamp>) {
+    pub(super) fn export(&mut self, path: PathBuf, old: Option<Stamp>, open: Vec<PathBuf>) {
         let finder = &mut self.finder;
         if finder.task.is_some() {
             return self.tell(WORKING);
@@ -870,7 +897,12 @@ impl Document {
         let thread = std::thread::spawn({
             let cancel = cancel.clone();
             move || {
-                let result = text.export(&to, old.as_ref(), platform::newline(), firsts, &cancel);
+                let result = if old.is_some() && open.iter().any(|path| same(path, &to)) {
+                    Err(io::Error::from(io::ErrorKind::ResourceBusy).into())
+                } else {
+                    let expected = old.map_or(Expected::Free, Expected::Same);
+                    text.export(&to, &expected, platform::newline(), firsts, &cancel)
+                };
                 drop(text);
                 let _ = wake.try_send(());
                 result
@@ -905,8 +937,7 @@ impl Document {
             let cancelled = task.cancel.load(Ordering::Relaxed);
             match task.work {
                 Work::Replace(thread) => {
-                    let gone = |_| Err(io::Error::other("the replacement stopped").into());
-                    self.replaced(thread.join().unwrap_or_else(gone), cancelled);
+                    self.replaced(ended(thread), cancelled);
                 }
                 Work::Export(thread, path, note) => {
                     self.exported(ended(thread), &path, &note, cancelled);
@@ -916,30 +947,46 @@ impl Document {
         true
     }
 
-    fn exported(&mut self, result: io::Result<u64>, path: &Path, note: &str, cancelled: bool) {
-        match result {
-            Ok(lines) => {
+    fn exported(
+        &mut self,
+        result: Result<(u64, Saved), SaveError>,
+        path: &Path,
+        note: &str,
+        cancelled: bool,
+    ) {
+        let e = match result {
+            Ok((lines, saved)) => {
                 let (lines, path) = (grouped(lines), path.display());
                 self.tell(&format!("已匯出 {lines} 行到「{path}」。{note}"));
-            }
-            Err(_) if cancelled => self.tell("已停止匯出，沒有產生檔案。"),
-            Err(e) => {
-                tracing::warn!("cannot export to {}: {e}", path.display());
-                self.tell("沒有匯出。");
-                if let Some(e) = e.get_ref().and_then(|e| e.downcast_ref::<SaveError>()) {
-                    return self.tell(&trouble(e, false).1);
+                if let Some(left) = &saved.left {
+                    self.tell(&leftover(left, saved.foreign));
                 }
-                // The text could not be read, so the new file is not the reason.
-                self.tell(match e.kind() {
-                    io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {
-                        platform::read_error(&e)
-                    }
-                    io::ErrorKind::AlreadyExists => {
-                        "其他程式剛剛建立或變更了這個檔案，沒有覆蓋它。請選擇其他檔名。"
-                    }
-                    _ => platform::save_error(&e),
-                });
+                return;
             }
+            Err(e) => e,
+        };
+        if cancelled && !matches!(e, SaveError::Moved { .. }) {
+            return self.tell("已停止匯出，沒有產生檔案。");
+        }
+        tracing::warn!("cannot export to {}: {e}", path.display());
+        self.tell("沒有匯出。");
+        match &e {
+            SaveError::Changed => {
+                self.tell("其他程式剛剛建立或變更了這個檔案，沒有覆蓋它。請選擇其他檔名。");
+            }
+            // The text could not be read, so the new file is not the reason.
+            SaveError::Io(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+                ) =>
+            {
+                self.tell(platform::read_error(e));
+            }
+            SaveError::Io(e) if e.kind() == io::ErrorKind::ResourceBusy => {
+                self.tell("這個檔案開啟在分頁中，或正由其他程式使用。請選擇其他檔名。");
+            }
+            _ => self.tell(&trouble(&e, cancelled).1),
         }
     }
 
@@ -981,7 +1028,7 @@ impl Document {
             Err(e) => return self.unreplaced(e),
         };
         if count == 0 {
-            return self.tell("沒有可以取代的文字，內容沒有變更。");
+            return self.tell("沒有需要取代的文字，內容沒有變更。");
         }
         if let Some(why) = self.locked(false) {
             self.tell(SAME);

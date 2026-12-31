@@ -588,8 +588,14 @@ pub fn worker(
         }
         let started = received.max(req.sent);
         let idle = commands.is_empty();
-        if let Some(doc) = document.as_mut().filter(|_| req.hidden) {
-            doc.put_away();
+        // Tabs behind the active one hold no matches.
+        let find = req.find.clone().filter(|_| !req.hidden);
+        if let Some(doc) = &mut document {
+            if req.hidden {
+                doc.put_away();
+            }
+            // Nobody goes to a match of what was looked for before.
+            doc.look_for(&find, req.list, follow);
         }
         let mut read = || -> io::Result<Option<Frame>> {
             let renew = follow || !typed && (req.unseen || req.hidden);
@@ -618,8 +624,6 @@ pub fn worker(
                 document = Some(doc);
             }
             let doc = document.as_mut().unwrap();
-            // Tabs behind the active one hold no matches.
-            let find = req.find.clone().filter(|_| !req.hidden);
             doc.look_for(&find, req.list, follow);
             doc.run(waiting.take().unwrap_or_default(), follow)?;
             if req.hidden {

@@ -1,9 +1,9 @@
 //! The text of a snapshot in UTF-8, for a search through all of it.
 use super::{
     buffer::{Piece, Slice, TYPED, decode, endings, marks::Move},
+    save::put,
     *,
 };
-use crate::file_source::draft;
 use std::{
     io::Write,
     ops::{ControlFlow, Range},
@@ -561,78 +561,36 @@ impl Snapshot {
 }
 
 impl Snapshot {
-    /// Write the lines that hold the given positions to a new file, each behind
-    /// its number. Return how many there are. A file of that name stays as it
-    /// is until all of them are written, or for good unless it is the `old` one.
-    /// The new one has its rights. Of a link only the name is taken, because the
-    /// file that it leads to can be open here.
+    /// Write the lines that hold the given positions to a file, each behind its
+    /// number. Return how many there are. The rest is as with `save`.
     pub fn export(
         &self,
         path: &Path,
-        old: Option<&Stamp>,
+        expected: &Expected,
         ending: &str,
         spots: impl IntoIterator<Item = u64>,
         cancel: &AtomicBool,
-    ) -> io::Result<u64> {
-        let folder = path.parent().filter(|p| !p.as_os_str().is_empty());
-        let mut file = draft(folder.unwrap_or(Path::new(".")), old.map(|_| path))?;
-        let mut out = io::BufWriter::new(&mut file);
+    ) -> Result<(u64, Saved), SaveError> {
         let mut count = 0;
-        self.lines(spots, cancel, |line, text| {
-            if line > 0 {
-                if count > 0 {
-                    out.write_all(ending.as_bytes())?;
+        let saved = put(path, expected, cancel, 0, |out| {
+            self.lines(spots, cancel, |line, text| {
+                if line > 0 {
+                    if count > 0 {
+                        out.write_all(ending.as_bytes())?;
+                    }
+                    count += 1;
+                    write!(out, "{line}\t")?;
                 }
-                count += 1;
-                write!(out, "{line}\t")?;
+                // Damaged bytes become signs, as on the page.
+                out.write_all(String::from_utf8_lossy(text).as_bytes())
+            })?;
+            if count > 0 {
+                out.write_all(ending.as_bytes())?;
             }
-            // Damaged bytes become signs, as on the page.
-            out.write_all(String::from_utf8_lossy(text).as_bytes())
+            Ok(())
         })?;
-        if count > 0 {
-            out.write_all(ending.as_bytes())?;
-        }
-        out.flush()?;
-        drop(out);
-        file.as_file().sync_all()?;
-        if cancel.load(Ordering::Relaxed) {
-            return Err(cancelled());
-        }
-        match old {
-            // Usually it shows without touching the file of somebody else.
-            Some(old) if Stamp::of(path).ok().as_ref() != Some(old) => {
-                return Err(io::ErrorKind::AlreadyExists.into());
-            }
-            Some(old) => take_place(file, path, old)?,
-            None => drop(file.persist_noclobber(path)?),
-        }
-        Ok(count)
+        Ok((count, saved))
     }
-}
-
-/// Put a scratch file in the place of the `old` one, but not in that of a file
-/// that somebody else wrote. Nobody can do that between a look and the change
-/// if the old one is taken away first.
-fn take_place(file: tempfile::NamedTempFile, path: &Path, old: &Stamp) -> io::Result<()> {
-    let mut kept = file.path().as_os_str().to_owned();
-    kept.push(".old");
-    let mut back = tempfile::TempPath::try_from_path(&kept)?;
-    // It is somebody's only copy until the new file is there.
-    back.disable_cleanup(true);
-    std::fs::rename(path, &back)?;
-    let result = match Stamp::of(&back) {
-        Ok(found) if found == *old => file.persist_noclobber(path).map(drop).map_err(Into::into),
-        Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
-        Err(e) => Err(e),
-    };
-    if result.is_ok() {
-        // The new file is in place, so failing here is no failure.
-        let _ = std::fs::remove_file(&back);
-    } else if let Err(lost) = back.persist_noclobber(path) {
-        let (kept, source) = (kept.into(), lost.error);
-        return Err(io::Error::other(SaveError::Moved { kept, source }));
-    }
-    result
 }
 
 /// A range to replace, and the length of the new text.
