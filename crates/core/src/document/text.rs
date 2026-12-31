@@ -598,17 +598,41 @@ impl Snapshot {
         if cancel.load(Ordering::Relaxed) {
             return Err(cancelled());
         }
-        if old.is_some() {
-            // Somebody else's text is not what the reader agreed to replace.
-            if Stamp::of(path).ok().as_ref() != old {
+        match old {
+            // Usually it shows without touching the file of somebody else.
+            Some(old) if Stamp::of(path).ok().as_ref() != Some(old) => {
                 return Err(io::ErrorKind::AlreadyExists.into());
             }
-            file.persist(path)?;
-        } else {
-            file.persist_noclobber(path)?;
+            Some(old) => take_place(file, path, old)?,
+            None => drop(file.persist_noclobber(path)?),
         }
         Ok(count)
     }
+}
+
+/// Put a scratch file in the place of the `old` one, but not in that of a file
+/// that somebody else wrote. Nobody can do that between a look and the change
+/// if the old one is taken away first.
+fn take_place(file: tempfile::NamedTempFile, path: &Path, old: &Stamp) -> io::Result<()> {
+    let mut kept = file.path().as_os_str().to_owned();
+    kept.push(".old");
+    let mut back = tempfile::TempPath::try_from_path(&kept)?;
+    // It is somebody's only copy until the new file is there.
+    back.disable_cleanup(true);
+    std::fs::rename(path, &back)?;
+    let result = match Stamp::of(&back) {
+        Ok(found) if found == *old => file.persist_noclobber(path).map(drop).map_err(Into::into),
+        Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+        Err(e) => Err(e),
+    };
+    if result.is_ok() {
+        // The new file is in place, so failing here is no failure.
+        let _ = std::fs::remove_file(&back);
+    } else if let Err(lost) = back.persist_noclobber(path) {
+        let (kept, source) = (kept.into(), lost.error);
+        return Err(io::Error::other(SaveError::Moved { kept, source }));
+    }
+    result
 }
 
 /// A range to replace, and the length of the new text.

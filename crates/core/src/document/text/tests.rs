@@ -274,6 +274,29 @@ fn an_export_can_be_stopped_until_the_end_and_holds_only_text() {
     });
 }
 
+#[test]
+fn what_somebody_wrote_at_the_last_moment_gets_its_name_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("out.txt");
+    std::fs::write(&path, "old").unwrap();
+    let old = Stamp::of(&path).unwrap();
+    let scratch = || {
+        let mut file = draft(dir.path(), Some(&path)).unwrap();
+        std::io::Write::write_all(&mut file, b"new").unwrap();
+        file
+    };
+    // As if it was written between the look and the change.
+    let late = scratch();
+    std::fs::write(&path, "newer").unwrap();
+    let failed = take_place(late, &path, &old).unwrap_err();
+    assert_eq!(failed.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(&path).unwrap(), b"newer");
+    let now = Stamp::of(&path).unwrap();
+    take_place(scratch(), &path, &now).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
 /// On Windows `a_private_file_stays_private` looks at the access list.
 #[cfg(unix)]
 #[test]

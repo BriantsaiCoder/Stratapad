@@ -238,6 +238,8 @@ slint::slint! {
         in property <string> selection;
         in property <[Hit]> hits;
         in-out property <int> list-first;
+        // The first of the rows that are there, while others are on their way.
+        in property <int> list-start;
         in property <int> list-total;
         in property <string> list-lines;
         in-out property <int> list-current;
@@ -962,11 +964,11 @@ slint::slint! {
                     }
                     for hit[i] in root.hits: Rectangle {
                         y: i * root.line-height-px; height: root.line-height-px;
-                        background: root.list-first + i == root.list-current ? #1a9c8f40 : over.has-hover ? Palette.alternate-background : transparent;
+                        background: root.list-start + i == root.list-current ? #1a9c8f40 : over.has-hover ? Palette.alternate-background : transparent;
                         accessible-role: list-item;
                         accessible-label: "第 " + hit.line + " 行 " + hit.content;
-                        accessible-item-selected: root.list-first + i == root.list-current;
-                        accessible-action-default => { root.go-row(root.list-first + i); }
+                        accessible-item-selected: root.list-start + i == root.list-current;
+                        accessible-action-default => { root.go-row(root.list-start + i); }
                         for spot in hit.spots: Rectangle {
                             x: 96px + root.cell * spot.from; width: max(2px, root.cell * (spot.to - spot.from)); background: root.surface.found;
                         }
@@ -981,7 +983,7 @@ slint::slint! {
                             font-size: run.control ? root.control-size : run.wide ? 2 * root.cell : 16px;
                             horizontal-alignment: left; vertical-alignment: center; color: Palette.foreground; text: run.content;
                         }
-                        over := TouchArea { clicked => { results.focus(); root.go-row(root.list-first + i); } }
+                        over := TouchArea { clicked => { results.focus(); root.go-row(root.list-start + i); } }
                     }
                 }
                 Rail {

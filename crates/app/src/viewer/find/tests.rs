@@ -279,7 +279,7 @@ fn everything_is_replaced_and_restored_in_one_step() {
     assert!(told.unwrap().contains("不能包含換行"));
     desk.look("nothing", Options::default());
     let told = desk.run(Command::ReplaceAll(desk.swap("x"))).notice;
-    assert!(told.unwrap().contains("沒有符合"));
+    assert!(told.unwrap().contains("沒有可以取代"));
 }
 
 #[test]
@@ -534,7 +534,7 @@ fn undoing_a_small_edit_keeps_the_other_matches() {
 
 #[test]
 fn a_very_long_match_is_replaced_if_all_of_it_is_known() {
-    let mut desk = Desk::new("a".repeat(2 << 20));
+    let mut desk = Desk::new("a".repeat(256 << 10));
     desk.look("a+", regex());
     desk.next(true);
     let one = Command::ReplaceNext(desk.swap("x"), ROWS);
@@ -890,4 +890,37 @@ fn a_tab_behind_another_keeps_no_matches() {
     desk.doc.put_away();
     assert_eq!(desk.doc.finder.hits.lock().unwrap().total(), 0);
     assert!(desk.doc.finder.query.is_none() && !desk.doc.finder.busy());
+}
+
+#[test]
+fn a_replacement_is_undone_without_what_was_typed_before() {
+    let mut desk = Desk::new("");
+    desk.settle();
+    for c in ["a", "b", "c"] {
+        desk.run(Command::Insert(c.into()));
+    }
+    desk.look("$", regex());
+    desk.run(Command::ReplaceNext(desk.swap(";"), ROWS));
+    assert_eq!(desk.text(), "abc;");
+    desk.run(Command::Undo);
+    assert_eq!(desk.text(), "abc");
+}
+
+#[test]
+fn nothing_in_the_place_of_nothing_is_no_change() {
+    let mut desk = Desk::new("ab\nc");
+    desk.look("^", regex());
+    let told = desk.run(Command::ReplaceAll(desk.swap(""))).notice;
+    assert!(told.unwrap().contains("內容沒有變更"));
+    assert!(!desk.doc.dirty());
+}
+
+#[test]
+fn a_page_does_not_wait_for_all_marks_if_they_take_long() {
+    let mut desk = Desk::new(format!("{}\n", "xa".repeat(12_000)).repeat(40));
+    desk.settle();
+    desk.doc.look_for(&find("x.*y|a", regex()), None, false);
+    let marked = |look: &Look| !look.found.is_empty();
+    let looks = desk.frame().looks;
+    assert!(marked(&looks[0]) && !looks.last().is_some_and(marked));
 }

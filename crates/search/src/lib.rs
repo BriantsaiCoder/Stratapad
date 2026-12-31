@@ -86,9 +86,6 @@ pub struct Query {
     open: bool,
 }
 
-/// For a short text.
-static NEVER: AtomicBool = AtomicBool::new(false);
-
 /// What comes in place of a match.
 pub struct Template {
     text: String,
@@ -385,9 +382,10 @@ impl Query {
         line: u64,
         range: Range<u64>,
         new: &Template,
+        cancel: &AtomicBool,
     ) -> Result<Option<String>, ReplaceError> {
         let mut text = String::new();
-        let found = self.starts(document, line, range.start, |chunk, m| {
+        let found = self.starts(document, line, range.start, cancel, |chunk, m| {
             if chunk.offset(m.end) != range.end {
                 return Ok(false);
             }
@@ -398,8 +396,14 @@ impl Query {
     }
 
     /// Whether a match with text starts at a place.
-    pub fn starts_at(&self, document: &Snapshot, line: u64, at: u64) -> Result<bool, ReplaceError> {
-        let found = self.starts(document, line, at, |_, m| Ok(!m.is_empty()))?;
+    pub fn starts_at(
+        &self,
+        document: &Snapshot,
+        line: u64,
+        at: u64,
+        cancel: &AtomicBool,
+    ) -> Result<bool, ReplaceError> {
+        let found = self.starts(document, line, at, cancel, |_, m| Ok(!m.is_empty()))?;
         Ok(found.unwrap_or(false))
     }
 
@@ -409,10 +413,11 @@ impl Query {
         document: &Snapshot,
         line: u64,
         start: u64,
+        cancel: &AtomicBool,
         mut then: impl FnMut(&Chunk, Range<usize>) -> Result<T, ReplaceError>,
     ) -> Result<Option<T>, ReplaceError> {
         let mut result = Ok(None);
-        document.read_at((line, start), &NEVER, self.open, |chunk| {
+        document.read_at((line, start), cancel, self.open, |chunk| {
             let end = chunk.range.end;
             if end <= chunk.text.len() && chunk.offset(end) <= start {
                 return ControlFlow::Continue(end);
@@ -547,7 +552,8 @@ impl Query {
         Ok(hit)
     }
 
-    /// Prepare to replace every match. Return how many there are.
+    /// Prepare to replace every match. Return how many there are, or 0 if
+    /// nothing would change.
     pub fn replace(
         &self,
         document: &Snapshot,
@@ -556,6 +562,7 @@ impl Query {
         progress: &AtomicU64,
     ) -> Result<(Replacement, usize), ReplaceError> {
         let (mut spots, mut text, mut failed) = (Vec::new(), String::new(), None);
+        let mut count = 0;
         let (mut spare, mut walk) = (Spare::default(), self.walk(cancel));
         document.read(cancel, self.open, |chunk| {
             if self.open && chunk.cut {
@@ -567,14 +574,19 @@ impl Query {
                 let before = text.len();
                 if let Err(e) = self.fill(chunk, m.start, new, &mut spare, &mut text) {
                     failed = Some(e);
-                } else if spots.len() == KEPT {
+                } else if count == KEPT {
                     failed = Some(ReplaceError::TooMany);
                 }
-                spots.push(Spot {
+                let spot = Spot {
                     start: chunk.offset(m.start),
                     len: length(chunk, &m),
                     text: (text.len() - before) as u32,
-                });
+                };
+                count += 1;
+                // Nothing in the place of nothing is no change.
+                if spot.len > 0 || spot.text > 0 {
+                    spots.push(spot);
+                }
                 failed.is_none()
             });
             // Finding them takes about as long as putting the text together.
@@ -589,7 +601,9 @@ impl Query {
         if let Some(e) = failed {
             return Err(e);
         }
-        let count = spots.len();
+        if spots.is_empty() {
+            count = 0;
+        }
         let new = document.replace(&spots, text, cancel, progress)?;
         Ok((new, count))
     }

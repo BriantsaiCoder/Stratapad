@@ -451,11 +451,13 @@ impl Finder {
         let (text, range) = (buffer.now(), span(hit));
         let found = within(move |cancel| {
             // Only there the edit can have made another one.
-            if at < range.start && query.starts_at(&text, here, at)? {
+            if at < range.start && query.starts_at(&text, here, at, cancel)? {
                 return Ok(false);
             }
             let new = query.template("").expect("no group");
-            Ok(query.expand(&text, line, range.clone(), &new)?.is_some()
+            Ok(query
+                .expand(&text, line, range.clone(), &new, cancel)?
+                .is_some()
                 && (!range.is_empty() || query.empty_at(&text, line, range.start, cancel)?))
         });
         // Only the search of the whole text knows more about a very long line.
@@ -764,6 +766,8 @@ impl Document {
         };
         match self.replacement(query, new) {
             Ok(Some(new)) => {
+                // It is no part of what was typed before.
+                self.index.iter_mut().for_each(Buffer::seal);
                 if !self.apply(Command::Insert(new), follow) {
                     return;
                 }
@@ -791,7 +795,7 @@ impl Document {
         let (text, at, sure) = (buffer.now(), range.start, self.on_match());
         let found = within(move |cancel| {
             let doubt = range.is_empty() && !sure;
-            let found = query.expand(&text, line, range, &new)?;
+            let found = query.expand(&text, line, range, &new, cancel)?;
             let there = !doubt || found.is_some() && query.empty_at(&text, line, at, cancel)?;
             Ok(found.filter(|_| there))
         });
@@ -922,6 +926,9 @@ impl Document {
             Err(e) => {
                 tracing::warn!("cannot export to {}: {e}", path.display());
                 self.tell("沒有匯出。");
+                if let Some(e) = e.get_ref().and_then(|e| e.downcast_ref::<SaveError>()) {
+                    return self.tell(&trouble(e, false).1);
+                }
                 // The text could not be read, so the new file is not the reason.
                 self.tell(match e.kind() {
                     io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {
@@ -974,7 +981,7 @@ impl Document {
             Err(e) => return self.unreplaced(e),
         };
         if count == 0 {
-            return self.tell("沒有符合的文字，內容沒有變更。");
+            return self.tell("沒有可以取代的文字，內容沒有變更。");
         }
         if let Some(why) = self.locked(false) {
             self.tell(SAME);
@@ -1015,12 +1022,18 @@ impl Document {
         let Some(query) = self.finder.query.clone() else {
             return Ok(Vec::new());
         };
+        // What is left without marks after that would hold up everything else.
+        let start = Instant::now();
+        let late = || start.elapsed() > PATIENCE;
         let index = self
             .index
             .as_mut()
             .filter(|_| numbered && !self.finder.follow);
         let Some(buffer) = index else {
             let row = |text: &String| {
+                if late() {
+                    return Vec::new();
+                }
                 let shown = |at: usize| stratapad_core::columns(&text[..at]);
                 let found = query.find(text, (false, false), cancel);
                 found
@@ -1031,6 +1044,9 @@ impl Document {
             return Ok(page.rows.iter().map(row).collect());
         };
         let row = |part: &stratapad_core::Excerpt| {
+            if late() {
+                return Vec::new();
+            }
             let shown = |at: usize| at.saturating_sub(view.left).min(view.width);
             let spots = part
                 .columns(&query.find(part.text(), part.cut, cancel))

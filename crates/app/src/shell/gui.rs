@@ -1216,6 +1216,26 @@ fn the_list_of_matches_leads_to_their_lines(desk: &Desk) {
     let at = |desk: &Desk, line: u32| desk.ui.get_position().contains(&format!("行 {line} "));
     desk.until(|desk| at(desk, 151));
     assert_eq!(desk.ui.get_list_current(), 150);
+    // A press means the row that is there, even if others are on their way.
+    desk.rest();
+    let there = desk.ui.get_list_start();
+    desk.ui.set_list_first(0);
+    let bottom = desk.ui.window().size().height as f32 / desk.ui.window().scale_factor();
+    let position = slint::LogicalPosition::new(300.0, bottom - 90.0);
+    let button = slint::platform::PointerEventButton::Left;
+    use slint::platform::WindowEvent::{PointerPressed, PointerReleased};
+    desk.ui
+        .window()
+        .dispatch_event(PointerPressed { position, button });
+    desk.ui
+        .window()
+        .dispatch_event(PointerReleased { position, button });
+    let rows = there..there + shown as i32;
+    assert!(rows.contains(&desk.ui.get_list_current()));
+    assert_ne!(desk.ui.get_list_current(), 150);
+    desk.ui.invoke_list_to(150);
+    desk.ui.invoke_go_match(150);
+    desk.until(|desk| at(desk, 151) && desk.ui.get_list_current() == 150);
     // The arrow keys go on while the list has the focus.
     desk.ui.invoke_focus_list();
     press(desk, Key::DownArrow);

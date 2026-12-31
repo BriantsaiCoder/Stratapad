@@ -3,6 +3,8 @@ use proptest::prelude::*;
 use std::path::Path;
 use stratapad_core::{Buffer, Edit, FileSource, Viewport};
 
+static NEVER: AtomicBool = AtomicBool::new(false);
+
 fn open(text: &[u8], label: &str, check: impl FnOnce(&mut Buffer)) {
     use std::sync::atomic::AtomicU32;
     static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -203,7 +205,7 @@ fn a_group_is_not_put_in_more_often_than_there_is_room() {
     open("a".repeat(1000).as_bytes(), "utf-8", |buffer| {
         let query = query("a+", REGEX);
         let new = query.template(&"$0".repeat(MOST / 1000 + 1)).unwrap();
-        let one = query.expand(&buffer.now(), 0, 0..1000, &new);
+        let one = query.expand(&buffer.now(), 0, 0..1000, &new, &NEVER);
         assert!(matches!(one, Err(ReplaceError::TooLong)));
         let all = query.replace(&buffer.now(), &new, &NEVER, &AtomicU64::new(0));
         assert!(matches!(all.err(), Some(ReplaceError::TooLong)));
@@ -215,7 +217,7 @@ fn groups_fill_the_new_text() {
     open("2026-12-31 中-文\r\n1-2-3".as_bytes(), "utf-8", |buffer| {
         let query = query(r"(\w+)-(?<b>\w+)", REGEX);
         let new = query.template("${b}/$1$$").unwrap();
-        let expand = |range| query.expand(&buffer.now(), 0, range, &new).unwrap();
+        let expand = |range| query.expand(&buffer.now(), 0, range, &new, &NEVER).unwrap();
         assert_eq!(expand(11..18).unwrap(), "文/中$");
         assert_eq!(expand(11..14), None);
         let progress = AtomicU64::new(0);
@@ -278,7 +280,10 @@ fn a_match_never_splits_a_character() {
         let second = query("(?-u:[\\x80-\\xbf]b)", REGEX);
         assert_eq!(all(&search(&second, buffer)), []);
         let new = bytes.template("${0}!").unwrap();
-        assert_eq!(bytes.expand(&buffer.now(), 0, 0..1, &new).unwrap(), None);
+        assert_eq!(
+            bytes.expand(&buffer.now(), 0, 0..1, &new, &NEVER).unwrap(),
+            None
+        );
         let (all, count) = bytes
             .replace(&buffer.now(), &new, &NEVER, &AtomicU64::new(0))
             .unwrap();
@@ -328,7 +333,9 @@ fn one_match_is_judged_like_all_of_them() {
         let query = query("\\B.", REGEX);
         let new = query.template("x").unwrap();
         for m in all(&search(&query, buffer)) {
-            let done = query.expand(&buffer.now(), 1, m.clone(), &new).unwrap();
+            let done = query
+                .expand(&buffer.now(), 1, m.clone(), &new, &NEVER)
+                .unwrap();
             assert_eq!(done.as_deref(), Some("x"), "{m:?}");
         }
         assert_eq!(all(&search(&query, buffer)), std::slice::from_ref(&(2..6)));
@@ -344,7 +351,12 @@ fn no_match_without_text_follows_another_at_its_end() {
             let found = all(&search(&query, buffer));
             for (line, at) in [(0, 1), (2, 5), (6, 6), (7, 8)] {
                 let now = buffer.now();
-                assert!(query.expand(&now, line, at..at, &new).unwrap().is_some());
+                assert!(
+                    query
+                        .expand(&now, line, at..at, &new, &NEVER)
+                        .unwrap()
+                        .is_some()
+                );
                 let there = query.empty_at(&now, line, at, &NEVER).unwrap();
                 assert_eq!(there, found.contains(&(at..at)), "{at}");
             }
