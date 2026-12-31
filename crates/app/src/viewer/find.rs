@@ -978,10 +978,9 @@ impl Document {
         if waits && finder.query.is_some() {
             return self.tell("搜尋還沒完成。請等它完成或先停止，再匯出結果。");
         }
-        let (firsts, all, rough) = {
+        let (starts, all, rough) = {
             let hits = finder.hits.lock().expect("matches");
-            let firsts: Vec<_> = hits.firsts().collect();
-            (firsts, hits.complete(), hits.rough())
+            (hits.starts().to_vec(), hits.complete(), hits.rough())
         };
         let mut note = String::new();
         if !all {
@@ -996,7 +995,7 @@ impl Document {
         if rough {
             note.push_str(ROUGH);
         }
-        let Some(buffer) = self.index.as_ref().filter(|_| !firsts.is_empty()) else {
+        let Some(buffer) = self.index.as_ref().filter(|_| !starts.is_empty()) else {
             return self.tell("沒有可以匯出的結果。");
         };
         let (text, to) = (buffer.now(), path.clone());
@@ -1015,7 +1014,7 @@ impl Document {
                     old => {
                         let old = old.ok().flatten();
                         let expected = old.map_or(Expected::Free, Expected::Same);
-                        text.export(&to, &expected, platform::newline(), firsts, &cancel)
+                        text.export(&to, &expected, platform::newline(), starts, &cancel)
                     }
                 };
                 drop(text);

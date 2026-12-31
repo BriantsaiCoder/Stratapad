@@ -1404,15 +1404,19 @@ impl Shell {
         let id = self.active();
         let known = self.with(id, |tab| {
             let req = tab.request();
+            // The list on screen may still belong to another text.
+            if req.unseen {
+                return None;
+            }
             let origin = req.origin.as_ref().map(|origin| origin.path.clone());
             let path = origin.or_else(|| req.path.clone()).unwrap_or_default();
             let name = path.file_stem().map(|name| name.to_string_lossy().into());
             let name: String = name.unwrap_or_else(|| req.name());
             let path = path.with_file_name(format!("{name}-搜尋結果.txt"));
-            (path, req.generation)
+            Some((path, req.generation))
         });
-        let Some((path, generation)) = known else {
-            return;
+        let Some((path, generation)) = known.flatten() else {
+            return self.tell("文件還沒顯示，沒有匯出。請等文件顯示後再試。");
         };
         let asked = Instant::now();
         // The dialog runs its own event loop, so hold nothing here.

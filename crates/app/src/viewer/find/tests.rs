@@ -368,6 +368,21 @@ fn the_list_is_exported_with_line_numbers() {
 }
 
 #[test]
+fn matches_that_an_edit_parts_are_exported_with_both_lines() {
+    let mut desk = Desk::new("ab ab");
+    desk.look("ab", Options::default());
+    let to = Go::Right;
+    let mut commands = vec![Command::Go { to, select: false }; 2];
+    commands.extend([Command::Insert("\n".into()), Command::StopSearch]);
+    desk.doc.run(commands, false).unwrap();
+    let path = desk.dir.path().join("out.txt");
+    let (asked, open) = (Instant::now(), Vec::new());
+    let command = Command::Export { path, asked, open };
+    let told = desk.run(command).notice.unwrap();
+    assert!(told.starts_with("已匯出 2 行到"), "{told}");
+}
+
+#[test]
 fn the_list_shows_a_line_from_its_start_unless_the_match_is_far_away() {
     let near = format!("{}ab", "x".repeat(100));
     let far = format!("{}ab", "x".repeat(101));

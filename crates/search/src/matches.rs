@@ -53,9 +53,9 @@ impl Matches {
     pub fn rows(&self) -> usize {
         self.rows.len()
     }
-    /// The first match of every row.
-    pub fn firsts(&self) -> impl Iterator<Item = u64> {
-        self.rows.iter().map(|&i| self.starts[i as usize])
+    /// Where the matches start. An edit can part those of a row.
+    pub fn starts(&self) -> &[u64] {
+        &self.starts
     }
     /// The matches of a row.
     pub fn row(&self, row: usize) -> Vec<Range<u64>> {

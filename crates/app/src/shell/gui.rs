@@ -1290,6 +1290,9 @@ fn the_list_of_matches_leads_to_their_lines(desk: &Desk) {
     desk.ui.invoke_replace_all("x".into());
     desk.rest();
     assert!(desk.told().contains("沒有取代") && !desk.dirty(a));
+    desk.shell.reload("".into());
+    desk.shell.export();
+    assert!(desk.told().contains("沒有匯出"));
     desk.until(|desk| desk.ui.get_list_total() == 200);
     // The same goes for a text that is read again.
     desk.shell.reload("".into());
@@ -1297,14 +1300,22 @@ fn the_list_of_matches_leads_to_their_lines(desk: &Desk) {
     desk.rest();
     desk.until(|desk| !unanswered(desk, a) && desk.ui.get_list_total() == 200);
     assert!(!desk.dirty(a));
-    // While the list has the keys, none of them takes the match out of the text.
+    // While a list has the keys, none of them takes the match out of the text.
     desk.ui.invoke_go_match(3);
     desk.until(|desk| at(desk, 4));
-    desk.ui.invoke_focus_list();
-    with(desk, Key::Control, "x");
-    desk.rest();
-    desk.until(|desk| !unanswered(desk, a));
-    assert!(!desk.dirty(a) && !desk.told().contains("剪貼簿"));
+    for panel in [0, MARKS] {
+        if panel == 0 {
+            desk.ui.invoke_focus_list();
+        } else {
+            desk.ui.set_panel(panel);
+        }
+        desk.rest();
+        with(desk, Key::Control, "x");
+        desk.rest();
+        desk.until(|desk| !unanswered(desk, a));
+        assert!(!desk.dirty(a) && !desk.told().contains("剪貼簿"));
+    }
+    desk.ui.set_panel(0);
     desk.shell.close(vec![a, b], false);
     desk.rest();
     assert!(!desk.ui.get_listed());
