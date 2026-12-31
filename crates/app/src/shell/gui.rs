@@ -510,7 +510,7 @@ const DISCARD: usize = 1;
 fn windows() {
     let (tx, events) = mpsc::channel();
     slint::platform::set_platform(Box::new(Screen(tx))).unwrap();
-    let scenes: [(&str, Scene); 45] = [
+    let scenes: [(&str, Scene); 46] = [
         ("messages stay", messages_stay_until_the_reader_goes_on),
         ("undo", undoing_everything_is_no_unsaved_change),
         ("quit", quitting_asks_about_what_was_typed_meanwhile),
@@ -547,6 +547,7 @@ fn windows() {
         ("below", a_press_below_the_last_line_sets_no_bookmark),
         ("composing", a_question_waits_while_text_is_composed),
         ("search", text_is_found_and_replaced_from_the_keyboard),
+        ("stop-replace", a_replacement_stops_with_the_bar),
         ("results", the_list_of_matches_leads_to_their_lines),
         ("stay", staying_leaves_no_question_behind),
         ("blocked: stay", staying_does_not_hold_back_a_message),
@@ -1158,6 +1159,31 @@ fn with_shift(desk: &Desk, key: impl Into<SharedString>) {
     window.dispatch_event(KeyPressed { text: text.clone() });
     press(desk, key);
     window.dispatch_event(KeyReleased { text });
+}
+
+fn a_replacement_stops_with_the_bar(desk: &Desk) {
+    use slint::platform::Key;
+    // The last line keeps a search busy, and no page shows it.
+    let long = if cfg!(debug_assertions) {
+        7_000
+    } else {
+        100_000
+    };
+    let bit = |i: u32| if i.count_ones() & 1 == 0 { '0' } else { '1' };
+    let line: String = (0..long).map(bit).collect();
+    fs::write(desk.dir.join("slow.txt"), "2\n".repeat(200) + &line).unwrap();
+    desk.shell.open(desk.dir.join("slow.txt"));
+    desk.until(|desk| desk.ui.get_ready() && desk.ui.get_label() == "slow.txt");
+    desk.ui.set_regex(true);
+    desk.ui.set_query("[01]*1[01]{5000}[23]|2".into());
+    desk.ui.invoke_open_find(true);
+    desk.until(|desk| desk.ui.get_find_busy());
+    desk.ui.invoke_replace_all("x".into());
+    press(desk, Key::Escape);
+    assert!(!desk.ui.get_finding());
+    desk.until(|desk| desk.told().contains("已停止全部取代"));
+    desk.ui.set_regex(false);
+    assert!(!desk.dirty(desk.shell.active()));
 }
 
 fn text_is_found_and_replaced_from_the_keyboard(desk: &Desk) {

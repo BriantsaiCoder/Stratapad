@@ -1421,7 +1421,9 @@ impl Shell {
                 {
                     // The version that the reader has just agreed to replace.
                     // A newer one can have come after the question.
-                    let known = |old: &Stamp| old.modified.is_none_or(|time| time < start);
+                    let asked = start..=std::time::SystemTime::now();
+                    let known =
+                        |old: &Stamp| old.modified.is_none_or(|time| !asked.contains(&time));
                     let old = Stamp::of(&path).ok().filter(known);
                     let state = self.state.borrow();
                     let open = state

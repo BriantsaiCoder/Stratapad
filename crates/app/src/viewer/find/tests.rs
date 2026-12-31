@@ -1004,7 +1004,9 @@ fn a_replacement_that_was_stopped_holds_up_nothing() {
     };
     let bit = |i: u32| if i.count_ones() & 1 == 0 { '0' } else { '1' };
     let mut desk = Desk::new((0..long).map(bit).collect::<String>());
-    desk.look("[01]*1[01]{5000}[23]", regex());
+    desk.settle();
+    let slow = find("[01]*1[01]{5000}[23]", regex());
+    desk.doc.look_for(&slow, None, false);
     let all = Command::ReplaceAll(desk.swap("x"));
     desk.doc.run(vec![all], false).unwrap();
     std::thread::sleep(Duration::from_millis(50));
