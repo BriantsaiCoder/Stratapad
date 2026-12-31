@@ -44,10 +44,15 @@ impl Desk {
     }
 
     fn frame(&mut self) -> Frame {
+        self.wide(VIEW.width)
+    }
+
+    /// The page and the list in a window with room for that many columns.
+    fn wide(&mut self, width: usize) -> Frame {
         let cancel = AtomicBool::new(false);
-        let top = self.doc.home().0;
+        let (view, top) = (Viewport { width, ..VIEW }, self.doc.home().0);
         self.doc
-            .frame(VIEW, Spot::Line(top), false, false, true, &cancel)
+            .frame(view, Spot::Line(top), false, false, true, &cancel)
             .unwrap()
     }
 
@@ -388,7 +393,7 @@ fn the_list_shows_a_line_from_its_start_unless_the_match_is_far_away() {
     let far = format!("{}ab", "x".repeat(101));
     let mut desk = Desk::new(format!("{near}\n{far}"));
     desk.look("ab", Options::default());
-    let lines = desk.frame().found.list.unwrap().lines;
+    let lines = desk.wide(120).found.list.unwrap().lines;
     assert_eq!(
         (&lines[0].text, &lines[0].spots[..]),
         (&near, &[(100, 102)][..])
@@ -400,7 +405,8 @@ fn the_list_shows_a_line_from_its_start_unless_the_match_is_far_away() {
     );
     // Tabs before it do not push it out of sight.
     let mut desk = Desk::new("\t".repeat(60) + "ab");
-    let list = desk.look("ab", Options::default()).found.list.unwrap();
+    desk.look("ab", Options::default());
+    let list = desk.wide(120).found.list.unwrap();
     assert_eq!(list.lines[0].spots.len(), 1);
     assert!(
         list.lines[0].spots[0].0 <= NEAR as usize + 1,
@@ -412,6 +418,29 @@ fn the_list_shows_a_line_from_its_start_unless_the_match_is_far_away() {
     let lines = desk.look("$", regex()).found.list.unwrap().lines;
     let spots: Vec<_> = lines.iter().map(|line| line.spots[..].to_vec()).collect();
     assert_eq!(spots, [[(2, 2)], [(0, 0)], [(3, 3)]]);
+}
+
+#[test]
+fn a_narrow_list_still_shows_the_match() {
+    let mut text: String = (0..=100).map(|n| "x".repeat(n) + "keyword\n").collect();
+    text += &("\t".repeat(30) + "keyword");
+    let mut desk = Desk::new(text);
+    let list = Some(List {
+        first: 0,
+        rows: 200,
+    });
+    let what = find("keyword", Options::default());
+    desk.doc.look_for(&what, list, false);
+    desk.settle();
+    let wide = desk.wide(120).found.list.unwrap().lines;
+    assert_eq!((wide.len(), wide[100].spots[0]), (102, (100, 107)));
+    for width in [91, 61, 60] {
+        for line in desk.wide(width).found.list.unwrap().lines.iter() {
+            assert!(line.spots[0].1 <= width, "{width}: {line:?}");
+        }
+    }
+    // A wider one has room for the start of the line again.
+    assert_eq!(desk.wide(120).found.list.unwrap().lines, wide);
 }
 
 #[test]

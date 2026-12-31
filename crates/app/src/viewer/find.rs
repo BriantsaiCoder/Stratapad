@@ -15,6 +15,9 @@ const QUICK: u64 = 64 << 20;
 const BEFORE: u64 = 40;
 /// A match this close to the start of its line shows all of what is before it.
 const NEAR: u64 = 100;
+/// How many columns a window with less room than that keeps for the match. Even
+/// the smallest one has room for that and `BEFORE`.
+const ROOM: usize = 20;
 const AFTER: u64 = 600;
 const WIDTH: usize = 400;
 /// A longer selection is hardly what somebody wants to look for.
@@ -22,8 +25,9 @@ const SHORT: u64 = 1000;
 const SAME: &str = "沒有取代，內容沒有變更。";
 const ROUGH: &str = "有超長的行只能分段搜尋，結果可能不完整。";
 
-/// Which list, and the first and last row of it.
-type Listing = (u64, usize, usize);
+/// Which list, the first and last row of it, and how far to the right a match
+/// can be.
+type Listing = (u64, usize, usize, u64);
 
 /// What the reader looks for.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1232,10 +1236,10 @@ impl Document {
     }
 
     /// What to tell about the search along with a page.
-    pub(super) fn found(&mut self) -> io::Result<Found> {
+    pub(super) fn found(&mut self, width: usize) -> io::Result<Found> {
         let at = self.caret.range();
         let list = match self.finder.list {
-            Some(list) if self.finder.query.is_some() => Some(self.list(list, &at)?),
+            Some(list) if self.finder.query.is_some() => Some(self.list(list, width, &at)?),
             Some(_) => Some(Listed::default()),
             None => None,
         };
@@ -1258,7 +1262,8 @@ impl Document {
         })
     }
 
-    fn list(&mut self, list: List, at: &Range<u64>) -> io::Result<Listed> {
+    fn list(&mut self, list: List, width: usize, at: &Range<u64>) -> io::Result<Listed> {
+        let near = (width.saturating_sub(ROOM) as u64).clamp(BEFORE, NEAR);
         let finder = &mut self.finder;
         let (total, cut, current, first, rows) = {
             let hits = finder.hits.lock().expect("matches");
@@ -1270,7 +1275,7 @@ impl Document {
                 first = first.clamp((row + 1).saturating_sub(list.rows), row);
             }
             let end = (first + list.rows).min(total);
-            let known = Some((finder.version, first, end));
+            let known = Some((finder.version, first, end, near));
             let rows: Vec<_> = if finder.listed.as_ref().map(|l| l.0) == known {
                 Vec::new()
             } else {
@@ -1278,11 +1283,12 @@ impl Document {
             };
             (total, cut, current, first, rows)
         };
-        let key = (finder.version, first, (first + list.rows).min(total));
+        let end = (first + list.rows).min(total);
+        let key = (finder.version, first, end, near);
         if let (Some(buffer), false) = (&self.index, rows.is_empty()) {
             let mut lines = Vec::with_capacity(rows.len());
             for spots in &rows {
-                lines.push(line_of(buffer, spots)?);
+                lines.push(line_of(buffer, spots, near)?);
             }
             finder.listed = Some((key, Arc::new(lines)));
         }
@@ -1345,21 +1351,20 @@ impl Finder {
     }
 }
 
-fn line_of(buffer: &Buffer, spots: &[Range<u64>]) -> io::Result<Line> {
+fn line_of(buffer: &Buffer, spots: &[Range<u64>], near: u64) -> io::Result<Line> {
     let Some(first) = spots.first() else {
         return Ok(Line::default());
     };
     let number = buffer.line(first.start)?;
     let row = buffer.row(number)?;
     let ahead = first.start - row.start;
-    let mut before = if ahead > NEAR { BEFORE } else { ahead };
+    let mut before = if ahead > near { BEFORE } else { ahead };
     // Tabs take more columns than bytes.
     let part = loop {
         let part = buffer.around(row, first.start, before, AFTER)?;
         let at = part.find(first.start);
         let place = part.columns(std::slice::from_ref(&(at..at)));
-        let near = place.iter().all(|s| s.0 <= NEAR as usize);
-        if near || before == 0 {
+        if before == 0 || place.iter().all(|s| s.0 as u64 <= near) {
             break part;
         }
         before /= 2;
