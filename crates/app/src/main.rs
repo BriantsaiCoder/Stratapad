@@ -74,6 +74,8 @@ struct Shown {
     /// so that nothing flickers.
     ending: bool,
     listed: Arc<Vec<Line>>,
+    /// Which list these are from.
+    version: u64,
 }
 
 thread_local! {
@@ -209,6 +211,7 @@ fn show_found(ui: &Pad, found: Found) {
     let new = SHOWN.with_borrow_mut(|shown| {
         let new = shown.listed != list.lines;
         shown.listed = list.lines.clone();
+        shown.version = list.version;
         new
     });
     if new {
@@ -575,8 +578,10 @@ fn connect(ui: &Pad, shell: &Rc<Shell>, typing: bool) {
         .submit(Action::Do(Command::StopSearch)));
     on!(on_list_to, |s, row| s
         .submit(Action::List(row.max(0) as usize)));
-    on!(on_go_match, |s, row| s
-        .submit(Action::Do(Command::GoMatch(row.max(0) as usize))));
+    on!(on_go_match, |s, row| {
+        let list = SHOWN.with_borrow(|shown| shown.version);
+        s.submit(Action::Do(Command::GoMatch(row.max(0) as usize, list)))
+    });
     on!(on_export, |s| s.export());
     ui.on_escape(|text| viewer::escape(&text).into());
     on!(on_clear_marks, |s| s

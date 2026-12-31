@@ -1192,6 +1192,12 @@ fn text_is_found_and_replaced_from_the_keyboard(desk: &Desk) {
     desk.ui.invoke_replace_all("中".into());
     desk.until(|desk| desk.told().contains("已取代 199 筆"));
     press(desk, Key::Escape);
+    // The text has the keys, and closes the bar, too.
+    desk.ui.invoke_open_find(false);
+    desk.ui.invoke_focus_document();
+    desk.rest();
+    press(desk, Key::Escape);
+    assert!(!desk.ui.get_finding());
     let undo = Action::Do(Command::Undo);
     desk.shell.submit(undo);
     desk.shell.submit(Action::Do(Command::Undo));

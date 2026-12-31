@@ -128,7 +128,8 @@ fn matches_are_marked_listed_and_visited_in_a_circle() {
     assert_eq!(desk.frame().found.list.unwrap().current, Some(1));
     assert_eq!(desk.next(false), (14..17, "第 2 / 3 筆".into()));
     // From the list.
-    desk.run(Command::GoMatch(0));
+    let list = desk.doc.finder.version;
+    desk.run(Command::GoMatch(0, list));
     assert_eq!(desk.doc.caret.range(), 0..3);
     // Upper and lower case count once the reader says so.
     let case = Options {
@@ -915,7 +916,7 @@ fn a_match_that_was_just_typed_is_not_passed() {
 }
 
 #[test]
-fn a_tab_behind_another_keeps_no_matches() {
+fn a_search_that_ends_keeps_no_matches() {
     let mut desk = Desk::new("ab ab");
     desk.look("ab", Options::default());
     assert_eq!(desk.doc.finder.hits.lock().unwrap().total(), 2);
@@ -954,17 +955,32 @@ fn nothing_in_the_place_of_nothing_is_no_change() {
 
 #[test]
 fn a_page_does_not_wait_for_all_marks_if_they_take_long() {
-    let mut desk = Desk::new(format!("{}\n", "xa".repeat(30_000)).repeat(4));
+    // Each line alone takes a part of the second on a fast computer, too.
+    let rows = 200;
+    let mut desk = Desk::new(format!("{}\n", "xaxxaaaxaa".repeat(1600)).repeat(rows));
     desk.settle();
-    desk.doc.look_for(&find("x.*y|a", regex()), None, false);
-    let marked = |look: &Look| !look.found.is_empty();
-    let looks = desk.frame().looks;
-    assert!(marked(&looks[0]) && !looks.last().is_some_and(marked));
+    desk.doc
+        .look_for(&find("x[xa]*x[xa]{100}y|a", regex()), None, false);
+    let (view, cancel) = (Viewport { rows, ..VIEW }, AtomicBool::new(false));
+    let frame = desk
+        .doc
+        .frame(view, Spot::Line(1), false, false, true, &cancel);
+    let looks = frame.unwrap().looks;
+    assert_eq!(looks.len(), rows);
+    assert!(!looks[0].found.is_empty() && looks[rows - 1].found.is_empty());
 }
 
 #[test]
 fn a_replacement_that_was_stopped_holds_up_nothing() {
-    let mut desk = Desk::new("01".repeat(100_000));
+    // Without a match, this is a single step that nothing can interrupt. The
+    // text does not repeat itself, so that every character takes its time.
+    let long = if cfg!(debug_assertions) {
+        7_000
+    } else {
+        100_000
+    };
+    let bit = |i: u32| if i.count_ones() & 1 == 0 { '0' } else { '1' };
+    let mut desk = Desk::new((0..long).map(bit).collect::<String>());
     desk.look("[01]*1[01]{5000}[23]", regex());
     let all = Command::ReplaceAll(desk.swap("x"));
     desk.doc.run(vec![all], false).unwrap();
@@ -975,9 +991,9 @@ fn a_replacement_that_was_stopped_holds_up_nothing() {
     desk.doc
         .run(vec![Command::StopSearch, edit], false)
         .unwrap();
-    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(start.elapsed() < Duration::from_millis(300));
     assert!(desk.doc.take_notice().unwrap().contains("已停止全部取代"));
-    assert_eq!(desk.doc.index.as_ref().unwrap().len(), 200_002);
+    assert_eq!(desk.doc.index.as_ref().unwrap().len(), u64::from(long) + 2);
     // The thread still counts.
     assert_eq!(desk.doc.finder.room.0.load(Ordering::Relaxed), 1);
 }
@@ -992,7 +1008,7 @@ fn an_end_that_an_edit_moved_behind_a_match_is_no_other_one() {
         word: false,
     };
     desk.doc.run(vec![cut], false).unwrap();
-    desk.doc.go_match(1);
+    desk.doc.go_match(1, desk.doc.finder.version);
     assert_eq!(desk.doc.caret.range(), 1..1);
     desk.run(Command::ReplaceNext(desk.swap("x"), ROWS));
     assert_eq!(desk.text(), "a");
@@ -1005,4 +1021,58 @@ fn a_part_of_a_character_shows_as_selected() {
     assert_eq!(desk.next(true).0, 1..2);
     let looks = desk.frame().looks;
     assert_eq!(looks[0].select, Some((1, 2)));
+}
+
+#[test]
+fn a_row_of_a_former_list_leads_nowhere() {
+    let mut desk = Desk::new("ab\nab\nab");
+    let list = desk.look("ab", Options::default()).found.list.unwrap();
+    assert!(desk.doc.select(0..2));
+    desk.run(Command::Insert("x".into()));
+    let at = desk.doc.caret.range();
+    let told = desk.run(Command::GoMatch(1, list.version)).notice;
+    assert!(told.unwrap().contains("再選一次"));
+    assert_eq!(desk.doc.caret.range(), at);
+    let list = desk.frame().found.list.unwrap();
+    desk.run(Command::GoMatch(1, list.version));
+    assert_eq!(desk.doc.caret.range(), 5..7);
+}
+
+#[test]
+fn the_next_match_after_a_replacement_is_one_of_the_list() {
+    let mut desk = Desk::new("aaaaa");
+    desk.look("aa", Options::default());
+    assert_eq!(desk.next(true).0, 0..2);
+    let one = Command::ReplaceNext(desk.swap("a"), ROWS);
+    desk.doc.run(vec![one], false).unwrap();
+    desk.settle();
+    assert_eq!(
+        (desk.text().as_str(), desk.doc.caret.range()),
+        ("aaaa", 2..4)
+    );
+}
+
+#[test]
+fn the_caret_is_at_the_same_end_after_undoing_everything() {
+    let mut desk = Desk::new("ab ab");
+    desk.look("ab", Options::default());
+    assert!(desk.doc.select(3..3));
+    let to = crate::editor::Go::Home;
+    desk.run(Command::Go { to, select: true });
+    assert!(desk.doc.caret.ends().start > desk.doc.caret.ends().end);
+    desk.run(Command::ReplaceAll(desk.swap("x")));
+    desk.run(Command::Undo);
+    assert!(desk.doc.caret.ends().start > desk.doc.caret.ends().end);
+}
+
+#[test]
+fn a_page_reads_only_so_much_of_characters_without_a_width() {
+    let mut desk = Desk::new(format!("x{}\nx", "\u{200b}".repeat(1 << 17)));
+    desk.look("\u{200b}", Options::default());
+    let looks = desk.frame().looks;
+    assert!(looks[0].found.len() <= 1, "{}", looks[0].found.len());
+    let index = desk.doc.index.as_mut().unwrap();
+    let never = AtomicBool::new(false);
+    let rows = index.excerpts(VIEW, &never).unwrap();
+    assert!(rows[0].text().len() < 3 << 17 && rows[0].cut.1);
 }

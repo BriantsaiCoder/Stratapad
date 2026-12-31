@@ -59,6 +59,7 @@ pub struct Found {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Listed {
+    pub version: u64,
     pub first: usize,
     pub total: usize,
     pub lines: Arc<Vec<Line>>,
@@ -317,6 +318,7 @@ impl Finder {
     /// Go on with the task of a document that is read again.
     pub(super) fn take_over(&mut self, old: &mut Self) {
         std::mem::swap(&mut self.task, &mut old.task);
+        self.version = old.version + 1;
     }
 
     /// The matches follow an edit until the text rests.
@@ -482,6 +484,10 @@ impl Finder {
         else {
             return false;
         };
+        if here == line {
+            // Another match can cover its start now. A search finds it soon.
+            return false;
+        }
         let (text, range) = (buffer.now(), span(hit));
         let found = within(self.room, move |cancel| {
             // Only there the edit can have made another one.
@@ -748,7 +754,10 @@ impl Document {
     }
 
     /// Go to the first match of a row in the list.
-    pub(super) fn go_match(&mut self, row: usize) {
+    pub(super) fn go_match(&mut self, row: usize, list: u64) {
+        if self.finder.version != list {
+            return self.tell("搜尋結果剛剛更新。請再選一次。");
+        }
         let hit = {
             let hits = self.finder.hits.lock().expect("matches");
             if row < hits.rows() {
@@ -1060,7 +1069,7 @@ impl Document {
         if !buffer.dirty() {
             self.places = (self.caret.at, buffer.marks.clone());
         }
-        let after = match buffer.replace(new, self.caret.range(), self.caret.at) {
+        let after = match buffer.replace(new, self.caret.ends(), self.caret.at) {
             Ok(after) => after,
             Err(e) => {
                 self.tell(SAME);
@@ -1101,12 +1110,10 @@ impl Document {
                 if late() {
                     return Vec::new();
                 }
-                let shown = |at: usize| stratapad_core::columns(&text[..at]);
                 let found = query.find(text, (false, false), cancel);
-                found
-                    .iter()
-                    .map(|m| (shown(m.start), shown(m.end)))
-                    .collect()
+                let mut spots = stratapad_core::spans(text, 0, &found);
+                spots.dedup();
+                spots
             };
             return Ok(page.rows.iter().map(row).collect());
         };
@@ -1124,7 +1131,10 @@ impl Document {
                 true => (view.left..=right).contains(&s.0),
                 false => s.1 > view.left && s.0 < right,
             });
-            inside.map(|s| (shown(s.0), shown(s.1))).collect()
+            let mut spots: Vec<_> = inside.map(|s| (shown(s.0), shown(s.1))).collect();
+            // Many can be in one place if their characters have no width.
+            spots.dedup();
+            spots
         };
         let found = buffer.excerpts(view, cancel)?.iter().map(row).collect();
         if cancel.load(Ordering::Relaxed) {
@@ -1190,6 +1200,7 @@ impl Document {
         }
         let lines = finder.listed.as_ref().filter(|listed| listed.0 == key);
         Ok(Listed {
+            version: key.0,
             first,
             total,
             lines: lines.map(|listed| listed.1.clone()).unwrap_or_default(),

@@ -76,8 +76,8 @@ pub enum Command {
     /// Replace the selected match and go to the next one.
     ReplaceNext(Swap, Rows),
     ReplaceAll(Swap),
-    /// Go to a row in the list of matches.
-    GoMatch(usize),
+    /// Go to a row in the list of matches, which was this version.
+    GoMatch(usize, u64),
     /// Stop searching, replacing or exporting.
     StopSearch,
     /// Write the lines with a match to a file. If there is one already, it has
@@ -207,6 +207,11 @@ impl Caret {
         let at = buffer.at(line.clamp(1, buffer.lines()), column)?;
         self.jump(at, false);
         self.settle(buffer)
+    }
+
+    /// The selection from its fixed end to the caret.
+    pub fn ends(&self) -> Range<u64> {
+        self.anchor..self.head
     }
 
     pub fn select(&mut self, buffer: &mut Buffer, range: Range<u64>) -> io::Result<()> {

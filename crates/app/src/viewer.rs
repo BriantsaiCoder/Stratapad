@@ -671,7 +671,7 @@ impl Document {
                 Command::FindNext { forward, rows } => self.find_next(forward, rows, follow),
                 Command::ReplaceNext(new, rows) => self.replace_next(&new, rows, follow),
                 Command::ReplaceAll(new) => self.replace_all(&new, follow),
-                Command::GoMatch(row) => self.go_match(row),
+                Command::GoMatch(row, list) => self.go_match(row, list),
                 Command::StopSearch => self.stop_search(),
                 Command::Export { path, old, open } => self.export(path, old, open),
                 command => {

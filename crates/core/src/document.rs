@@ -17,7 +17,7 @@ mod page;
 mod save;
 mod text;
 pub use buffer::{Buffer, Change, Edit, Excerpt, Row};
-pub use page::{Page, Viewport};
+pub use page::{Page, Viewport, spans};
 pub use save::{Expected, Format, SaveError, Saved, Snapshot, Stamp};
 pub use text::{Chunk, Replacement, Spot};
 

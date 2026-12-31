@@ -168,5 +168,5 @@ mod tests {
 mod document;
 pub use document::{
     Buffer, Change, Chunk, Drive, Edit, Eol, Excerpt, Expected, FileSource, Format, IndexJob,
-    LineIndex, Page, Replacement, Row, SaveError, Saved, Snapshot, Spot, Stamp, Viewport,
+    LineIndex, Page, Replacement, Row, SaveError, Saved, Snapshot, Spot, Stamp, Viewport, spans,
 };

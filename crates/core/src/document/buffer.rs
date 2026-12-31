@@ -165,23 +165,7 @@ impl Excerpt {
     }
     /// The columns that parts of the text take. The parts are in order.
     pub fn columns(&self, parts: &[Range<usize>]) -> Vec<(usize, usize)> {
-        let text = self.text();
-        let (mut column, mut at) = (self.column, 0);
-        // The start of the character that holds the position, or its end.
-        let mut reach = |to: usize, whole: bool| {
-            for (i, g) in text[at..].grapheme_indices(true) {
-                let next = at + i + g.len();
-                if at + i >= to || !whole && next > to {
-                    at += i;
-                    return column;
-                }
-                column += page::cell_width(g, column);
-            }
-            at = text.len();
-            column
-        };
-        let part = |part: &Range<usize>| (reach(part.start, false), reach(part.end, true));
-        parts.iter().map(part).collect()
+        page::spans(self.text(), self.column, parts)
     }
 }
 
@@ -1114,8 +1098,9 @@ impl Buffer {
             (column, from) = cells[first.saturating_sub(1)];
             to = cells.get(last + 1).map_or(row.end, |c| c.1);
         }
-        let slice = self.slice(block, from, to, u64::MAX, cancel)?;
-        let cut = (from > row.start, to < row.end);
+        // Characters without a width can fill any number of bytes.
+        let slice = self.slice(block, from, to, 4 * SAMPLE as u64, cancel)?;
+        let cut = (from > row.start, slice.end < row.end);
         Ok(Excerpt { slice, column, cut })
     }
 

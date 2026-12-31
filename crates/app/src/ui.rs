@@ -371,6 +371,11 @@ slint::slint! {
         callback edge(bool);
         callback typed(string);
         callback key(string, KeyboardModifiers) -> bool;
+        // A key while the document has the focus.
+        function press(text: string, modifiers: KeyboardModifiers) -> bool {
+            if (text == Key.Escape && root.finding) { root.close-find(); return true; }
+            return root.key(text, modifiers);
+        }
         callback point(int, int, bool);
         callback word(int, int);
         callback save-done(int, int, string, bool);
@@ -810,7 +815,7 @@ slint::slint! {
                     }
                 }
                 nav := FocusScope {
-                    key-pressed(ev) => { root.key(ev.text, ev.modifiers) ? accept : reject }
+                    key-pressed(ev) => { root.press(ev.text, ev.modifiers) ? accept : reject }
                 }
                 // Invisible. It receives typed text and tells the input method where the caret is.
                 proxy := TextInput {
@@ -823,7 +828,7 @@ slint::slint! {
                     single-line: true;
                     horizontal-alignment: left;
                     vertical-alignment: center;
-                    key-pressed(ev) => { root.key(ev.text, ev.modifiers) ? accept : reject }
+                    key-pressed(ev) => { root.press(ev.text, ev.modifiers) ? accept : reject }
                     edited => {
                         let text = self.text;
                         self.text = "";
