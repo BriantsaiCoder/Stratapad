@@ -161,6 +161,20 @@ fn replaced_ranges_are_one_step_and_an_empty_line_can_close() {
 }
 
 #[test]
+fn a_new_text_that_ends_within_a_character_is_refused() {
+    sample(b"axb", |path| {
+        let (never, done) = (AtomicBool::new(false), AtomicU64::new(0));
+        for text in [1, 4] {
+            let (start, len) = (1, 1);
+            let spot = Spot { start, len, text };
+            let now = open(path, "utf-8").now();
+            let new = now.replace(&[spot], "中".into(), &never, &done);
+            assert_eq!(new.err().unwrap().kind(), io::ErrorKind::InvalidInput);
+        }
+    });
+}
+
+#[test]
 fn a_long_text_for_one_range_comes_in_pieces() {
     sample(b"axb", |path| {
         let mut buffer = open(path, "utf-8");

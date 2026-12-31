@@ -426,6 +426,9 @@ impl Snapshot {
         self.pieces.is_empty()
     }
 
+    /// A line with this many bytes or more can come in several parts.
+    pub const LONG: u64 = LONG[0] as u64;
+
     /// Prepare to replace many ranges at once. They are in order, do not
     /// overlap and touch no line ending. `text` holds what comes instead, all
     /// in one, without line endings. Only the text of a `Buffer` knows its lines.
@@ -452,6 +455,9 @@ impl Snapshot {
             plan.go(spot.start, true, cancel)?;
             plan.go(spot.start + u64::from(spot.len), false, cancel)?;
             let end = at + spot.text as usize;
+            if !text.is_char_boundary(end) {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
             while at < end {
                 let to = text.floor_char_boundary((at + TYPED).min(end));
                 plan.push(Piece {

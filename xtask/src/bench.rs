@@ -119,6 +119,13 @@ pub fn search(
         "kept_bytes=unavailable peak_bytes=unavailable".into()
     };
     let first = first.map_or("none".into(), |ms| format!("{ms:.3}"));
+    // The app knows the encoding from the whole file. To find it out before the
+    // search would warm the cache, so look only now whether this was the same.
+    let index = doc.start_index().and_then(|job| job.finish(&doc));
+    if index.map_err(|e| file_error("index", path, e))?.encoding != doc.encoding() {
+        let why = "the start of the file does not show its encoding";
+        return Err(io::Error::new(io::ErrorKind::InvalidData, why));
+    }
     writeln!(
         out,
         "bytes={} matches={} rows={} first_ms={first} search_ms={elapsed:.3} {memory}",

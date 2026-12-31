@@ -274,7 +274,7 @@ fn a_match_never_splits_a_character() {
         let bytes = query("(?-u:.)", REGEX);
         assert_eq!(all(&search(&bytes, buffer)), [3..4, 5..6]);
         assert_eq!(
-            bytes.find("中b", (false, false), &NEVER),
+            bytes.find("中b", (false, false), || false),
             std::slice::from_ref(&(3..4))
         );
         let second = query("(?-u:[\\x80-\\xbf]b)", REGEX);
@@ -394,7 +394,7 @@ fn a_long_line_is_searched_like_a_short_one() {
             let mut start = 0;
             let mut want = Vec::new();
             for line in text.split("\r\n") {
-                let found = query.find(line, (false, false), &NEVER);
+                let found = query.find(line, (false, false), || false);
                 want.extend(
                     found
                         .iter()
@@ -456,8 +456,11 @@ fn a_match_in_a_long_line_is_whole() {
 #[test]
 fn looking_for_matches_in_a_line_can_be_stopped() {
     let query = query("x.*y|a", REGEX);
-    let find = |stop| query.find("xaxa", (false, false), &AtomicBool::new(stop));
+    let find = |stop| query.find("xaxa", (false, false), || stop);
     assert_eq!((find(false).len(), find(true).len()), (2, 0));
+    let looks = Cell::new(0);
+    let once = || looks.replace(looks.get() + 1) > 0;
+    assert_eq!(query.find("xaxa", (false, false), once).len(), 1);
 }
 
 /// The library only asks for the sides of a match, so the two ways to look for
@@ -470,7 +473,7 @@ fn a_literal_word_is_the_same_as_in_a_pattern() {
             word: true,
             ..PLAIN
         };
-        let find = |options| query(wanted, options).find(text, (false, false), &NEVER);
+        let find = |options| query(wanted, options).find(text, (false, false), || false);
         assert_eq!(
             find(word),
             find(Options {
@@ -522,7 +525,7 @@ proptest! {
                 width: 999,
             };
             for part in buffer.excerpts(whole, &NEVER).unwrap() {
-                let found = query.find(part.text(), part.cut, &NEVER);
+                let found = query.find(part.text(), part.cut, || false);
                 want.extend(found.iter().map(|m| part.offset(m.start)..part.offset(m.end)));
             }
             assert_eq!(all(&found), want, "{pattern} in {text:?} with {typed:?}");

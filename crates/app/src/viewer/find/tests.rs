@@ -560,7 +560,30 @@ fn a_very_long_match_is_replaced_if_all_of_it_is_known() {
     desk.next(true);
     let one = Command::ReplaceNext(desk.swap("x"), ROWS);
     assert!(desk.run(one).notice.unwrap().contains("內容太長"));
+    // The rest of the line looks like another one.
+    assert_eq!(desk.next(true).0, 16 << 20..17 << 20);
+    let one = Command::ReplaceNext(desk.swap("x"), ROWS);
+    assert!(desk.run(one).notice.unwrap().contains("內容太長"));
     assert_eq!(desk.text().len(), 17 << 20);
+}
+
+#[test]
+fn a_file_that_turns_out_to_be_no_text_is_not_searched() {
+    let mut desk = Desk::new([&b"ab\n".repeat(200_000)[..], b"\0"].concat());
+    let list = Some(List { first: 0, rows: 5 });
+    desk.doc
+        .look_for(&find("ab", Options::default()), list, false);
+    assert!(desk.doc.finder.query.is_some());
+    let start = Instant::now();
+    while desk.doc.finder.query.is_some() {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        desk.frame();
+        desk.doc.advance().unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let frame = desk.frame();
+    assert_eq!(frame.found.note, "二進位檔不能搜尋");
+    assert!(frame.found.wrong && frame.looks.iter().all(|look| look.found.is_empty()));
 }
 
 #[test]

@@ -511,6 +511,13 @@ fn a_long_row_is_edited_far_from_its_start() {
     });
 }
 
+#[test]
+fn parts_of_one_character_take_the_same_columns() {
+    let parts = [0..1, 1..3, 3..3, 3..4, 4..5];
+    let spans = crate::spans("e\u{301}z\t", 2, &parts);
+    assert_eq!(spans, [(2, 3), (2, 3), (3, 3), (3, 4), (4, 8)]);
+}
+
 /// The end of an edited piece can leave a slice less room than a character has.
 #[test]
 fn a_long_row_is_measured_in_whole_characters() {

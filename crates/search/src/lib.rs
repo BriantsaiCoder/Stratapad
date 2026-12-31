@@ -158,7 +158,8 @@ impl Walk<'_> {
         let range = chunk.range.clone();
         let splits = |at| chunk.splits(at);
         let query = self.query;
-        let Some(end) = query.scan(chunk.text, range, last, &splits, self.cancel, each) else {
+        let stop = || self.cancel.load(Ordering::Relaxed);
+        let Some(end) = query.scan(chunk.text, range, last, &splits, stop, each) else {
             return start;
         };
         self.end = Some(chunk.offset(end));
@@ -274,15 +275,15 @@ impl Query {
         !word(&text[before..start]) && !word(&text[end..after])
     }
 
-    /// None also if it was cancelled.
+    /// None also if it was stopped.
     fn find_at(
         &self,
         text: &[u8],
         mut at: usize,
         splits: &dyn Fn(usize) -> bool,
-        cancel: &AtomicBool,
+        stop: impl Fn() -> bool,
     ) -> Option<Match> {
-        while !cancel.load(Ordering::Relaxed) {
+        while !stop() {
             let found = self.matcher.find_at(text, at).ok()??;
             if self.accepts(text, &found, splits) {
                 return Some(found);
@@ -300,12 +301,12 @@ impl Query {
         range: Range<usize>,
         mut last: Option<usize>,
         splits: &dyn Fn(usize) -> bool,
-        cancel: &AtomicBool,
+        stop: impl Fn() -> bool,
         mut each: impl FnMut(Range<usize>) -> bool,
     ) -> Option<usize> {
         let mut at = range.start;
         while at <= text.len()
-            && let Some(m) = self.find_at(text, at, splits, cancel)
+            && let Some(m) = self.find_at(text, at, splits, &stop)
             && m.start() < range.end
         {
             let (start, end) = (m.start(), m.end());
@@ -326,8 +327,13 @@ impl Query {
     }
 
     /// The matches in a line, or in a part that is `cut` at its start or end.
-    /// It is not all of them if that was cancelled.
-    pub fn find(&self, text: &str, cut: (bool, bool), cancel: &AtomicBool) -> Vec<Range<usize>> {
+    /// It is not all of them if that was stopped, which works between two.
+    pub fn find(
+        &self,
+        text: &str,
+        cut: (bool, bool),
+        stop: impl Fn() -> bool,
+    ) -> Vec<Range<usize>> {
         let (mut found, end) = (Vec::new(), text.len());
         // With another character at a cut, no line starts or ends there.
         let longer = cut.1.then(|| format!("{text}\0"));
@@ -338,7 +344,7 @@ impl Query {
             0
         };
         let (all, splits) = (first..text.len() + 1, |at| !text.is_char_boundary(at));
-        self.scan(text.as_bytes(), all, None, &splits, cancel, |m| {
+        self.scan(text.as_bytes(), all, None, &splits, stop, |m| {
             if m.start < end || !cut.1 {
                 found.push(m.start..m.end.min(end));
             }
@@ -416,13 +422,16 @@ impl Query {
         cancel: &AtomicBool,
         mut then: impl FnMut(&Chunk, Range<usize>) -> Result<T, ReplaceError>,
     ) -> Result<Option<T>, ReplaceError> {
-        let mut result = Ok(None);
+        let (mut result, mut cut) = (Ok(None), false);
         document.read_at((line, start), cancel, self.open, |chunk| {
+            // The search took the line in parts then, and not this one.
+            let long = |end| chunk.offset(end) - line >= Snapshot::LONG;
+            cut |= chunk.cut || long(chunk.text.len());
             let end = chunk.range.end;
             if end <= chunk.text.len() && chunk.offset(end) <= start {
                 return ControlFlow::Continue(end);
             }
-            if self.open && chunk.cut {
+            if self.open && cut {
                 result = Err(ReplaceError::LongLine(start));
                 return ControlFlow::Break(());
             }

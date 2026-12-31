@@ -1106,7 +1106,7 @@ impl Document {
                     buffer.marks.split_off(&(buffer.lines() + 1));
                     self.index = Some(buffer);
                 }
-                Err(_) if self.source.binary() => {}
+                Err(_) if self.source.binary() => _ = self.no_text(),
                 Err(e) => return Err(e),
             }
             return Ok(true);

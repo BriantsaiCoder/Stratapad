@@ -596,17 +596,28 @@ impl Document {
                 return;
             }
         }
-        if self.source.binary() {
-            finder.wrong = "二進位檔不能搜尋".into();
-            finder.query = None;
+        if self.no_text() {
             return;
         }
+        let finder = &mut self.finder;
         let rest = if self.source.bytes() > QUICK {
             TYPING
         } else {
             Duration::ZERO
         };
         finder.due = Some(Instant::now() + rest);
+    }
+
+    /// Give up if this is no text. That can turn out during the search, too.
+    pub(super) fn no_text(&mut self) -> bool {
+        let finder = &mut self.finder;
+        if !self.source.binary() || finder.query.is_none() {
+            return false;
+        }
+        finder.clear();
+        (finder.query, finder.due, finder.going) = (None, None, None);
+        finder.wrong = "二進位檔不能搜尋".into();
+        true
     }
 
     /// Go on with whatever runs in the background. Return whether there is
@@ -1100,7 +1111,7 @@ impl Document {
         };
         // What is left without marks after that would hold up everything else.
         let start = Instant::now();
-        let late = || start.elapsed() > PATIENCE;
+        let late = || cancel.load(Ordering::Relaxed) || start.elapsed() > PATIENCE;
         let index = self
             .index
             .as_mut()
@@ -1110,7 +1121,7 @@ impl Document {
                 if late() {
                     return Vec::new();
                 }
-                let found = query.find(text, (false, false), cancel);
+                let found = query.find(text, (false, false), late);
                 let mut spots = stratapad_core::spans(text, 0, &found);
                 spots.dedup();
                 spots
@@ -1123,7 +1134,7 @@ impl Document {
             }
             let shown = |at: usize| at.saturating_sub(view.left).min(view.width);
             let spots = part
-                .columns(&query.find(part.text(), part.cut, cancel))
+                .columns(&query.find(part.text(), part.cut, late))
                 .into_iter();
             let right = view.left + view.width;
             // One without text is a line, which can be at either edge.
