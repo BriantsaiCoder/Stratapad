@@ -1391,4 +1391,11 @@ fn typing_over_a_match_takes_all_of_a_character() {
     type_x("\u{301}", 1, "axb");
     // The third place without text is between the letter and its accent.
     type_x("q*", 2, "axe\u{301}b");
+    // A copy takes all of it as well, and the match can still be replaced.
+    let mut desk = Desk::new("ae\u{301}b");
+    desk.look("e", regex());
+    desk.next(true);
+    let doc = &mut desk.doc;
+    let whole = doc.caret.whole(doc.index.as_mut().unwrap()).unwrap();
+    assert!(whole == (1..4) && doc.caret.range() == (1..2) && doc.on_match());
 }

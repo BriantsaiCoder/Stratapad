@@ -1149,12 +1149,9 @@ fn press(desk: &Desk, key: impl Into<SharedString>) {
     window.dispatch_event(KeyReleased { text });
 }
 
-fn with_shift(desk: &Desk, key: impl Into<SharedString>) {
-    use slint::platform::{
-        Key,
-        WindowEvent::{KeyPressed, KeyReleased},
-    };
-    let text: SharedString = Key::Shift.into();
+fn with(desk: &Desk, held: slint::platform::Key, key: impl Into<SharedString>) {
+    use slint::platform::WindowEvent::{KeyPressed, KeyReleased};
+    let text: SharedString = held.into();
     let window = desk.ui.window();
     window.dispatch_event(KeyPressed { text: text.clone() });
     press(desk, key);
@@ -1202,7 +1199,7 @@ fn text_is_found_and_replaced_from_the_keyboard(desk: &Desk) {
     desk.until(|desk| noted(desk, "共 200 筆"));
     press(desk, Key::Return);
     desk.until(|desk| noted(desk, "第 1 / 200 筆"));
-    with_shift(desk, Key::Return);
+    with(desk, Key::Shift, Key::Return);
     desk.until(|desk| noted(desk, "第 200 / 200 筆（從結尾繼續）"));
     assert_eq!(desk.ui.get_caret_column(), 3);
     // The next key belongs to the field, not to the match.
@@ -1294,6 +1291,20 @@ fn the_list_of_matches_leads_to_their_lines(desk: &Desk) {
     desk.rest();
     assert!(desk.told().contains("沒有取代") && !desk.dirty(a));
     desk.until(|desk| desk.ui.get_list_total() == 200);
+    // The same goes for a text that is read again.
+    desk.shell.reload("".into());
+    desk.ui.invoke_replace_all("x".into());
+    desk.rest();
+    desk.until(|desk| !unanswered(desk, a) && desk.ui.get_list_total() == 200);
+    assert!(!desk.dirty(a));
+    // While the list has the keys, none of them takes the match out of the text.
+    desk.ui.invoke_go_match(3);
+    desk.until(|desk| at(desk, 4));
+    desk.ui.invoke_focus_list();
+    with(desk, Key::Control, "x");
+    desk.rest();
+    desk.until(|desk| !unanswered(desk, a));
+    assert!(!desk.dirty(a) && !desk.told().contains("剪貼簿"));
     desk.shell.close(vec![a, b], false);
     desk.rest();
     assert!(!desk.ui.get_listed());

@@ -220,10 +220,10 @@ impl Caret {
     /// A match can start or end in a character, also when the search is over. The
     /// page shows all of that as selected, so an edit by hand and a copy take all of it.
     /// What was just typed can be in one, too, and the next letter comes after it.
-    pub fn take_whole(&mut self, buffer: &mut Buffer) -> io::Result<()> {
+    pub fn whole(&self, buffer: &mut Buffer) -> io::Result<Range<u64>> {
         let range = self.range();
         if range.is_empty() && !self.found {
-            return Ok(());
+            return Ok(range);
         }
         let start = buffer.edge(range.start, false)?;
         let end = if range.is_empty() {
@@ -231,8 +231,13 @@ impl Caret {
         } else {
             buffer.edge(range.end, true)?
         };
-        if (start..end) != range {
-            self.select(buffer, start..end)?;
+        Ok(start..end)
+    }
+
+    pub fn take_whole(&mut self, buffer: &mut Buffer) -> io::Result<()> {
+        let whole = self.whole(buffer)?;
+        if whole != self.range() {
+            self.select(buffer, whole)?;
         }
         Ok(())
     }
@@ -345,8 +350,9 @@ impl Caret {
         Ok(None)
     }
 
-    fn copy(&self, buffer: &Buffer, window: isize) -> io::Result<Option<&'static str>> {
-        let range = self.range();
+    /// The selection stays as it is, or a match would not be known any more.
+    fn copy(&self, buffer: &mut Buffer, window: isize) -> io::Result<Option<&'static str>> {
+        let range = self.whole(buffer)?;
         if range.is_empty() {
             return Ok(None);
         }

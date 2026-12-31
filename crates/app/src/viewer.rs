@@ -243,7 +243,7 @@ pub struct Frame {
     pub log: bool,
     pub following: bool,
     pub looks: Vec<Look>,
-    /// The line and column of the caret while the text can be edited.
+    /// The line and column of the caret while the page shows it.
     pub caret: Option<(u64, usize)>,
     pub selected: Option<String>,
     /// Why the text cannot be edited.
@@ -677,7 +677,7 @@ impl Document {
                 Command::StopSearch => self.stop_search(),
                 Command::Export { path, asked, open } => self.export(path, asked, open),
                 command => {
-                    let whole = command.edits() || matches!(command, Command::Copy(_));
+                    let whole = command.edits();
                     self.apply(command, whole, follow);
                 }
             }

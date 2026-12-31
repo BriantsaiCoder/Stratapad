@@ -472,9 +472,9 @@ slint::slint! {
                 if !root.mac: MenuItem { enabled: root.text-keys && root.editable; title: "重做"; shortcut: @keys(Control + Y); activated => { root.run("redo"); } }
                 if root.mac: MenuItem { enabled: root.text-keys && root.editable; title: "重做"; shortcut: @keys(Control + Shift + Z); activated => { root.run("redo"); } }
                 MenuSeparator { }
-                MenuItem { enabled: root.text-keys && root.editable; title: "剪下"; shortcut: @keys(Control + X); activated => { root.run("cut"); } }
+                MenuItem { enabled: root.text-keys && root.editable && !results.has-focus; title: "剪下"; shortcut: @keys(Control + X); activated => { root.run("cut"); } }
                 MenuItem { enabled: root.text-keys; title: "複製"; shortcut: @keys(Control + C); activated => { root.run("copy"); } }
-                MenuItem { enabled: root.text-keys && root.editable; title: "貼上"; shortcut: @keys(Control + V); activated => { root.run("paste"); } }
+                MenuItem { enabled: root.text-keys && root.editable && !results.has-focus; title: "貼上"; shortcut: @keys(Control + V); activated => { root.run("paste"); } }
                 MenuItem { enabled: root.text-keys; title: "全選"; shortcut: @keys(Control + A); activated => { root.run("all"); } }
                 MenuSeparator { }
                 MenuItem { enabled: root.ready && root.free; title: root.editable ? "改為唯讀" : "允許編輯"; activated => { root.allow(!root.editable); } }
