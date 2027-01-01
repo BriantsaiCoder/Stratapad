@@ -37,16 +37,6 @@ pub(super) struct Hunt {
     began: Option<Instant>,
 }
 
-/// The largest file in bytes. Nothing means that every size will do.
-fn most(megabytes: &str) -> Option<Option<u64>> {
-    let text = megabytes.trim();
-    if text.is_empty() {
-        return Some(None);
-    }
-    let most: u64 = text.parse().ok().filter(|most| *most > 0)?;
-    Some(Some(most.saturating_mul(1024 * 1024)))
-}
-
 fn hit(row: &Row) -> ui::Hit {
     match row {
         Row::Head(text, open) => ui::Hit {
@@ -101,11 +91,6 @@ impl Shell {
 
     pub fn hunt(&self) {
         let Some(ui) = self.ui() else { return };
-        let Some(most) = most(&ui.get_far_most()) else {
-            ui.set_far_note("檔案大小上限請輸入大於 0 的整數（MB），留空表示不限。".into());
-            ui.set_far_wrong(true);
-            return;
-        };
         let find = Arc::new(Find {
             text: ui.get_far_query().into(),
             options: Options {
@@ -120,7 +105,7 @@ impl Shell {
             names: ui.get_far_names().into(),
             deep: ui.get_far_deep(),
             tracked: ui.get_far_tracked(),
-            most,
+            most: ui.get_far_most().into(),
         };
         hunt.chosen |= !place.folder.as_os_str().is_empty();
         hunt.began = Some(Instant::now());
@@ -265,15 +250,5 @@ impl Hunt {
     /// Stop it and return its thread to wait for.
     pub(super) fn close(&mut self) -> Option<std::thread::JoinHandle<()>> {
         self.folder.take().map(Folder::close)
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn the_largest_size_is_a_number_of_megabytes_or_nothing() {
-    assert_eq!(most(" "), Some(None));
-    assert_eq!(most(" 100 "), Some(Some(100 << 20)));
-    for wrong in ["0", "-1", "1.5", "x"] {
-        assert_eq!(most(wrong), None, "{wrong}");
     }
 }

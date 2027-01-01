@@ -38,8 +38,18 @@ pub struct Place {
     pub names: String,
     pub deep: bool,
     pub tracked: bool,
-    /// The largest file, in bytes.
-    pub most: Option<u64>,
+    /// The largest file, in megabytes as somebody wrote it.
+    pub most: String,
+}
+
+/// The largest file in bytes. Nothing means that every size will do.
+fn most(megabytes: &str) -> Option<Option<u64>> {
+    let text = megabytes.trim();
+    if text.is_empty() {
+        return Some(None);
+    }
+    let most: u64 = text.parse().ok().filter(|most| *most > 0)?;
+    Some(Some(most.saturating_mul(1024 * 1024)))
 }
 
 /// A row on screen.
@@ -492,6 +502,10 @@ impl Desk {
             self.wrong = "請先選擇要搜尋的資料夾。".into();
             return;
         }
+        let Some(most) = most(&place.most) else {
+            self.wrong = "檔案大小上限請輸入大於 0 的整數（MB），留空表示不限。".into();
+            return;
+        };
         let query = match Query::new(&find.text, find.options) {
             Ok(query) => query,
             Err(e) => {
@@ -525,7 +539,7 @@ impl Desk {
             names,
             deep: place.deep,
             tracked: place.tracked,
-            most: place.most,
+            most,
         };
         let query = Arc::new(query);
         self.waiting = Some(Next { find, query, scope });

@@ -1483,12 +1483,22 @@ fn the_search_in_a_folder_needs_no_document(desk: &Desk) {
     desk.shell.state.borrow_mut().hunt.choose(&desk.dir);
     desk.ui.set_far_most("x".into());
     press(desk, Key::Return);
-    assert!(desk.ui.get_far_note().contains("大於 0 的整數"));
+    desk.until(|desk| desk.ui.get_far_note().contains("大於 0 的整數"));
     desk.ui.set_far_most("".into());
     desk.ui.set_far_names("*.txt".into());
     press(desk, Key::Return);
     desk.until(|desk| desk.ui.get_far() && !desk.ui.get_far_busy());
     assert_eq!(desk.ui.get_far_total(), 2);
+    // What is wrong stays in view while somebody goes through the last results.
+    desk.ui.set_far_most("0".into());
+    press(desk, Key::Return);
+    desk.until(|desk| desk.ui.get_far_wrong());
+    desk.ui.set_far_current(1);
+    desk.shell.far_moved();
+    desk.rest();
+    assert_eq!(desk.ui.get_far_current(), 1);
+    assert!(desk.ui.get_far_wrong() && desk.ui.get_far_note().contains("大於 0 的整數"));
+    desk.ui.set_far_most("".into());
     // It stays when the last document goes.
     let id = desk.open("b.txt");
     desk.shell.close(vec![id], false);

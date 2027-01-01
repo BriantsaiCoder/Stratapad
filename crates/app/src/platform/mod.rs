@@ -588,10 +588,10 @@ pub fn pick_folder(
                 CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
             let options = dialog.GetOptions()?;
             dialog.SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR)?;
-            // It may be gone, and then the system knows a better place.
+            // Without it the system knows a better place.
             let begin = windows::core::HSTRING::from(begin);
             if let Ok(begin) = SHCreateItemFromParsingName::<_, _, IShellItem>(&begin, None) {
-                dialog.SetFolder(&begin)?;
+                let _ = dialog.SetFolder(&begin);
             }
             dialog.Show(Some(owner))?;
             let name = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;

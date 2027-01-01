@@ -174,6 +174,9 @@ fn a_mistake_leaves_the_last_results_alone() {
     let folder = desk.path("a.txt");
     assert!(wrong("hit", Place { folder, ..place }).contains("不是資料夾"));
     assert!(wrong("hit", Place::default()).contains("請先選擇"));
+    let place = desk.place();
+    let most = "0".into();
+    assert!(wrong("hit", Place { most, ..place }).contains("大於 0 的整數"));
     let after = desk.search("none");
     assert_eq!((after.nth, after.total), (before.nth + 1, 0));
     assert_eq!(
@@ -355,4 +358,13 @@ fn what_cannot_be_read_is_at_the_end_and_rows_move_with_their_files() {
     results.toggle(0);
     assert_eq!(results.total(), 5);
     assert!(matches!(results.seen(4..5)[..], [Seen::Failures(false)]));
+}
+
+#[test]
+fn the_largest_size_is_a_number_of_megabytes_or_nothing() {
+    assert_eq!(most(" "), Some(None));
+    assert_eq!(most(" 100 "), Some(Some(100 << 20)));
+    for wrong in ["0", "-1", "1.5", "x"] {
+        assert_eq!(most(wrong), None, "{wrong}");
+    }
 }

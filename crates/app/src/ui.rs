@@ -1032,7 +1032,7 @@ slint::slint! {
                     visible: root.far-wrong;
                     y: parent.height - self.height;
                     width: parent.width - 6px;
-                    height: self.visible ? min(told.preferred-height + 16px, parent.height / 2) : 0px;
+                    height: self.visible ? min(told.preferred-height + 16px, max(parent.height / 2, 60px)) : 0px;
                     background: Palette.alternate-background;
                     clip: true;
                     told := Text { x: 8px; y: 8px; width: parent.width - 16px; text: root.far-wrong ? root.far-note : ""; wrap: word-wrap; font-weight: 600; }
