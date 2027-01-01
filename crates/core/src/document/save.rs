@@ -274,6 +274,12 @@ pub(super) fn put(
 impl Snapshot {
     /// The unchanged content of a whole file.
     pub fn of(source: &Arc<FileSource>) -> Self {
+        Self::of_as(source, source.encoding)
+    }
+
+    /// The same if the start of the file did not tell the encoding, see
+    /// `FileSource::settled`.
+    pub fn of_as(source: &Arc<FileSource>, encoding: &'static Encoding) -> Self {
         let start = source.bom as u64;
         let whole = Piece {
             start,
@@ -282,11 +288,11 @@ impl Snapshot {
         };
         Self {
             source: source.clone(),
-            base: source.encoding,
+            base: encoding,
             added: Arc::default(),
             pieces: Arc::new((whole.len > 0).then_some(whole).into_iter().collect()),
             format: Format {
-                encoding: source.encoding,
+                encoding,
                 bom: start > 0,
             },
             counted: false,

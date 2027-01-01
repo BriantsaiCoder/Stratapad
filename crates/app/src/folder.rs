@@ -19,8 +19,8 @@ use std::{
     thread::JoinHandle,
     time::{Duration, Instant},
 };
-use stratapad_core::{FileSource, SaveError, Saved, Snapshot, write_file};
-use stratapad_search::{Failure, Found, InFile, KEPT, Names, Query, Scope, Tally};
+use stratapad_core::{Encoding, FileSource, SaveError, Saved, Snapshot, write_file};
+use stratapad_search::{Failure, Found, InFile, Names, Query, Scope, Tally};
 use stratapad_session::Near;
 
 /// How often to look after what runs in the background.
@@ -59,6 +59,9 @@ pub struct Page {
     seq: u64,
     /// Counts the searches.
     pub nth: u64,
+    /// What the list is about. A newer search can still be refused.
+    pub find: Option<Arc<Find>>,
+    pub folder: PathBuf,
     /// Counts how often the rows became others.
     pub version: u64,
     pub first: usize,
@@ -70,6 +73,15 @@ pub struct Page {
     pub wrong: bool,
     /// Something is running that can be stopped.
     pub busy: bool,
+}
+
+impl Page {
+    /// Another list takes the place of this one.
+    fn begin(&mut self, next: &Next) {
+        (self.version, self.nth) = (self.version + 1, self.nth + 1);
+        self.find = Some(next.find.clone());
+        self.folder.clone_from(&next.scope.folder);
+    }
 }
 
 /// Where to write the list, and when the reader agreed to replace a file there.
@@ -205,8 +217,9 @@ struct Results {
     groups: Vec<Group>,
     /// The rows of the groups.
     rows: usize,
-    /// The matches in all of them.
+    /// The matches in all of them, and how many of these are in the list.
     found: u64,
+    kept: u64,
     failures: Vec<Failure>,
     failed: u64,
     /// The failures are at the end of the list once that is complete.
@@ -228,6 +241,7 @@ impl Results {
         match found {
             Found::File(file) => {
                 self.found += file.matches.total();
+                self.kept += file.matches.starts().len() as u64;
                 let group = Group {
                     file: Arc::new(file),
                     row: self.rows,
@@ -331,6 +345,13 @@ enum State {
     Failed(&'static str),
 }
 
+/// A search that is about to start.
+struct Next {
+    find: Arc<Find>,
+    query: Arc<Query>,
+    scope: Scope,
+}
+
 struct Hunt {
     cancel: Arc<AtomicBool>,
     thread: Option<JoinHandle<io::Result<()>>>,
@@ -364,7 +385,7 @@ struct Desk {
     hunt: Option<Hunt>,
     /// Searches that were given up and still run.
     left: Vec<JoinHandle<io::Result<()>>>,
-    waiting: Option<(Arc<Query>, Scope)>,
+    waiting: Option<Next>,
     writing: Option<Writing>,
     wrong: String,
     read: Option<(Key, Arc<Vec<Row>>)>,
@@ -411,7 +432,7 @@ impl Desk {
             self.stop();
         }
         if let Some((find, place)) = start {
-            self.prepare(&find, place);
+            self.prepare(find, place);
         }
         self.launch(&mut page);
         if let Some((_, row)) = toggle.filter(|toggle| toggle.0 == page.version)
@@ -432,6 +453,7 @@ impl Desk {
             // The next request is there already.
             self.page.version = page.version;
             self.page.nth = page.nth;
+            (self.page.find, self.page.folder) = (page.find, page.folder);
             return true;
         }
         page.note = self.note();
@@ -463,7 +485,7 @@ impl Desk {
     }
 
     /// Find out what to look for. What is wrong leaves the last results alone.
-    fn prepare(&mut self, find: &Find, place: Place) {
+    fn prepare(&mut self, find: Arc<Find>, place: Place) {
         self.wrong.clear();
         self.waiting = None;
         if place.folder.as_os_str().is_empty() {
@@ -477,21 +499,21 @@ impl Desk {
                 return;
             }
         };
-        let folder = match place.folder.metadata() {
+        let real = match place.folder.metadata() {
             Ok(found) if !found.is_dir() => Err(io::ErrorKind::NotADirectory.into()),
             // Names are compared with the paths behind a link.
             Ok(_) if place.folder.is_symlink() => place.folder.canonicalize(),
-            Ok(_) => Ok(place.folder),
+            Ok(_) => Ok(place.folder.clone()),
             Err(e) => Err(e),
         };
-        let folder = match folder {
-            Ok(folder) => folder,
+        let real = match real {
+            Ok(real) => real,
             Err(e) => {
                 self.wrong = format!("無法搜尋這個資料夾：{}。", platform::unread(&e));
                 return;
             }
         };
-        let names = match Names::new(&folder, &place.names) {
+        let names = match Names::new(&real, &place.names) {
             Ok(names) => names,
             Err(part) => {
                 self.wrong = format!("檔名篩選「{part}」寫錯了。例如 *.cs;*.log。");
@@ -499,32 +521,37 @@ impl Desk {
             }
         };
         let scope = Scope {
-            folder,
+            folder: place.folder,
             names,
             deep: place.deep,
             tracked: place.tracked,
             most: place.most,
         };
-        self.waiting = Some((Arc::new(query), scope));
+        let query = Arc::new(query);
+        self.waiting = Some(Next { find, query, scope });
     }
 
     fn launch(&mut self, page: &mut Page) {
-        if self.waiting.is_some()
+        if let Some(next) = &self.waiting
             && let Some(hunt) = self.hunt.take()
         {
             // A new search replaces the last one at once.
             hunt.cancel.store(true, Ordering::Relaxed);
             let mut hunt = hunt;
             self.left.extend(hunt.thread.take());
-            (page.version, page.nth) = (page.version + 1, page.nth + 1);
+            page.begin(next);
         }
         self.left.retain(|thread| !thread.is_finished());
         if self.left.len() >= MAX_LEFT {
             return;
         }
-        let Some((query, scope)) = self.waiting.take() else {
+        let Some(next) = self.waiting.take() else {
             return;
         };
+        if page.nth == self.page.nth {
+            page.begin(&next);
+        }
+        let Next { query, scope, .. } = next;
         let (cancel, tally) = (Arc::<AtomicBool>::default(), Arc::<Tally>::default());
         let results = Arc::<Mutex<Results>>::default();
         let folder = scope.folder.clone();
@@ -543,9 +570,6 @@ impl Desk {
                 result
             }
         });
-        if page.nth == self.page.nth {
-            (page.version, page.nth) = (page.version + 1, page.nth + 1);
-        }
         self.hunt = Some(Hunt {
             cancel,
             thread: Some(thread),
@@ -634,9 +658,9 @@ impl Desk {
         if results.failed > 0 {
             parts.push(format!("{} 個項目無法讀取", grouped(results.failed)));
         }
-        if results.found > KEPT as u64 {
-            let kept = grouped(KEPT as u64);
-            parts.push(format!("只列出與匯出前 {kept} 筆"));
+        if results.found > results.kept {
+            let kept = grouped(results.kept);
+            parts.push(format!("只列出與匯出其中 {kept} 筆"));
         }
         if tally.rough.load(Ordering::Relaxed) {
             parts.push(ROUGH.trim_end_matches('。').into());
@@ -728,12 +752,12 @@ impl Desk {
             return Some("沒有可以匯出的結果。".into());
         };
         let mut note = String::new();
-        let (found, failed) = {
+        let (found, kept, failed) = {
             let results = lock(&hunt.results);
-            (results.found, results.failed)
+            (results.found, results.kept, results.failed)
         };
-        if found > KEPT as u64 {
-            note = format!("只含前 {} 筆符合。", grouped(KEPT as u64));
+        if found > kept {
+            note = format!("只含其中 {} 筆符合。", grouped(kept));
         }
         if hunt.state != State::Done || failed > 0 {
             note.push_str("有些檔案沒有搜尋，可能還有符合。");
@@ -796,7 +820,14 @@ impl Writing {
 /// Whether the file is the one that was searched.
 fn same(source: &FileSource, file: &InFile) -> bool {
     (source.bytes(), source.modified()) == (file.bytes, file.modified)
-        && source.encoding().name() == file.encoding
+}
+
+/// Whether the text is in another encoding now. All of a changed file can have
+/// a say in that.
+fn recoded(source: &FileSource, file: &InFile, cancel: &AtomicBool) -> io::Result<bool> {
+    Ok(!same(source, file)
+        && source.encoding() != file.encoding
+        && source.settled(cancel)? != file.encoding)
 }
 
 /// The text of some rows of a file.
@@ -812,7 +843,7 @@ fn read(
     let same = same(&source, file);
     let gone = || Row::Note("（這一行在搜尋後已變更）".into());
     let mut read: Vec<_> = rows.clone().map(|_| gone()).collect();
-    if source.encoding().name() != file.encoding || source.binary() {
+    if source.binary() || recoded(&source, file, cancel)? {
         return Ok(read);
     }
     let spots: Vec<_> = rows.clone().map(|row| file.matches.row(row)).collect();
@@ -823,7 +854,7 @@ fn read(
         .map(|(line, spots)| (line.1, spots[0].start))
         .collect();
     let mut failed = Ok(());
-    Snapshot::of(&source).visit(&places, cancel, |chunk, i| {
+    Snapshot::of_as(&source, file.encoding).visit(&places, cancel, |chunk, i| {
         let ((number, head), spots) = (lines[i], &spots[i]);
         let take = |before| Ok(chunk.excerpt(head, spots[0].start, before, AFTER as usize));
         let (line, part) = match line_from((number, head), spots, near, take) {
@@ -850,7 +881,7 @@ fn read(
                 bytes: file.bytes,
                 modified: file.modified,
             },
-            encoding: file.encoding,
+            encoding: file.encoding.name(),
         };
         read[i] = Row::Line(line, file.path.clone(), goal);
     })?;
@@ -883,13 +914,13 @@ fn write(
                     changed += 1;
                     Some(query.again(&source, cancel)?)
                 };
-                let matches = match &again {
-                    None => &file.matches,
-                    Some(Some(now)) => now,
+                let (matches, encoding): (_, &Encoding) = match &again {
+                    None => (&file.matches, file.encoding),
+                    Some(Some((now, encoding))) => (now, encoding),
                     Some(None) => return Ok(()),
                 };
                 let starts = matches.starts().iter().copied();
-                Snapshot::of(&source).lines(starts, cancel, |line, text| {
+                Snapshot::of_as(&source, encoding).lines(starts, cancel, |line, text| {
                     let mut put = || {
                         if line > 0 {
                             if count > 0 {

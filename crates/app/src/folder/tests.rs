@@ -1,5 +1,6 @@
 use super::*;
 use std::{fs, sync::mpsc::Receiver};
+use stratapad_search::KEPT;
 
 struct Desk {
     folder: Folder,
@@ -159,6 +160,7 @@ fn a_mistake_leaves_the_last_results_alone() {
         desk.folder.start(find(text), place, LIST);
         let page = desk.until(|page| page.wrong);
         assert_eq!((page.nth, &page.rows), (before.nth, &before.rows));
+        assert_eq!((&page.find, &page.folder), (&before.find, &before.folder));
         page.note
     };
     assert!(wrong("(", desk.place()).contains("正規表示式"));
@@ -174,6 +176,10 @@ fn a_mistake_leaves_the_last_results_alone() {
     assert!(wrong("hit", Place::default()).contains("請先選擇"));
     let after = desk.search("none");
     assert_eq!((after.nth, after.total), (before.nth + 1, 0));
+    assert_eq!(
+        (after.find, after.folder),
+        (Some(find("none")), desk.path(""))
+    );
     assert!(after.note.starts_with("沒有符合 · "), "{}", after.note);
 }
 
@@ -210,6 +216,56 @@ fn lines_of_a_changed_file_are_checked_again() {
     let text = fs::read_to_string(desk.dir.path().join("out.txt")).unwrap();
     let lines = format!("{path}\t1\thit 1{end}{path}\t2\tno, no hit{end}");
     assert_eq!(text, lines);
+}
+
+#[test]
+fn text_is_shown_and_exported_in_an_encoding_that_shows_late() {
+    let desk = Desk::new(&[("a.log", "")]);
+    let plain = b"INFO ok\n".repeat(20_000);
+    let line = b"\xa4\xa4\xa4\xe5 ERROR\n";
+    fs::write(desk.path("a.log"), [&plain[..], line].concat()).unwrap();
+    let page = desk.search("中文|ERROR");
+    assert_eq!(texts(&page)[1], "20001 中文 ERROR");
+    let Row::Line(_, _, goal) = &page.rows[1] else {
+        panic!("{:?}", page.rows);
+    };
+    assert_eq!((goal.encoding, goal.at.clone()), ("Big5", 160_000..160_004));
+    let path = desk.path("a.log").display().to_string();
+    let end = platform::newline();
+    let exported = |name: &str| {
+        desk.export(name, &[]);
+        fs::read_to_string(desk.dir.path().join(name)).unwrap()
+    };
+    let text = format!("{path}\t20001\t中文 ERROR{end}");
+    assert_eq!(exported("one.txt"), text);
+    // So it is once the log goes on.
+    fs::write(desk.path("a.log"), [&plain[..], line, line].concat()).unwrap();
+    desk.folder.look(List { rows: 1, ..LIST }, None);
+    desk.until(|page| page.rows.len() == 1);
+    desk.folder.look(LIST, None);
+    let page = desk.until(|page| page.rows.len() == 2);
+    assert_eq!(texts(&page)[1], "20001 中文 ERROR");
+    let more = format!("{text}{path}\t20002\t中文 ERROR{end}");
+    assert_eq!(exported("two.txt"), more);
+    // In another encoding the same bytes are no match any more.
+    let other = "中文 ERROR\n".repeat(9);
+    fs::write(desk.path("a.log"), [&plain[..], other.as_bytes()].concat()).unwrap();
+    desk.folder.look(List { rows: 1, ..LIST }, None);
+    desk.until(|page| page.rows.len() == 1);
+    desk.folder.look(LIST, None);
+    let page = desk.until(|page| page.rows.len() == 2);
+    assert_eq!(texts(&page)[1], "（這一行在搜尋後已變更）");
+}
+
+#[test]
+fn a_list_that_is_not_complete_tells_how_much_it_holds() {
+    let desk = Desk::new(&[("a.txt", &"a\n".repeat(KEPT + 1))]);
+    let note = desk.search("a").note;
+    let all = "1,000,001 筆，1 個檔案";
+    assert!(note.starts_with(all), "{note}");
+    assert!(note.ends_with("只列出與匯出其中 1,000,000 筆"), "{note}");
+    let told = desk.export("out.txt", &[]);
+    assert!(told.contains("只含其中 1,000,000 筆符合"), "{told}");
 }
 
 #[test]

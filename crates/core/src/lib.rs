@@ -3,6 +3,7 @@
 
 #[allow(unsafe_code)]
 mod file_source;
+pub use encoding_rs::Encoding;
 pub use file_source::{Fixture, FixtureError, FixtureSource, fold, publish_fixture_dir};
 
 use unicode_segmentation::UnicodeSegmentation;

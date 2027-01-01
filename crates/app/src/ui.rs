@@ -1010,7 +1010,7 @@ slint::slint! {
                         names := LineEdit { enabled: hunter.open; placeholder-text: "檔名，例如 *.cs;*.log"; accepted => { hunter.search(); } }
                         CheckBox { text: "包含子資料夾"; checked <=> root.far-deep; }
                         CheckBox { text: "遵循 .gitignore"; checked <=> root.far-tracked; }
-                        Chip { text: root.far-more ? "▾ 進階選項" : "▸ 進階選項"; name: self.text; toggles: true; on: root.far-more; clicked => { root.far-more = !root.far-more; } }
+                        Chip { text: root.far-more ? "▲ 進階選項" : "▼ 進階選項"; name: self.text; toggles: true; on: root.far-more; clicked => { root.far-more = !root.far-more; } }
                         HorizontalLayout {
                             property <bool> open: root.far-more;
                             height: self.open ? 32px : 0px;

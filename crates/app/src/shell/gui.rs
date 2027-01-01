@@ -1384,6 +1384,17 @@ fn matches_in_a_folder_open_their_files(desk: &Desk) {
     desk.until(|desk| at(desk, 1) || at(desk, 10));
     desk.ui.invoke_use_far(3);
     desk.until(|desk| at(desk, 6) && desk.told().contains("內容和搜尋時不同"));
+    // A new search does not help before the text is in the file.
+    desk.edit(desk.shell.active());
+    desk.ui.invoke_use_far(2);
+    desk.until(|desk| at(desk, 4) && desk.told().contains("未存的修改"));
+    // A search that is refused changes nothing about the list.
+    desk.ui.set_far_query("(".into());
+    desk.ui.set_far_regex(true);
+    desk.ui.invoke_hunt();
+    desk.until(|desk| desk.ui.get_far_wrong());
+    let find = desk.shell.state.borrow().hunt.find.clone();
+    assert_eq!(find.unwrap().text, "here");
     // A list of the document takes the place of this one.
     desk.shell.select(a);
     desk.ui.set_finding(true);

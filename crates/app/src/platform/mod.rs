@@ -557,10 +557,13 @@ pub fn pick(
     Err(())
 }
 
-/// Ask for a folder.
+/// Ask for a folder, and begin at this one.
 #[cfg(windows)]
 #[allow(unsafe_code, reason = "System folder dialog through COM")]
-pub fn pick_folder(window: &slint::Window) -> Result<Option<std::path::PathBuf>, ()> {
+pub fn pick_folder(
+    window: &slint::Window,
+    begin: &std::path::Path,
+) -> Result<Option<std::path::PathBuf>, ()> {
     use std::os::windows::ffi::OsStringExt;
     use windows::Win32::{
         Foundation::{ERROR_CANCELLED, HWND},
@@ -570,7 +573,7 @@ pub fn pick_folder(window: &slint::Window) -> Result<Option<std::path::PathBuf>,
         },
         UI::Shell::{
             FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
-            SIGDN_FILESYSPATH,
+            IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
         },
     };
     let owner = match window_id(window) {
@@ -585,6 +588,11 @@ pub fn pick_folder(window: &slint::Window) -> Result<Option<std::path::PathBuf>,
                 CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
             let options = dialog.GetOptions()?;
             dialog.SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR)?;
+            // It may be gone, and then the system knows a better place.
+            let begin = windows::core::HSTRING::from(begin);
+            if let Ok(begin) = SHCreateItemFromParsingName::<_, _, IShellItem>(&begin, None) {
+                dialog.SetFolder(&begin)?;
+            }
             dialog.Show(Some(owner))?;
             let name = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
             let path = std::ffi::OsString::from_wide(name.as_wide());
@@ -611,12 +619,18 @@ pub fn pick_folder(window: &slint::Window) -> Result<Option<std::path::PathBuf>,
 }
 
 #[cfg(target_os = "macos")]
-pub fn pick_folder(_: &slint::Window) -> Result<Option<std::path::PathBuf>, ()> {
+pub fn pick_folder(
+    _: &slint::Window,
+    _: &std::path::Path,
+) -> Result<Option<std::path::PathBuf>, ()> {
     let mut run = std::process::Command::new("/usr/bin/osascript");
     picked(run.args(["-e", "POSIX path of (choose folder)"]))
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-pub fn pick_folder(_: &slint::Window) -> Result<Option<std::path::PathBuf>, ()> {
+pub fn pick_folder(
+    _: &slint::Window,
+    _: &std::path::Path,
+) -> Result<Option<std::path::PathBuf>, ()> {
     Err(())
 }

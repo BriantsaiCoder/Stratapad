@@ -9,7 +9,7 @@ use std::{
     sync::{Arc, atomic::AtomicUsize},
     time::SystemTime,
 };
-use stratapad_core::{FileSource, endings};
+use stratapad_core::{Encoding, FileSource, endings};
 
 /// Which files to look into.
 pub struct Scope {
@@ -90,7 +90,7 @@ pub struct InFile {
     /// What tells later whether the file is still the same.
     pub bytes: u64,
     pub modified: Option<SystemTime>,
-    pub encoding: &'static str,
+    pub encoding: &'static Encoding,
     /// The bytes of its mark, which come before the first position.
     pub bom: usize,
     pub matches: Matches,
@@ -130,6 +130,48 @@ impl Failure {
     }
 }
 
+/// What a file takes of the room for matches. It gives that back unless it gets
+/// into the list.
+struct Room<'a> {
+    all: &'a AtomicUsize,
+    taken: usize,
+    full: bool,
+}
+
+impl<'a> Room<'a> {
+    fn new(all: &'a AtomicUsize) -> Self {
+        Self {
+            all,
+            taken: 0,
+            full: false,
+        }
+    }
+
+    /// Return whether there is room for one more. Once there is none, the rest
+    /// of the file only counts.
+    fn take(&mut self) -> bool {
+        let more = |n| (n < KEPT).then_some(n + 1);
+        let order = Ordering::Relaxed;
+        self.full = self.full || self.all.try_update(order, order, more).is_err();
+        self.taken += usize::from(!self.full);
+        !self.full
+    }
+}
+
+impl Drop for Room<'_> {
+    fn drop(&mut self) {
+        self.all.fetch_sub(self.taken, Ordering::Relaxed);
+    }
+}
+
+/// What came out of reading a file.
+enum Read {
+    Text(Matches, Lines),
+    Binary,
+    /// The text is in another encoding than the start of the file says.
+    Other(&'static Encoding),
+}
+
 impl Query {
     /// Search the files of a folder on several threads. `each` gets a file as
     /// soon as it is done. Something that cannot be read stops nothing else.
@@ -148,6 +190,19 @@ impl Query {
         let real = folder.is_symlink().then(|| folder.canonicalize());
         let real = real.transpose()?;
         let folder = real.as_deref().unwrap_or(folder);
+        // The reader knows the folder by the name that leads to it.
+        let named = |path: PathBuf| match path.strip_prefix(folder) {
+            Ok(below) if real.is_some() => scope.folder.join(below),
+            _ => path,
+        };
+        let each = |mut found| {
+            let path = match &mut found {
+                Found::File(file) => &mut file.path,
+                Found::Failed(failure) => &mut failure.path,
+            };
+            *path = named(std::mem::take(path));
+            each(found);
+        };
         let repository = folder.ancestors().find(|p| p.join(".git").exists());
         let inside = repository.is_some();
         // Leave one for the window.
@@ -173,7 +228,10 @@ impl Query {
                 let entry = match entry {
                     Ok(entry) => entry,
                     Err(e) => {
-                        each(Found::Failed(Failure::new(e, folder)));
+                        // A rule for Git that is written wrong hides nothing.
+                        if e.io_error().is_some() {
+                            each(Found::Failed(Failure::new(e, folder)));
+                        }
                         return WalkState::Continue;
                     }
                 };
@@ -202,17 +260,17 @@ impl Query {
     }
 
     /// The matches of a file that is not the same any more, or None if it is no
-    /// text now.
+    /// text now. They come with its encoding.
     pub fn again(
         &self,
         source: &Arc<FileSource>,
         cancel: &AtomicBool,
-    ) -> io::Result<Option<Matches>> {
+    ) -> io::Result<Option<(Matches, &'static Encoding)>> {
         if source.binary() {
             return Ok(None);
         }
         let found = self.lines(source, cancel, &AtomicUsize::new(0))?;
-        Ok(found.map(|found| found.0))
+        Ok(found.map(|(matches, _, encoding)| (matches, encoding)))
     }
 
     fn in_file(
@@ -236,12 +294,16 @@ impl Query {
             }
         }
         let source = FileSource::open(entry.path())?;
+        // The folder can know an old size of a file that is being written.
+        if most.is_some_and(|most| source.bytes() > most) {
+            return one(&tally.large);
+        }
         if source.binary() {
             return one(&tally.binary);
         }
         // A log can go on while it is read.
         source.allow_growth(true);
-        let Some((matches, lines)) = self.lines(&source, cancel, &tally.kept)? else {
+        let Some((matches, lines, encoding)) = self.lines(&source, cancel, &tally.kept)? else {
             return one(&tally.binary);
         };
         tally.files.fetch_add(1, Ordering::Relaxed);
@@ -254,30 +316,63 @@ impl Query {
             path: entry.path().to_owned(),
             bytes: source.bytes(),
             modified: source.modified(),
-            encoding: source.encoding().name(),
+            encoding,
             bom: source.bom(),
             matches,
             lines,
         }))
     }
 
-    /// The matches of a file along with the lines of their rows, or None if it
-    /// turns out to be no text. `kept` counts the matches of all files.
+    /// The matches of a file along with the lines of their rows and the encoding,
+    /// or None if it turns out to be no text. `kept` counts the matches of all
+    /// files.
     fn lines(
         &self,
         source: &Arc<FileSource>,
         cancel: &AtomicBool,
         kept: &AtomicUsize,
-    ) -> io::Result<Option<(Matches, Lines)>> {
+    ) -> io::Result<Option<(Matches, Lines, &'static Encoding)>> {
+        let mut encoding = source.encoding();
+        loop {
+            let mut room = Room::new(kept);
+            match self.read(source, encoding, cancel, &mut room)? {
+                Read::Text(matches, lines) => {
+                    room.taken = 0;
+                    return Ok(Some((matches, lines, encoding)));
+                }
+                Read::Binary => return Ok(None),
+                Read::Other(now) => encoding = now,
+            }
+        }
+    }
+
+    fn read(
+        &self,
+        source: &Arc<FileSource>,
+        encoding: &'static Encoding,
+        cancel: &AtomicBool,
+        room: &mut Room,
+    ) -> io::Result<Read> {
         let (mut matches, mut lines) = (Matches::default(), Vec::new());
         // The present line, where it starts, and the one of the last match.
         let (mut line, mut head, mut last) = (1, 0, 0);
-        let (mut text, mut walk) = (true, self.walk(cancel));
-        Snapshot::of(source).read(cancel, self.open, |chunk| {
+        let mut walk = self.walk(cancel);
+        let (mut binary, mut settled) = (false, None);
+        Snapshot::of_as(source, encoding).read(cancel, self.open, |chunk| {
             let end = chunk.range.end.min(chunk.text.len());
-            if memchr::memchr(0, &chunk.text[chunk.range.start..end]).is_some() {
-                text = false;
+            let part = &chunk.text[chunk.range.start..end];
+            if memchr::memchr(0, part).is_some() {
+                binary = true;
                 return ControlFlow::Break(());
+            }
+            // The first damage can also be text in another encoding.
+            if settled.is_none() && !chunk.decoded() && std::str::from_utf8(part).is_err() {
+                let now = source.settled(cancel);
+                let same = now.as_ref().is_ok_and(|now| *now == encoding);
+                settled = Some(now);
+                if !same {
+                    return ControlFlow::Break(());
+                }
             }
             let mut at = chunk.range.start;
             let mut go = |to: usize| {
@@ -295,7 +390,7 @@ impl Query {
             let done = walk.scan(chunk, |m| {
                 let (start, len) = (chunk.offset(m.start), length(chunk, &m));
                 let place = go(m.start);
-                if kept.fetch_add(1, Ordering::Relaxed) >= KEPT {
+                if !room.take() {
                     matches.count(start, len);
                 } else if matches.push(start, len, last == place.0) {
                     lines.push(place);
@@ -309,7 +404,11 @@ impl Query {
             }
             ControlFlow::Continue(done)
         })?;
-        Ok(text.then_some((matches, lines)))
+        Ok(match settled.transpose()? {
+            Some(now) if now != encoding => Read::Other(now),
+            _ if binary => Read::Binary,
+            _ => Read::Text(matches, lines),
+        })
     }
 }
 

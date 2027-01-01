@@ -91,6 +91,60 @@ fn detect(bytes: &[u8], eof: bool, seen: usize) -> &'static Encoding {
     detector.guess(Some(b"tw"), Utf8Detection::Deny)
 }
 
+/// What all bytes up to a place say about the encoding. The start of the file
+/// alone can be plain ASCII.
+struct Evidence {
+    encoding: &'static Encoding,
+    open: bool,
+    seen: usize,
+}
+
+impl Evidence {
+    fn new(source: &FileSource) -> Self {
+        Self {
+            encoding: source.encoding,
+            open: !source.explicit && source.bom == 0,
+            seen: 0,
+        }
+    }
+
+    /// Look at the next block. Return how much of it is done.
+    fn look(
+        &mut self,
+        source: &FileSource,
+        at: u64,
+        data: &[u8],
+        cancel: &AtomicBool,
+    ) -> io::Result<usize> {
+        if !self.open || self.encoding != UTF_8 {
+            return Ok(data.len());
+        }
+        let valid = Encoding::utf8_valid_up_to(data);
+        // Enough evidence to outweigh any single damaged sample.
+        if self.seen <= 4 * SAMPLE {
+            self.seen += multibyte(&data[..valid]);
+        }
+        if valid < data.len() {
+            // Reread up to three trailing bytes with the next block.
+            let pos = at + valid as u64;
+            let more = at + (data.len() as u64) < source.bytes;
+            if data.len() - valid < 4 && more {
+                return Ok(valid);
+            }
+            let mut sample = vec![0; (source.bytes - pos).min(SAMPLE as u64) as usize];
+            source.read_block(pos, &mut sample, cancel)?;
+            let eof = pos + sample.len() as u64 == source.bytes;
+            self.encoding = detect(&sample, eof, self.seen);
+            // Damage earlier in this block must not hide a character that
+            // continues in the next one.
+            if self.encoding == UTF_8 && more {
+                return Ok(page::complete(UTF_8, data));
+            }
+        }
+        Ok(data.len())
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, Copy, Clone)]
 pub enum Eol {
     Cr,
@@ -424,8 +478,7 @@ impl FileSource {
         let mut anchor = start;
         let mut lines = 1u64;
         let mut counts = [0u64; 3];
-        let mut encoding = self.encoding;
-        let mut seen = 0;
+        let mut evidence = Evidence::new(self);
         let mut last = start;
         let mut spans = Vec::new();
         let mut max_row_bytes = 0;
@@ -449,30 +502,7 @@ impl FileSource {
                 if nul {
                     return Err(binary_error());
                 }
-                if !self.explicit && self.bom == 0 && encoding == UTF_8 {
-                    let valid = Encoding::utf8_valid_up_to(data);
-                    // Enough evidence to outweigh any single damaged sample.
-                    if seen <= 4 * SAMPLE {
-                        seen += multibyte(&data[..valid]);
-                    }
-                    if valid < data.len() {
-                        // Reread up to three trailing bytes with the next block.
-                        let pos = at + valid as u64;
-                        if data.len() - valid < 4 && at + (data.len() as u64) < self.bytes {
-                            return Ok(valid);
-                        }
-                        let mut sample = vec![0; (self.bytes - pos).min(SAMPLE as u64) as usize];
-                        self.read_block(pos, &mut sample, cancel)?;
-                        let eof = pos + sample.len() as u64 == self.bytes;
-                        encoding = detect(&sample, eof, seen);
-                        // Damage earlier in this block must not hide a
-                        // character that continues in the next one.
-                        if encoding == UTF_8 && at + (data.len() as u64) < self.bytes {
-                            return Ok(page::complete(UTF_8, data));
-                        }
-                    }
-                }
-                Ok(data.len())
+                evidence.look(self, at, data, cancel)
             },
             |offset, eol| {
                 let ending = if eol == Eol::CrLf { 2 * unit } else { unit };
@@ -496,6 +526,7 @@ impl FileSource {
             },
         )?;
         // finish validates the active snapshot once, before publication.
+        let encoding = evidence.encoding;
         let eol = [Eol::Cr, Eol::Lf, Eol::CrLf]
             .into_iter()
             .filter(|kind| counts[*kind as usize] > 0)
@@ -537,6 +568,18 @@ impl FileSource {
         )?;
         self.check()?;
         Ok(lines)
+    }
+
+    /// The encoding that the index finds out from all of the file.
+    pub fn settled(&self, cancel: &AtomicBool) -> io::Result<&'static Encoding> {
+        let mut evidence = Evidence::new(self);
+        let (mut at, mut buf) = (self.bom as u64, Vec::new());
+        while evidence.open && evidence.encoding == UTF_8 && at < self.bytes {
+            buf.resize((self.bytes - at).min(BLOCK as u64) as usize, 0);
+            self.read_block(at, &mut buf, cancel)?;
+            at += evidence.look(self, at, &buf, cancel)? as u64;
+        }
+        Ok(evidence.encoding)
     }
 
     // A pending CR is paired only with an immediately adjacent LF, even
@@ -1768,6 +1811,7 @@ pub(crate) mod tests {
                 let idx = job.finish(&doc).unwrap();
                 assert!(idx.long_line);
                 assert_eq!(idx.encoding, want);
+                assert_eq!(doc.settled(&AtomicBool::new(false)).unwrap(), want);
                 assert!(doc.preview.starts_with("a\n"));
             });
         }

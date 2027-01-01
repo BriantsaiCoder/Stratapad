@@ -897,9 +897,22 @@ impl Document {
             return false;
         }
         if !there {
-            self.tell("內容和搜尋時不同，已移到原本的行號。重新搜尋可更新結果。");
+            self.tell(self.other_than(goal));
         }
         true
+    }
+
+    /// Why a match is not in the text any more.
+    fn other_than(&self, goal: &Goal) -> &'static str {
+        if self.unsaved() {
+            "文件有未存的修改，已移到原本的行號。存檔後重新搜尋可更新結果。"
+        } else if self.encoding() != goal.encoding {
+            "文件目前的編碼和搜尋時不同，已移到原本的行號。"
+        } else if self.detached() && goal.encoding != "UTF-8" {
+            "文件編輯過，已移到原本的行號。重新載入後可移到符合的文字。"
+        } else {
+            "內容和搜尋時不同，已移到原本的行號。重新搜尋可更新結果。"
+        }
     }
 
     /// Whether the match is still in the text.

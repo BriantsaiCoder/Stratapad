@@ -27,7 +27,7 @@ thread_local! {
 pub(super) struct Hunt {
     /// Set up by the first search.
     folder: Option<Folder>,
-    /// What was looked for. The documents show it, too.
+    /// What the list is about. The documents show it, too.
     pub(super) find: Option<Arc<Find>>,
     /// The folder is the reader's choice, so it does not follow the document.
     chosen: bool,
@@ -80,7 +80,8 @@ impl Shell {
     pub fn pick_far(&self) {
         let Some(ui) = self.ui() else { return };
         // The dialog runs its own event loop, so hold nothing here.
-        match platform::pick_folder(ui.window()) {
+        let begin = self.state.borrow().hunt.place.clone();
+        match platform::pick_folder(ui.window(), &begin) {
             Ok(Some(folder)) => {
                 ui.set_far_folder(folder.display().to_string().into());
                 self.state.borrow_mut().hunt.choose(&folder);
@@ -122,7 +123,7 @@ impl Shell {
             most,
         };
         hunt.chosen |= !place.folder.as_os_str().is_empty();
-        (hunt.find, hunt.began) = (Some(find.clone()), Some(Instant::now()));
+        hunt.began = Some(Instant::now());
         let folder = hunt.folder.get_or_insert_with(|| {
             let window = self.window.clone();
             Folder::new(move |news| {
@@ -182,6 +183,7 @@ impl Shell {
         }
         hunt.page = page;
         if new {
+            hunt.find.clone_from(&hunt.page.find);
             drop(state);
             ui.set_far(true);
             // The documents show what was looked for.
@@ -224,7 +226,7 @@ impl Shell {
 
     pub fn export_far(&self) {
         let Some(ui) = self.ui() else { return };
-        let name = export_name(&self.state.borrow().hunt.place);
+        let name = export_name(&self.state.borrow().hunt.page.folder);
         let asked = Instant::now();
         if let Some((path, open)) = self.pick_list(&ui, &name) {
             let hunt = &self.state.borrow().hunt;

@@ -142,6 +142,40 @@ fn what_git_ignores_can_be_left_out() {
 }
 
 #[test]
+fn a_wrong_rule_for_git_is_no_failure() {
+    let wrong = b"[b-a]\n*.out\n".as_slice();
+    let files = [
+        (".gitignore", wrong),
+        ("work/.gitignore", wrong),
+        ("work/a.out", b"hit"),
+        ("work/b", b"hit"),
+    ];
+    folder(&files, |folder| {
+        fs::create_dir(folder.join(".git")).unwrap();
+        assert_eq!(names(&scope(&folder.join("work"), "")), ["b"]);
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn the_size_of_a_file_is_what_it_has_now() {
+    use io::Write;
+    folder(&[("a", b"hit")], |folder| {
+        // The folder learns the size when the file is closed.
+        let mut file = fs::File::options()
+            .append(true)
+            .open(folder.join("a"))
+            .unwrap();
+        file.write_all(&[b' '; 100]).unwrap();
+        let mut scope = scope(folder, "");
+        scope.most = Some(50);
+        let found = run(&query("hit", PLAIN), &scope, &NEVER);
+        assert!(found.files.is_empty());
+        assert_eq!(found.tally.large.into_inner(), 1);
+    });
+}
+
+#[test]
 fn files_that_are_no_text_or_too_large_only_count() {
     let mut late = vec![b'a'; 100_000];
     late.extend(b"\0 hit");
@@ -181,7 +215,7 @@ fn rows_know_their_lines_in_every_encoding() {
             folder(&[("t", &data)], |folder| {
                 let found = run(&query("a", REGEX), &scope(folder, ""), &NEVER);
                 let file = &found.files["t"];
-                assert_eq!(file.encoding, label);
+                assert_eq!(file.encoding.name(), label);
                 let source = FileSource::open(&folder.join("t")).unwrap();
                 let index = source.start_index().unwrap().finish(&source).unwrap();
                 let buffer = Buffer::new(index).unwrap();
@@ -225,6 +259,58 @@ fn encoding(label: &'static str) -> impl Fn(&str) -> Vec<u8> {
             _ => text.into(),
         }
     }
+}
+
+#[test]
+fn the_encoding_can_show_late_in_a_file() {
+    let plain = "INFO ok\r\n".repeat(20_000);
+    let big5 = [plain.as_bytes(), &encoding("Big5")("中文 ok\r\n一")].concat();
+    let long = [[b'x'; 70_000].as_slice(), &encoding("Big5")(" 中文 ok")].concat();
+    // Damage alone is no reason to read the rest in another way.
+    let utf8 = [
+        plain.as_bytes(),
+        b"\xff ",
+        "中文 ok\r\n".repeat(3).as_bytes(),
+    ]
+    .concat();
+    let files = [("big5", &big5[..]), ("long", &long), ("utf8", &utf8)];
+    folder(&files, |folder| {
+        let found = run(&query("中文 ok", PLAIN), &scope(folder, ""), &NEVER);
+        let told = |name| {
+            let file = &found.files[name];
+            let (line, head) = file.lines[0];
+            let start = file.matches.starts()[0];
+            let total = file.matches.total();
+            (file.encoding.name(), total, line, head, start)
+        };
+        assert_eq!(told("big5"), ("Big5", 1, 20_001, 180_000, 180_000));
+        assert_eq!(told("long"), ("Big5", 1, 1, 0, 70_001));
+        assert_eq!(told("utf8"), ("UTF-8", 3, 20_001, 180_000, 180_002));
+        // What was found before that counts once.
+        let found = run(&query("ok", PLAIN), &scope(folder, "big5"), &NEVER);
+        let matches = &found.files["big5"].matches;
+        assert_eq!((matches.total(), matches.starts().len()), (20_001, 20_001));
+        assert_eq!(found.tally.kept.into_inner(), 20_001);
+    });
+}
+
+#[test]
+fn a_file_without_results_takes_no_room() {
+    let mut late = b"a\n".repeat(800_000);
+    late.push(0);
+    folder(&[("late", &late)], |folder| {
+        let found = run(&query("a", PLAIN), &scope(folder, ""), &NEVER);
+        assert!(found.files.is_empty());
+        assert_eq!(found.tally.kept.into_inner(), 0);
+    });
+    let all = AtomicUsize::new(KEPT - 1);
+    let mut room = Room::new(&all);
+    assert!(room.take() && !room.take());
+    // A file never leaves out matches between others.
+    all.store(1, Ordering::Relaxed);
+    assert!(!room.take());
+    drop(room);
+    assert_eq!(all.into_inner(), 0);
 }
 
 #[test]
@@ -313,7 +399,11 @@ fn links_are_not_followed_except_to_the_folder_itself() {
         symlink(folder, folder.join("real/loop")).unwrap();
         symlink(folder.join("real"), folder.join("link")).unwrap();
         assert_eq!(names(&scope(folder, "")), ["real/a"]);
-        assert_eq!(names(&scope(&folder.join("link"), "")), ["a"]);
+        let link = scope(&folder.join("link"), "");
+        assert_eq!(names(&link), ["a"]);
+        // The reader knows nothing of the other path.
+        let found = run(&query("hit", PLAIN), &link, &NEVER);
+        assert_eq!(found.files["a"].path, folder.join("link/a"));
         assert_eq!(names(&scope(&folder.join("link"), "a")), ["a"]);
     });
 }
