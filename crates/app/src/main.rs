@@ -519,9 +519,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if !shell.written(std::time::Duration::from_secs(10)) {
         tracing::warn!("the settings or the open files could not be written in time");
     }
-    join_workers(threads, probe, std::time::Duration::from_secs(2))?;
+    let joined = join_workers(threads, probe, std::time::Duration::from_secs(2));
     drop(shell);
-    drop(painter);
+    if let Some(painter) = painter {
+        painter.close();
+    }
+    joined?;
     #[cfg(feature = "perf-trace")]
     perf::flush(start)?;
     hidden?;
