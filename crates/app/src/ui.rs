@@ -986,7 +986,9 @@ slint::slint! {
                 }
                 Rectangle { background: Palette.background; }
                 ScrollView {
+                    y: 0px;
                     width: parent.width - 6px;
+                    height: parent.height - mistake.height;
                     content-width: self.width;
                     content-height: max(self.height, form.preferred-height);
                     form := VerticalLayout {
@@ -1020,10 +1022,20 @@ slint::slint! {
                             most := LineEdit { enabled: hunter.open && root.far-more; text: "100"; input-type: number; placeholder-text: "不限"; horizontal-stretch: 1; accepted => { hunter.search(); } }
                         }
                         Button { primary: true; text: root.far-busy ? "停止" : "搜尋"; enabled: root.far-busy || far-text.text != ""; clicked => { if (root.far-busy) { root.stop-hunt(); } else { hunter.search(); } } }
-                        if root.far-note != "": Text { text: root.far-note; wrap: word-wrap; font-weight: root.far-wrong ? 600 : 400; }
+                        if root.far-note != "" && !root.far-wrong: Text { text: root.far-note; wrap: word-wrap; }
                         if !root.far && root.far-total > 0: Button { text: "顯示搜尋結果"; clicked => { root.far = true; } }
                         Text { text: "只搜尋磁碟上的檔案，不含尚未儲存的修改。二進位檔會略過。"; wrap: word-wrap; opacity: 0.8; }
                     }
+                }
+                // What is wrong shows wherever the fields are scrolled to.
+                mistake := Rectangle {
+                    visible: root.far-wrong;
+                    y: parent.height - self.height;
+                    width: parent.width - 6px;
+                    height: self.visible ? min(told.preferred-height + 16px, parent.height / 2) : 0px;
+                    background: Palette.alternate-background;
+                    clip: true;
+                    told := Text { x: 8px; y: 8px; width: parent.width - 16px; text: root.far-wrong ? root.far-note : ""; wrap: word-wrap; font-weight: 600; }
                 }
                 Edge { x: parent.width - 6px; size <=> root.side-width; }
                 if root.composing: TouchArea { }
