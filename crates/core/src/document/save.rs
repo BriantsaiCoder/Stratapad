@@ -847,10 +847,13 @@ mod tests {
         use std::time::Duration;
         alone(b"never seen", |path| {
             let link = path.with_file_name("link");
-            std::thread::sleep(Duration::from_millis(50));
+            // A disk may only know the time of the last tick.
+            let pause = || std::thread::sleep(Duration::from_millis(50));
+            pause();
             let start = Instant::now();
+            pause();
             symlink(path, &link).unwrap();
-            std::thread::sleep(Duration::from_millis(50));
+            pause();
             assert!(Stamp::unless_new(path, start).unwrap().is_some());
             assert_eq!(Stamp::unless_new(&link, start).unwrap(), None);
             // One that was there before leads to a file that the reader meant.

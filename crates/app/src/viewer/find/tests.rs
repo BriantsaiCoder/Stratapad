@@ -323,6 +323,8 @@ fn the_list_is_exported_with_line_numbers() {
     let path = desk.dir.path().join("out.txt");
     let file = desk.doc.path().to_owned();
     let start = Instant::now();
+    // A disk may only know the time of the last tick.
+    std::thread::sleep(Duration::from_millis(50));
     let export = |path: &Path, replace: bool| {
         let pause = Duration::from_millis(if replace { 50 } else { 0 });
         std::thread::sleep(pause);
