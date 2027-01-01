@@ -16,6 +16,7 @@ grep-regex = "0.1.15"
 grep-matcher = "0.1.10"
 memchr = "2.8.4"
 thiserror = "2.0.21"
+ignore = "0.4.35"
 
 [dev-dependencies]
 proptest =  { version = "1.12.0", default-features = false, features = ["std"] }

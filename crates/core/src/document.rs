@@ -16,9 +16,9 @@ mod buffer;
 mod page;
 mod save;
 mod text;
-pub use buffer::{Buffer, Change, Edit, Excerpt, Row};
+pub use buffer::{Buffer, Change, Edit, Excerpt, Row, endings};
 pub use page::{Page, Viewport, spans};
-pub use save::{Expected, Format, SaveError, Saved, Snapshot, Stamp};
+pub use save::{Expected, Format, SaveError, Saved, Snapshot, Stamp, write_file};
 pub use text::{Chunk, Replacement, Spot};
 
 const SAMPLE: usize = 64 * 1024;
@@ -305,6 +305,10 @@ impl FileSource {
     }
     pub fn bom(&self) -> usize {
         self.bom
+    }
+    /// When the file was written last, as far as the disk knows.
+    pub fn modified(&self) -> Option<std::time::SystemTime> {
+        self.modified
     }
     pub fn encoding(&self) -> &'static Encoding {
         self.encoding

@@ -3,7 +3,7 @@ use proptest::prelude::*;
 use std::path::Path;
 use stratapad_core::{Buffer, Edit, FileSource, Viewport};
 
-static NEVER: AtomicBool = AtomicBool::new(false);
+pub(crate) static NEVER: AtomicBool = AtomicBool::new(false);
 
 fn open(text: &[u8], label: &str, check: impl FnOnce(&mut Buffer)) {
     use std::sync::atomic::AtomicU32;
@@ -26,7 +26,7 @@ fn open(text: &[u8], label: &str, check: impl FnOnce(&mut Buffer)) {
     std::fs::remove_file(path).unwrap();
 }
 
-fn query(text: &str, options: Options) -> Query {
+pub(crate) fn query(text: &str, options: Options) -> Query {
     Query::new(text, options).unwrap()
 }
 
@@ -40,12 +40,12 @@ fn all(found: &Matches) -> Vec<Range<u64>> {
     (0..found.rows()).flat_map(|row| found.row(row)).collect()
 }
 
-const PLAIN: Options = Options {
+pub(crate) const PLAIN: Options = Options {
     case: true,
     word: false,
     regex: false,
 };
-const REGEX: Options = Options {
+pub(crate) const REGEX: Options = Options {
     regex: true,
     ..PLAIN
 };

@@ -12,7 +12,9 @@ use std::{
 };
 use stratapad_core::{Chunk, Replacement, Snapshot, Spot};
 
+mod files;
 mod matches;
+pub use files::{Failure, Found, InFile, Names, Scope, Tally};
 pub use matches::Matches;
 
 /// This many matches are kept. Further ones only count.
@@ -511,7 +513,7 @@ impl Query {
             found.rough |= rough;
             batch
                 .drain(..)
-                .for_each(|(start, len, joined)| found.push(start, len, joined));
+                .for_each(|(start, len, joined)| _ = found.push(start, len, joined));
         };
         document.read(cancel, self.open, |chunk| {
             same &= chunk.inside;

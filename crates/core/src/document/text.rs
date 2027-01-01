@@ -1,6 +1,6 @@
 //! The text of a snapshot in UTF-8, for a search through all of it.
 use super::{
-    buffer::{Piece, Slice, TYPED, decode, endings, marks::Move},
+    buffer::{Excerpt, Piece, Slice, TYPED, decode, endings, marks::Move},
     save::put,
     *,
 };
@@ -66,6 +66,42 @@ impl Chunk<'_> {
             end >= LONG[1]
         } else {
             self.offset(end) - line >= LONG[0] as u64
+        }
+    }
+
+    /// The text of a line from about `before` bytes before a place to about
+    /// `after` bytes behind it. The line starts at `head`.
+    pub fn excerpt(&self, head: u64, at: u64, before: u64, after: usize) -> Excerpt {
+        let inside = |i: usize| self.text.get(i).is_some_and(|b| b & 0xc0 == 0x80);
+        let mut here = self.find(at).min(self.text.len());
+        if self.decoded() && here < self.text.len() {
+            here = boundary(self.text, here);
+        }
+        let first = at.saturating_sub(before).max(head);
+        let mut from = here;
+        while from > 0 && self.offset(from - 1) >= first {
+            from -= 1;
+        }
+        // Damaged text can hold any number of such bytes.
+        from += (from..here.min(from + 3))
+            .take_while(|&i| inside(i))
+            .count();
+        let line = &self.text[here..];
+        let end = memchr::memchr2(CR, LF, line).map_or(self.text.len(), |end| here + end);
+        let to = end.min(here + after);
+        let to = to + (to..end.min(to + 3)).take_while(|&i| inside(i)).count();
+        let mut slice = Slice::default();
+        if let Some(all) = self.map {
+            slice = all.part(from..to);
+        } else {
+            decode(UTF_8, &self.text[from..to], self.offset(from), &mut slice);
+            slice.end = self.offset(to);
+        }
+        let more = to < end || end == self.text.len() && self.cut;
+        Excerpt {
+            slice,
+            column: 0,
+            cut: (self.offset(from) > head, more),
         }
     }
 
@@ -351,6 +387,40 @@ impl Snapshot {
             line
         };
         self.read_from(start, Window::default(), cancel, whole, each)
+    }
+
+    /// Go to places that are in order, each given along with the start of its
+    /// line. Those that are close to each other come with the same text. A
+    /// place behind the end of the document is left out.
+    pub fn visit(
+        &self,
+        places: &[(u64, u64)],
+        cancel: &AtomicBool,
+        mut each: impl FnMut(&Chunk, usize),
+    ) -> io::Result<()> {
+        let mut next = 0;
+        while let Some(&(line, at)) = places.get(next) {
+            let first = next;
+            // What is shown before the place has to be there, too.
+            let from = at.saturating_sub(SAMPLE as u64).max(line);
+            self.read_at((line, from), cancel, false, |chunk| {
+                let end = chunk.range.end;
+                let last = end > chunk.text.len();
+                let until = chunk.offset(end.min(chunk.text.len()));
+                let there = |at: u64| at < until || last && at == until;
+                while places.get(next).is_some_and(|place| there(place.1)) {
+                    each(chunk, next);
+                    next += 1;
+                }
+                if next > first {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(end)
+                }
+            })?;
+            next = next.max(first + 1);
+        }
+        Ok(())
     }
 
     /// The same from the start of a line on, or from any byte of UTF-8.

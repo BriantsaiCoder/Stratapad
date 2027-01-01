@@ -145,6 +145,17 @@ fn retire(backup: &Path, expected: Option<&Stamp>) -> bool {
     !foreign
 }
 
+/// Let `write` fill a new file that takes the name `path` only when it is
+/// complete. What is there now has to be what was expected.
+pub fn write_file(
+    path: &Path,
+    expected: &Expected,
+    cancel: &AtomicBool,
+    write: impl FnOnce(&mut dyn Write) -> Result<(), SaveError>,
+) -> Result<Saved, SaveError> {
+    put(path, expected, cancel, 0, |out| write(out))
+}
+
 /// Let `write` fill a new file, and give it the name `path`. It has about
 /// `room` bytes.
 pub(super) fn put(

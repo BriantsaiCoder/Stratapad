@@ -522,3 +522,84 @@ proptest! {
         });
     }
 }
+
+#[test]
+fn an_excerpt_shows_a_place_like_a_page_does() {
+    let text = "一\u{301}中文 abc\r\n\tde中f\n\n尾é";
+    let wide = |order: fn(u16) -> [u8; 2]| text.encode_utf16().flat_map(order).collect();
+    let files: [(&str, Vec<u8>); 3] = [
+        ("utf-8", text.into()),
+        ("utf-16le", wide(u16::to_le_bytes)),
+        ("utf-16be", wide(u16::to_be_bytes)),
+    ];
+    let never = AtomicBool::new(false);
+    for (label, data) in files {
+        sample(&data, |path| {
+            let buffer = open(path, label);
+            let (_, places) = joined(&buffer.now());
+            let last = [buffer.len()];
+            let chars = text.chars().zip(places);
+            // No match is within a line ending.
+            let places = chars.filter(|c| c.0 != '\n').map(|c| c.1).chain(last);
+            let spots: Vec<_> = places
+                .map(|at| (buffer.offset(buffer.line(at).unwrap()).unwrap(), at))
+                .collect();
+            for before in [0, 1, 2, 5, 100] {
+                let mut seen = 0;
+                let snapshot = Snapshot::of(buffer.source());
+                let visit = snapshot.visit(&spots, &never, |chunk, i| {
+                    assert_eq!(i, seen);
+                    seen += 1;
+                    let (head, at) = spots[i];
+                    let found = chunk.excerpt(head, at, before, 100);
+                    let row = buffer.row(buffer.line(at).unwrap()).unwrap();
+                    let page = buffer.around(row, at, before, 100).unwrap();
+                    assert_eq!((found.text(), found.cut), (page.text(), page.cut));
+                    assert_eq!(found.find(at), page.find(at));
+                    assert_eq!(found.offset(0), page.offset(0));
+                });
+                visit.unwrap();
+                assert_eq!(seen, spots.len());
+            }
+        });
+    }
+}
+
+#[test]
+fn an_excerpt_is_short_and_survives_a_file_that_is_another_one_now() {
+    let text = "中x".repeat(SAMPLE);
+    let never = AtomicBool::new(false);
+    sample(format!("a\n{text}\n").as_bytes(), |path| {
+        let source = FileSource::open(path).unwrap();
+        let snapshot = Snapshot::of(&source);
+        let places = [(2, 2), (2, 2 + 4 * 1000), (2, 2 + 4 * 60_000), (3, 1 << 30)];
+        let mut found = Vec::new();
+        let each = |chunk: &Chunk, i: usize| {
+            let (head, at) = places[i];
+            let part = chunk.excerpt(head, at, 8, 10);
+            found.push((part.text().to_owned(), part.cut));
+        };
+        snapshot.visit(&places, &never, each).unwrap();
+        let end = "中x中x中";
+        let first = (end.to_owned(), (false, true));
+        let later = (format!("中x中x{end}"), (true, true));
+        assert_eq!(found, [first, later.clone(), later]);
+    });
+    // The place was the start of a character before.
+    for (data, label) in [
+        ("中中\n中".as_bytes(), "utf-8"),
+        (b"\xa4\xa4\xa4\xa4\n", "big5"),
+    ] {
+        sample(data, |path| {
+            let snapshot = Snapshot::of(&FileSource::open_as(path, label).unwrap());
+            for at in 0..12 {
+                let visit = snapshot.visit(&[(0, at)], &never, |chunk, _| {
+                    for before in 0..4 {
+                        chunk.excerpt(at.min(1), at, before, 1).shown(10);
+                    }
+                });
+                visit.unwrap();
+            }
+        });
+    }
+}
