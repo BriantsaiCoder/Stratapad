@@ -50,7 +50,8 @@ impl Stamp {
     }
 
     /// Describe the file, unless it changed or came to this name since then. A
-    /// link counts, too. It is an error if the disk cannot tell.
+    /// link counts, too. It is an error if the disk cannot tell. One that keeps
+    /// time in coarse steps, such as FAT, can miss a change within the last step.
     pub fn unless_new(path: &Path, since: Instant) -> io::Result<Option<Self>> {
         let stamp = Self::of(path)?;
         let new = |path: &Path| {
