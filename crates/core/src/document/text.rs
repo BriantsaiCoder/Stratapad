@@ -310,6 +310,7 @@ fn boundary(text: &[u8], at: usize) -> usize {
         .take_while(inside)
         .count()
         .min(3)
+        .min(at)
 }
 
 impl Snapshot {
@@ -421,11 +422,8 @@ impl Snapshot {
                 return Ok(());
             }
             let done = done.max(until);
-            let drop = if cut {
-                boundary(text, done.min(text.len() - 1).saturating_sub(LEAD))
-            } else {
-                until
-            };
+            // What is before a line can tell what its first bytes are.
+            let drop = boundary(text, done.min(text.len() - 1).saturating_sub(LEAD));
             if raw {
                 feed.raw.drain(..drop);
             } else {
