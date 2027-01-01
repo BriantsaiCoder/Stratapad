@@ -33,6 +33,8 @@ pub(super) struct Hunt {
     chosen: bool,
     pub(super) place: PathBuf,
     page: Page,
+    /// When the search began, until its first match is in the window.
+    began: Option<Instant>,
 }
 
 /// The largest file in bytes. Nothing means that every size will do.
@@ -120,7 +122,7 @@ impl Shell {
             most,
         };
         hunt.chosen |= !place.folder.as_os_str().is_empty();
-        hunt.find = Some(find.clone());
+        (hunt.find, hunt.began) = (Some(find.clone()), Some(Instant::now()));
         let folder = hunt.folder.get_or_insert_with(|| {
             let window = self.window.clone();
             Folder::new(move |news| {
@@ -175,6 +177,9 @@ impl Shell {
             ui.set_far_hits(ModelRc::new(rows));
         }
         let new = page.nth != hunt.page.nth;
+        if let Some(began) = hunt.began.take_if(|_| page.total > 0 && !page.wrong) {
+            tracing::info!("first match in the folder after {:?}", began.elapsed());
+        }
         hunt.page = page;
         if new {
             drop(state);
