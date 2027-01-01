@@ -78,7 +78,7 @@ D01 決定授權方式，D02 涵蓋既有 GitHub 公開儲存庫。另建遠端�
 
 ## 桌面 UI/UX 設計基準
 
-已確認的第一版設計稿為 `Stratapad-Desktop-UX.pdf`（16 頁，1280 × 800），可編輯原稿為 `Stratapad-UX-20261220.pen`。依規格「設計稿頁次與驗收對照」逐階段核對，V1 對應第 01–12 頁、V2 第 13–15 頁、V3 第 16 頁。Pencil 僅供設計，產品使用 Rust + Slint 桌面 GUI。畫面尺寸、示例資料與替代字型僅供參考，實際視窗需支援縮放與平台字型。
+已確認的第一版設計稿為 `Stratapad-Desktop-UX.pdf`（16 頁，1280 × 800）。檔案不在 repo，存於維護者 Mac 的 `~/Downloads/coding_agent_project/artifacts/stratapad-design/`。讀不到時如實記為未核對，不得宣告設計稿核對通過。可編輯原稿 `Stratapad-UX-20261220.pen` 目前只剩空白檔，以 PDF 為準。依規格「設計稿頁次與驗收對照」逐階段核對，V1 對應第 01–12 頁、V2 第 13–15 頁、V3 第 16 頁。Pencil 僅供設計，產品使用 Rust + Slint 桌面 GUI。畫面尺寸、示例資料與替代字型僅供參考，實際視窗需支援縮放與平台字型。
 
 這 16 頁只涵蓋 V1–V3。V4、V5 延續文件優先、進階面板收合的原則，各 GUI 階段補上相應操作流程、介面狀態與 Windows 實測證據，不沿用舊頁次宣告通過。
 
@@ -130,7 +130,7 @@ M2-A 至 M2-E 是同一里程碑內的順序，維持 49 個里程碑、M2 一�
 
 依規格「共同完成條件與驗收」逐階段記錄適用的 OSS 證據，包含 M0 的依賴授權檢查、首次公開前查核與每次正式發行的封裝複核。
 
-1. M0 按規格「M0 執行清單與停止條件」逐步進行。在 Windows 11 驗證 1GB 捲動、閒置 CPU、中文 IME 候選框、字型與欄位、平台快捷鍵。寫入 `docs/m0-spike.md`。任一未核准的失敗先停下回報，缺 Windows 證據維持未完成。本次核准的開發基準保留 Slint。M0 如實記錄 Windows 原型各項結果，已回報的 GUI 缺口由 M2 正式閱讀介面驗收，包括空白視窗冷啟動、首屏、繪製預算、長間隔、實際呈現、同一讀取路徑的手動捲動、微軟正黑體與跨 DPI 欄界，以及新版 IME、選單和快捷鍵回歸。不得將待驗項記為通過。其他必要修正完成、當前版本 CI 與獨立審查通過且無未結問題後，才合併並啟動已授權的 M1。變更 GUI 方案須另行確認。
+1. M0 已結案並合併（[PR 1](https://github.com/BriantsaiCoder/Stratapad/pull/1)）。原條件與交接範圍見規格「M0 執行清單與停止條件」，實測結果見 `docs/m0-spike.md`。開發基準保留 Slint，變更 GUI 方案須另行確認。M0 交接的 GUI 項目依 M2-E 驗收，不得將待驗項記為通過。
 2. 每階段須建置 Windows 版並通過 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`。Linux CI 僅測 core。
 3. 每項驗收對應自動測試或 `docs/checklists/<milestone>.md` 的手動步驟。GUI 記錄設計稿頁次、Windows 截圖及差異，核對 UX01–UX20、原生互動、CPU、DPI 及 IME。M12 規劃首次使用者測試。Git 及工具鏈在隔離測試環境驗證。
 4. 效能成果附加至 `docs/bench.md`，列 OS、硬體、檔案大小、首屏、索引、私有記憶體、閒置 CPU 與適用基準。外部程序另列總成本。依規格區分目標與實測，未驗證不得宣告通過。
