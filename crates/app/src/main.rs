@@ -497,6 +497,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         platform::hold_sign_out(ui.window(), move || {
             holds.upgrade().is_some_and(|shell| shell.holds())
         });
+        // A window that starts minimized is not drawn for now.
+        slint::Timer::single_shot(std::time::Duration::from_millis(200), measure::started);
+        measure::first_drawing().await;
         let Some(shell) = first.upgrade() else { return };
         if let Some(path) = path {
             shell.open(path);
