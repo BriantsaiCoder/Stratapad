@@ -14,3 +14,4 @@ undocumented_unsafe_blocks = "deny"
 
 [dependencies]
 stratapad-core = { path = "../crates/core" }
+stratapad-search = { path = "../crates/search" }

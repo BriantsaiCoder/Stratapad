@@ -1,4 +1,5 @@
 use super::*;
+use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -382,6 +383,33 @@ pub(super) fn cell_width(g: &str, col: usize) -> usize {
     } else {
         g.width()
     }
+}
+
+/// The columns that parts of a text take, which starts at the given one. The
+/// parts are in order, so that this reads the text only once.
+pub fn spans(text: &str, mut column: usize, parts: &[Range<usize>]) -> Vec<(usize, usize)> {
+    let mut at = 0;
+    // The last character that a part ended in. The next can start there, too.
+    let mut last = (0..0, 0);
+    // The start of the character that holds the position, or its end.
+    let mut reach = |to: usize, whole: bool| {
+        if !whole && last.0.contains(&to) {
+            return last.1;
+        }
+        for (i, g) in text[at..].grapheme_indices(true) {
+            let next = at + i + g.len();
+            if at + i >= to || !whole && next > to {
+                at += i;
+                return column;
+            }
+            last = (at + i..next, column);
+            column += cell_width(g, column);
+        }
+        at = text.len();
+        column
+    };
+    let part = |part: &Range<usize>| (reach(part.start, false), reach(part.end, true));
+    parts.iter().map(part).collect()
 }
 
 impl Page {

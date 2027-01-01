@@ -510,7 +510,7 @@ const DISCARD: usize = 1;
 fn windows() {
     let (tx, events) = mpsc::channel();
     slint::platform::set_platform(Box::new(Screen(tx))).unwrap();
-    let scenes: [(&str, Scene); 43] = [
+    let scenes: [(&str, Scene); 46] = [
         ("messages stay", messages_stay_until_the_reader_goes_on),
         ("undo", undoing_everything_is_no_unsaved_change),
         ("quit", quitting_asks_about_what_was_typed_meanwhile),
@@ -546,6 +546,9 @@ fn windows() {
         ("list", the_list_of_bookmarks_comes_back_with_its_tab),
         ("below", a_press_below_the_last_line_sets_no_bookmark),
         ("composing", a_question_waits_while_text_is_composed),
+        ("search", text_is_found_and_replaced_from_the_keyboard),
+        ("stop-replace", a_replacement_stops_with_the_bar),
+        ("results", the_list_of_matches_leads_to_their_lines),
         ("stay", staying_leaves_no_question_behind),
         ("blocked: stay", staying_does_not_hold_back_a_message),
         ("long", a_long_question_leaves_its_buttons_in_reach),
@@ -1137,6 +1140,187 @@ fn a_press_below_the_last_line_sets_no_bookmark(desk: &Desk) {
     assert_eq!(marks(desk), [rows as u64]);
 }
 
+/// Press a key in whatever has the focus.
+fn press(desk: &Desk, key: impl Into<SharedString>) {
+    use slint::platform::WindowEvent::{KeyPressed, KeyReleased};
+    let text = key.into();
+    let window = desk.ui.window();
+    window.dispatch_event(KeyPressed { text: text.clone() });
+    window.dispatch_event(KeyReleased { text });
+}
+
+fn with(desk: &Desk, held: slint::platform::Key, key: impl Into<SharedString>) {
+    use slint::platform::WindowEvent::{KeyPressed, KeyReleased};
+    let text: SharedString = held.into();
+    let window = desk.ui.window();
+    window.dispatch_event(KeyPressed { text: text.clone() });
+    press(desk, key);
+    window.dispatch_event(KeyReleased { text });
+}
+
+fn a_replacement_stops_with_the_bar(desk: &Desk) {
+    use slint::platform::Key;
+    // The last line keeps a search busy, and no page shows it.
+    let long = if cfg!(debug_assertions) {
+        7_000
+    } else {
+        100_000
+    };
+    let bit = |i: u32| if i.count_ones() & 1 == 0 { '0' } else { '1' };
+    let line: String = (0..long).map(bit).collect();
+    fs::write(desk.dir.join("slow.txt"), "2\n".repeat(200) + &line).unwrap();
+    desk.shell.open(desk.dir.join("slow.txt"));
+    desk.until(|desk| desk.ui.get_ready() && desk.ui.get_label() == "slow.txt");
+    desk.ui.set_regex(true);
+    desk.ui.set_query("[01]*1[01]{5000}[23]|2".into());
+    desk.ui.invoke_open_find(true);
+    desk.until(|desk| desk.ui.get_find_busy());
+    desk.ui.invoke_replace_all("x".into());
+    desk.until(|desk| desk.ui.get_find_note().contains("全部取代中"));
+    // As if no frame had shown yet that there is work to stop.
+    desk.ui.set_find_busy(false);
+    press(desk, Key::Escape);
+    assert!(!desk.ui.get_finding());
+    desk.until(|desk| desk.told().contains("已停止全部取代"));
+    desk.ui.set_regex(false);
+    assert!(!desk.dirty(desk.shell.active()));
+}
+
+fn text_is_found_and_replaced_from_the_keyboard(desk: &Desk) {
+    use slint::platform::Key;
+    let id = desk.open("a.txt");
+    let noted = |desk: &Desk, note: &str| desk.ui.get_find_note().contains(note);
+    desk.ui.invoke_open_find(false);
+    desk.rest();
+    for key in ["a", ".", "t"] {
+        press(desk, key);
+    }
+    assert_eq!(desk.ui.get_query(), "a.t");
+    desk.until(|desk| noted(desk, "共 200 筆"));
+    press(desk, Key::Return);
+    desk.until(|desk| noted(desk, "第 1 / 200 筆"));
+    with(desk, Key::Shift, Key::Return);
+    desk.until(|desk| noted(desk, "第 200 / 200 筆（從結尾繼續）"));
+    assert_eq!(desk.ui.get_caret_column(), 3);
+    // The next key belongs to the field, not to the match.
+    press(desk, "x");
+    desk.until(|desk| noted(desk, "共 200 筆") || noted(desk, "沒有符合"));
+    assert!(!desk.dirty(id));
+    // From here on the text gets the keys, and F3 still knows what to look for.
+    press(desk, Key::Escape);
+    assert!(!desk.ui.get_finding());
+    press(desk, "y");
+    desk.until(|desk| desk.dirty(id));
+    desk.ui.set_query("txt".into());
+    desk.ui.invoke_open_find(true);
+    desk.rest();
+    desk.until(|desk| noted(desk, "筆"));
+    desk.ui.invoke_replace_all("中".into());
+    desk.until(|desk| desk.told().contains("已取代 199 筆"));
+    press(desk, Key::Escape);
+    // The text has the keys, and closes the bar, too.
+    desk.ui.invoke_open_find(false);
+    desk.ui.invoke_focus_document();
+    desk.rest();
+    press(desk, Key::Escape);
+    assert!(!desk.ui.get_finding());
+    let undo = Action::Do(Command::Undo);
+    desk.shell.submit(undo);
+    desk.shell.submit(Action::Do(Command::Undo));
+    desk.until(|desk| !desk.dirty(id));
+}
+
+fn the_list_of_matches_leads_to_their_lines(desk: &Desk) {
+    use slint::platform::Key;
+    let a = desk.open("a.txt");
+    desk.ui.invoke_open_find(false);
+    desk.ui.set_query("txt".into());
+    desk.ui.set_listing(true);
+    desk.until(|desk| desk.ui.get_list_total() == 200);
+    desk.rest();
+    let shown = desk.ui.get_list_rows() as usize;
+    let first = |desk: &Desk| desk.ui.get_hits().row_data(0).map(|hit| hit.line);
+    desk.until(|desk| desk.ui.get_hits().row_count() == shown);
+    // Only what is on screen is read.
+    desk.ui.invoke_list_to(150);
+    desk.until(|desk| first(desk) == Some("151".into()));
+    desk.ui.invoke_go_match(150);
+    let at = |desk: &Desk, line: u32| desk.ui.get_position().contains(&format!("行 {line} "));
+    desk.until(|desk| at(desk, 151));
+    assert_eq!(desk.ui.get_list_current(), 150);
+    // A press means the row that is there, even if others are on their way.
+    desk.rest();
+    let there = desk.ui.get_list_start();
+    desk.ui.set_list_first(0);
+    let bottom = desk.ui.window().size().height as f32 / desk.ui.window().scale_factor();
+    let position = slint::LogicalPosition::new(300.0, bottom - 90.0);
+    let button = slint::platform::PointerEventButton::Left;
+    use slint::platform::WindowEvent::{PointerPressed, PointerReleased};
+    desk.ui
+        .window()
+        .dispatch_event(PointerPressed { position, button });
+    desk.ui
+        .window()
+        .dispatch_event(PointerReleased { position, button });
+    let rows = there..there + shown as i32;
+    assert!(rows.contains(&desk.ui.get_list_current()));
+    assert_ne!(desk.ui.get_list_current(), 150);
+    desk.ui.invoke_list_to(150);
+    desk.ui.invoke_go_match(150);
+    desk.until(|desk| at(desk, 151) && desk.ui.get_list_current() == 150);
+    // The arrow keys go on while the list has the focus.
+    desk.ui.invoke_focus_list();
+    press(desk, Key::DownArrow);
+    press(desk, Key::DownArrow);
+    desk.until(|desk| at(desk, 153));
+    press(desk, Key::End);
+    desk.until(|desk| at(desk, 200) && desk.ui.get_list_first() as usize == 200 - shown);
+    // The next page leaves the list there.
+    desk.shell.submit(Action::Do(Command::Reveal));
+    desk.rest();
+    assert_eq!(desk.ui.get_list_first() as usize, 200 - shown);
+    // Another tab has matches of its own, and this one finds them again.
+    let b = desk.open("b.md");
+    desk.until(|desk| desk.ui.get_find_note().contains("沒有符合"));
+    assert_eq!(desk.ui.get_list_total(), 0);
+    desk.shell.select(a);
+    // The list of the other one is still on screen.
+    let row = Command::GoMatch(0, 0);
+    assert!(!desk.shell.submit(Action::Do(row)));
+    desk.ui.invoke_replace_all("x".into());
+    desk.rest();
+    assert!(desk.told().contains("沒有取代") && !desk.dirty(a));
+    desk.shell.reload("".into());
+    desk.shell.export();
+    assert!(desk.told().contains("沒有匯出"));
+    desk.until(|desk| desk.ui.get_list_total() == 200);
+    // The same goes for a text that is read again.
+    desk.shell.reload("".into());
+    desk.ui.invoke_replace_all("x".into());
+    desk.rest();
+    desk.until(|desk| !unanswered(desk, a) && desk.ui.get_list_total() == 200);
+    assert!(!desk.dirty(a));
+    // While a list has the keys, none of them takes the match out of the text.
+    desk.ui.invoke_go_match(3);
+    desk.until(|desk| at(desk, 4));
+    for panel in [0, MARKS] {
+        if panel == 0 {
+            desk.ui.invoke_focus_list();
+        } else {
+            desk.ui.set_panel(panel);
+        }
+        desk.rest();
+        with(desk, Key::Control, "x");
+        desk.rest();
+        desk.until(|desk| !unanswered(desk, a));
+        assert!(!desk.dirty(a) && !desk.told().contains("剪貼簿"));
+    }
+    desk.ui.set_panel(0);
+    desk.shell.close(vec![a, b], false);
+    desk.rest();
+    assert!(!desk.ui.get_listed());
+}
+
 fn a_question_waits_while_text_is_composed(desk: &Desk) {
     let [a, b, c] = ["a.txt", "b.txt", "c.txt"].map(|name| desk.open(name));
     desk.edit(a);
@@ -1187,6 +1371,7 @@ fn an_undone_edit_leaves_no_trace_behind(desk: &Desk) {
     desk.edit(id);
     desk.shell.submit(Action::Do(Command::Undo));
     desk.shell.select(other);
+    desk.until(|desk| !unanswered(desk, id));
     desk.rest();
     assert!(!desk.dirty(id));
 }

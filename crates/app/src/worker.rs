@@ -9,7 +9,8 @@ use crate::{
     show_mode, show_page,
     ui::{self, Pad},
     viewer::{
-        BUSY, Before, CHANGED, CHANGED_UNSAVED, Document, Frame, GONE, LISTED, Spot, append, unrun,
+        BUSY, Before, CHANGED, CHANGED_UNSAVED, Document, Find, Frame, GONE, LISTED, List, Listed,
+        Spot, append, unrun,
     },
 };
 use slint::{ModelRc, SharedString, VecModel};
@@ -54,6 +55,10 @@ pub struct Request {
     pub near: Option<Near>,
     /// The window shows the list of bookmarks.
     pub listing: bool,
+    /// What to look for while the search bar is open.
+    pub find: Option<Arc<Find>>,
+    /// The part of the list of matches on screen, if the window shows it.
+    pub list: Option<List>,
     /// Counts how often the window started over with an empty list.
     pub lists: u64,
     pub encoding: Option<String>,
@@ -145,6 +150,8 @@ impl Request {
             marks: BTreeSet::new(),
             near: None,
             listing: false,
+            find: None,
+            list: None,
             lists: 0,
             encoding: None,
             generation: 0,
@@ -188,6 +195,7 @@ impl Request {
         self.view.left = 0;
         self.extent = 0;
         self.settle();
+        self.commands.clear();
         self.reopen();
     }
     /// Go on where the last session ended.
@@ -278,8 +286,11 @@ impl Request {
         self.unseen = true;
         self.paused = false;
         self.total = None;
-        // They belong to the document that is given up.
-        self.commands.clear();
+        // The others belong to the text that is given up.
+        self.commands.retain(|command| {
+            use Command::{ClearMarks, Mark, Marks};
+            matches!(command, Mark(..) | Marks(_) | ClearMarks)
+        });
         self.edited = None;
         self.dirty = false;
         self.reveal = false;
@@ -289,6 +300,18 @@ impl Request {
     pub fn tell(&mut self, message: &str) {
         self.notice = Some(append(self.notice.as_deref().unwrap_or_default(), message));
     }
+
+    /// Take over which part of a list is shown, unless the reader has moved it
+    /// or looks for something else by now.
+    fn scrolled(&mut self, asked: &Self, shown: Option<&Listed>) {
+        if self.find == asked.find
+            && let (Some(list), Some(shown)) = (&mut self.list, shown)
+            && asked.list.is_some_and(|asked| asked.first == list.first)
+        {
+            list.first = shown.first;
+        }
+    }
+
     /// Whether the reader has seen this error already. A dismissed one returns
     /// only for a new input, another message or after a page.
     fn repeats(&self, error: Option<&'static str>) -> bool {
@@ -311,6 +334,12 @@ impl Request {
     /// An edit counts as soon as it is typed.
     pub fn unsaved(&self) -> bool {
         self.dirty || self.edited.is_some()
+    }
+    /// Whether there is unsaved text after a save that ended at `revision`.
+    fn left(&self, ended: Ended, revision: u64) -> bool {
+        // Input that no one took yet may still be refused, so a failure cannot
+        // say that it was kept.
+        self.dirty || ended != Ended::Failed && self.edited.is_some_and(|r| r > revision)
     }
     /// Saving can give the document another name or encoding.
     pub fn saved(&mut self, path: &Path, encoding: &str) {
@@ -382,6 +411,7 @@ fn ready(
     timed: bool,
     manual: bool,
     renew: bool,
+    told: &mut Option<String>,
 ) -> io::Result<bool> {
     let Some(doc) = document else {
         return Ok(true);
@@ -395,11 +425,18 @@ fn ready(
     match progress {
         Ok(progress) => Ok(manual || progress),
         Err(e) if renew && outdated(&e) => {
-            *document = None;
+            *told = leave(document);
             Ok(true)
         }
         Err(e) => Err(e),
     }
+}
+
+/// Give up a document. Return what the reader should still know about it.
+fn leave(document: &mut Option<Document>) -> Option<String> {
+    let mut doc = document.take()?;
+    doc.halt();
+    doc.take_notice()
 }
 
 /// A page or an error on its way to the window, and whether it answers an input.
@@ -540,18 +577,31 @@ pub fn worker(
         if listing.is_none() {
             listed = None;
         }
+        let mut told = None;
         if generation != req.generation {
             generation = req.generation;
-            document = None;
+            told = leave(&mut document);
         }
         if follow && document.as_ref().is_some_and(Document::detached) {
-            document = None; // Follow the file that was saved, not the one before.
+            // Follow the file that was saved, not the one before.
+            told = leave(&mut document);
         }
         let started = received.max(req.sent);
         let idle = commands.is_empty();
+        // Tabs behind the active one hold no matches.
+        let find = req.find.clone().filter(|_| !req.hidden);
+        if let Some(doc) = &mut document {
+            if req.hidden {
+                doc.put_away();
+            }
+            // This comes before `ready`, which puts in a finished replacement.
+            doc.stop_first(waiting.as_mut());
+            // Nobody goes to a match of what was looked for before.
+            doc.look_for(&find, req.list, follow);
+        }
         let mut read = || -> io::Result<Option<Frame>> {
             let renew = follow || !typed && (req.unseen || req.hidden);
-            if !ready(&mut document, timed, manual, renew)?
+            if !ready(&mut document, timed, manual, renew, &mut told)?
                 || req.hidden && document.is_none() && idle
                 || probe && document.is_some() && !manual
             {
@@ -576,9 +626,9 @@ pub fn worker(
                 document = Some(doc);
             }
             let doc = document.as_mut().unwrap();
+            doc.look_for(&find, req.list, follow);
             doc.run(waiting.take().unwrap_or_default(), follow)?;
             if req.hidden {
-                doc.put_away();
                 return Ok(None);
             }
             let (view, spot, paused) = (req.view, req.spot, req.paused);
@@ -586,6 +636,7 @@ pub fn worker(
                 .map(Some)
         };
         let mut result = read();
+        let reached = document.as_mut().is_some_and(Document::take_reached);
         let mut ended = document.as_mut().and_then(Document::take_ended);
         let busy = document.as_ref().is_some_and(Document::saving);
         if to_restore && !busy && ended.is_none() {
@@ -599,9 +650,9 @@ pub fn worker(
             ended = Some((Ended::Failed, why.into()));
         }
         saving = busy;
-        req.dirty = document.as_ref().is_some_and(Document::dirty);
+        req.dirty = document.as_ref().is_some_and(Document::unsaved);
         // This page may never be shown, but the messages have to be.
-        let mut notice: Vec<String> = Vec::new();
+        let mut notice = Vec::from_iter(told);
         notice.extend(match &mut result {
             Ok(Some(frame)) => frame.notice.take(),
             _ => document.as_mut().and_then(Document::take_notice),
@@ -611,6 +662,8 @@ pub fn worker(
         // Otherwise the reader has left this document in the meantime.
         if latest.generation == generation {
             latest.dirty = req.dirty;
+            // This page may be given up for a later one, which has to show it, too.
+            latest.reveal |= reached;
             if latest.hidden && latest.edited.is_some_and(|r| r <= req.revision) {
                 // No page will come that answers it.
                 latest.edited = None;
@@ -629,10 +682,12 @@ pub fn worker(
                 if latest.marks != *marks {
                     latest.marks = marks.clone();
                 }
-                if let Ok(Some(frame)) = &result
-                    && let Some(near) = doc.near(frame.spot)
-                {
-                    latest.near = Some(near);
+                if let Ok(Some(frame)) = &result {
+                    // This page may be given up, but the list went on.
+                    latest.scrolled(&req, frame.found.list.as_ref());
+                    if let Some(near) = doc.near(frame.spot) {
+                        latest.near = Some(near);
+                    }
                 }
             }
             if let (Some((Ended::Saved, _)), Some(doc)) = (&ended, &document) {
@@ -669,7 +724,7 @@ pub fn worker(
                 let dirty = {
                     let mut req = latest.lock().expect("request mutex");
                     notice.iter().for_each(|told| req.tell(told));
-                    req.dirty || req.edited.is_some_and(|r| r > revision)
+                    req.left(ended, revision)
                 };
                 ui.invoke_save_done(id, ended as i32, why.into(), dirty);
             };
@@ -688,7 +743,9 @@ pub fn worker(
             // The log shrank or was replaced between opening and reading. Keep
             // the page and open it again shortly.
             Err(e) if follow && outdated(&e) => {
-                document = None;
+                if let Some(told) = leave(&mut document) {
+                    requests.lock().expect("request mutex").tell(&told);
+                }
                 if manual {
                     revision = 0; // The request is still unanswered.
                 }
@@ -791,6 +848,10 @@ pub fn worker(
                         show_page(&ui, painter.as_deref(), 0, None);
                     }
                     say(&ui, platform::read_error(&e));
+                    if outdated(&e) && req.find.as_ref().is_some_and(|f| !f.text.is_empty()) {
+                        ui.set_find_busy(false);
+                        ui.set_find_note("檔案已變更，請重新載入".into());
+                    }
                     ui.set_progress(if req.fresh { "" } else { "畫面未更新" }.into());
                     ui.set_indexing(false);
                 }
@@ -911,6 +972,43 @@ mod tests {
     }
 
     #[test]
+    fn a_reload_keeps_only_the_bookmarks_that_wait() {
+        let mut req = Request::initial(Instant::now());
+        let kept = [
+            Command::Mark(Some(3), None),
+            Command::ClearMarks,
+            Command::Marks(vec![5]),
+        ];
+        let fill = |req: &mut Request| {
+            req.commands = vec![Command::Insert("lost".into()), Command::Undo];
+            req.commands.extend(kept.clone());
+        };
+        fill(&mut req);
+        req.reopen();
+        assert_eq!(req.commands, kept);
+        // Those of another file mean nothing.
+        fill(&mut req);
+        req.open("next.log".into());
+        assert!(req.commands.is_empty());
+    }
+
+    #[test]
+    fn a_failed_save_does_not_vouch_for_input_that_nobody_took() {
+        let mut req = Request::initial(Instant::now());
+        for (typed, dirty, ended, left) in [
+            (Some(3), false, Ended::Failed, false),
+            (Some(3), true, Ended::Failed, true),
+            // Whoever goes on after the save would lose it.
+            (Some(3), false, Ended::Saved, true),
+            (Some(3), false, Ended::Cancelled, true),
+            (Some(2), false, Ended::Saved, false),
+        ] {
+            (req.edited, req.dirty) = (typed, dirty);
+            assert_eq!(req.left(ended, 2), left, "{ended:?} {typed:?} {dirty}");
+        }
+    }
+
+    #[test]
     fn a_change_before_the_page_is_shown_reads_the_file_again() {
         let path =
             std::env::temp_dir().join(format!("stratapad-unseen-{}.log", std::process::id()));
@@ -922,10 +1020,10 @@ mod tests {
         let mut document = Some(Document::open(&path, None, tx).unwrap());
         std::fs::write(&path, "one\ntwo\n").unwrap();
         // The page is on screen: keep it and tell the reader.
-        let e = ready(&mut document, true, false, false).unwrap_err();
+        let e = ready(&mut document, true, false, false, &mut None).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
         // Nothing is on screen: the message would replace the pending page.
-        assert!(ready(&mut document, true, false, req.unseen).unwrap());
+        assert!(ready(&mut document, true, false, req.unseen, &mut None).unwrap());
         assert!(document.is_none());
         std::fs::remove_file(path).unwrap();
     }
@@ -1017,6 +1115,36 @@ mod tests {
         req.answered = req.input;
         req.tell("another");
         assert!(!req.repeats(gone), "it brings the message");
+    }
+
+    #[test]
+    fn the_list_goes_on_from_the_match_unless_the_reader_moved_it() {
+        let mut req = Request::initial(Instant::now());
+        req.find = Some(Arc::default());
+        req.list = Some(List {
+            first: 3,
+            rows: 5,
+            ..List::default()
+        });
+        let asked = req.clone();
+        let shown = Listed {
+            first: 40,
+            ..Listed::default()
+        };
+        req.scrolled(&asked, Some(&shown));
+        assert_eq!(req.list.unwrap().first, 40);
+        req.list = Some(List {
+            first: 7,
+            rows: 5,
+            ..List::default()
+        });
+        req.scrolled(&asked, Some(&shown));
+        assert_eq!(req.list.unwrap().first, 7);
+        // The list of another search starts at its top.
+        req.list = asked.list;
+        req.find = None;
+        req.scrolled(&asked, Some(&shown));
+        assert_eq!(req.list.unwrap().first, 3);
     }
 
     #[test]

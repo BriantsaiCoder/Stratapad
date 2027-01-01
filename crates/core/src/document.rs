@@ -15,9 +15,11 @@ use std::{
 mod buffer;
 mod page;
 mod save;
-pub use buffer::{Buffer, Edit, Row};
-pub use page::{Page, Viewport};
+mod text;
+pub use buffer::{Buffer, Change, Edit, Excerpt, Row};
+pub use page::{Page, Viewport, spans};
 pub use save::{Expected, Format, SaveError, Saved, Snapshot, Stamp};
+pub use text::{Chunk, Replacement, Spot};
 
 const SAMPLE: usize = 64 * 1024;
 

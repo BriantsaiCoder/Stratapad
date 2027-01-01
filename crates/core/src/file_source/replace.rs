@@ -1,6 +1,6 @@
 //! Protect an edited file from other writers, and swap in its saved version.
 use super::{File, Path, io};
-use std::fs::Metadata;
+use std::{fs::Metadata, time::SystemTime};
 
 /// Whether nobody can write into a file that `hold` keeps.
 pub(crate) const DENIES_WRITING: bool = cfg!(windows);
@@ -67,6 +67,60 @@ pub(crate) fn examine(path: &Path) -> io::Result<(Metadata, Option<(u64, u64)>)>
     let meta = path.metadata()?;
     let id = (meta.dev(), meta.ino());
     Ok((meta, Some(id)))
+}
+
+/// When the file or its name changed last. Unlike the time of the last write,
+/// this tells of a file that was moved here. It is an error if the disk does not
+/// know it. A link has a time of its own.
+#[cfg(windows)]
+pub(crate) fn touched(path: &Path) -> io::Result<SystemTime> {
+    use std::{
+        ffi::c_void,
+        os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+        time::Duration,
+    };
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandleEx(
+            file: *mut c_void,
+            class: i32,
+            info: *mut [i64; 5],
+            size: u32,
+        ) -> i32;
+    }
+    const BASIC_INFO: i32 = 0;
+    const OPEN_LINK: u32 = 0x20_0000;
+    // From 1601 to 1970, in steps of 100 ns.
+    const EPOCH: i64 = 116_444_736_000_000_000;
+    let mut options = File::options();
+    let options = options.access_mode(0).custom_flags(OPEN_LINK);
+    let file = options.open(path)?;
+    // Four times, the last one being that of the change, and the attributes.
+    let mut info = [0; 5];
+    let size = size_of_val(&info) as u32;
+    // SAFETY: The file stays open. The system writes no more than `size` bytes.
+    let known = unsafe {
+        GetFileInformationByHandleEx(file.as_raw_handle(), BASIC_INFO, &mut info, size) != 0
+    };
+    if !known {
+        return Err(io::Error::last_os_error());
+    }
+    let steps = u64::try_from(info[3].saturating_sub(EPOCH)).ok();
+    let time = steps.and_then(|steps| {
+        let time = Duration::new(steps / 10_000_000, (steps % 10_000_000) as u32 * 100);
+        SystemTime::UNIX_EPOCH.checked_add(time)
+    });
+    time.ok_or(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn touched(path: &Path) -> io::Result<SystemTime> {
+    use std::{os::unix::fs::MetadataExt, time::Duration};
+    let meta = path.symlink_metadata()?;
+    let time = u64::try_from(meta.ctime()).ok().and_then(|secs| {
+        SystemTime::UNIX_EPOCH.checked_add(Duration::new(secs, meta.ctime_nsec() as u32))
+    });
+    time.ok_or(io::ErrorKind::Unsupported.into())
 }
 
 /// Open the same file again and deny writing to others while it stays open.
@@ -460,6 +514,25 @@ mod tests {
         snapshot
             .save(&path, &Expected::Same(stamp.clone()), &cancel, &progress)
             .unwrap();
+        assert_eq!(icacls(&path, &[]), private);
+
+        // The same goes for a list of matches that takes its place.
+        let copy = dir.path().join("copy.txt");
+        fs::copy(&path, &copy).unwrap();
+        let source = FileSource::open(&copy).unwrap();
+        let index = source.start_index().unwrap().finish(&source).unwrap();
+        let other = Buffer::new(index).unwrap().now();
+        drop((snapshot, buffer));
+        other
+            .export(
+                &path,
+                &Expected::Same(crate::Stamp::of(&path).unwrap()),
+                "\n",
+                [0],
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"1\txsecret\n");
         assert_eq!(icacls(&path, &[]), private);
     }
     #[test]

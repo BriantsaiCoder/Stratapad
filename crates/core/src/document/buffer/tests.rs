@@ -77,6 +77,37 @@ fn all(buffer: &Buffer) -> String {
         .unwrap()
 }
 
+/// Undo or redo, and see that nothing beside the reported change is different.
+fn retrace(buffer: &mut Buffer, undo: bool) -> bool {
+    let now = buffer.now();
+    let change = if undo {
+        buffer.undo().map(|c| c.1)
+    } else {
+        buffer.redo().map(|c| c.1)
+    };
+    let Some(Change { old, added }) = change else {
+        return false;
+    };
+    let raw = |now: &Snapshot, range: Range<u64>| -> Vec<(bool, u64)> {
+        let units = |p: Piece| (p.start..p.start + p.len).map(move |at| (p.added, at));
+        let units = now.pieces.iter().copied().flat_map(units);
+        let size = (range.end - range.start) as usize;
+        units.skip(range.start as usize).take(size).collect()
+    };
+    let new = buffer.now();
+    let (from, to) = (old.end, old.start + added);
+    assert_eq!(raw(&now, 0..old.start), raw(&new, 0..old.start));
+    assert_eq!(raw(&now, from..now.bytes()), raw(&new, to..new.bytes()));
+    // Something is different at both ends of it.
+    let ends = |now: &Snapshot, range: Range<u64>| {
+        let units = raw(now, range);
+        (units.first().copied(), units.last().copied())
+    };
+    let (was, is) = (ends(&now, old.clone()), ends(&new, old.start..to));
+    assert!(old.is_empty() || added == 0 || was.0 != is.0 && was.1 != is.1);
+    true
+}
+
 fn shown(row: &str, view: Viewport) -> String {
     let mut page = Page {
         rows: vec![String::new()],
@@ -210,13 +241,13 @@ proptest! {
                         }
                     }
                     Action::Undo => {
-                        prop_assert_eq!(buffer.undo().is_some(), !undo.is_empty());
+                        prop_assert_eq!(retrace(&mut buffer, true), !undo.is_empty());
                         if let Some(old) = undo.pop() {
                             redo.push(std::mem::replace(&mut model, old));
                         }
                     }
                     Action::Redo => {
-                        prop_assert_eq!(buffer.redo().is_some(), !redo.is_empty());
+                        prop_assert_eq!(retrace(&mut buffer, false), !redo.is_empty());
                         if let Some(new) = redo.pop() {
                             undo.push(std::mem::replace(&mut model, new));
                         }
@@ -309,11 +340,12 @@ fn typing_is_undone_by_words_and_erasing_as_a_whole() {
             enter(&mut buffer, at, c.encode_utf8(&mut [0; 4]));
         }
         assert_eq!(all(&buffer), "one 中文 abtwo");
-        assert_eq!(buffer.undo(), Some(11..11));
+        assert_eq!(buffer.undo().map(|u| u.0), Some(11..11));
         assert_eq!(all(&buffer), "one 中文 two");
-        assert_eq!(buffer.undo(), Some(4..4));
+        assert_eq!(buffer.undo().map(|u| u.0), Some(4..4));
         assert!(!buffer.dirty() && buffer.undo().is_none());
-        assert_eq!((buffer.redo(), buffer.redo()), (Some(11), Some(13)));
+        let mut redo = || buffer.redo().map(|r| r.0);
+        assert_eq!((redo(), redo()), (Some(11), Some(13)));
         // Erase backwards through typed text into the file.
         for at in (2..13).rev() {
             if [5, 6, 8, 9].contains(&at) {
@@ -323,7 +355,7 @@ fn typing_is_undone_by_words_and_erasing_as_a_whole() {
             buffer.edit(at..end, "", Edit::Erase, end..end).unwrap();
         }
         assert_eq!(all(&buffer), "ontwo");
-        assert_eq!(buffer.undo(), Some(13..13));
+        assert_eq!(buffer.undo().map(|u| u.0), Some(13..13));
         assert_eq!(all(&buffer), "one 中文 abtwo");
         // A save or a moved caret ends the group.
         buffer.redo();
@@ -479,6 +511,13 @@ fn a_long_row_is_edited_far_from_its_start() {
     });
 }
 
+#[test]
+fn parts_of_one_character_take_the_same_columns() {
+    let parts = [0..1, 1..3, 3..3, 3..4, 4..5];
+    let spans = crate::spans("e\u{301}z\t", 2, &parts);
+    assert_eq!(spans, [(2, 3), (2, 3), (3, 3), (3, 4), (4, 8)]);
+}
+
 /// The end of an edited piece can leave a slice less room than a character has.
 #[test]
 fn a_long_row_is_measured_in_whole_characters() {
@@ -625,6 +664,8 @@ proptest! {
                 buffer.edit(at..at, &text, Edit::Other, 0..0).unwrap();
             }
             let text = all(&buffer);
+            // Joiners can make one character of a whole row.
+            if text.graphemes(true).any(|g| g.len() >= SAMPLE) { return; }
             let mut want = 0;
             for g in text.graphemes(true) { want += page::cell_width(g, want); }
             assert_eq!(buffer.place(buffer.len()).unwrap(), (1, want), "{label}");
@@ -773,4 +814,36 @@ proptest! {
             Ok(())
         })?;
     }
+}
+
+#[test]
+fn typed_lines_have_no_landmark() {
+    for label in ["utf-8", "big5"] {
+        sample(b"a\nb\n", |path| {
+            let source = FileSource::open_as(path, label).unwrap();
+            let index = source.start_index().unwrap().finish(&source).unwrap();
+            let mut buffer = Buffer::new(index).unwrap();
+            buffer
+                .edit(0..0, &"new\n".repeat(5000), Edit::Other, 0..0)
+                .unwrap();
+            assert_eq!(buffer.landmark(4500), None, "{label}");
+        });
+    }
+}
+
+#[test]
+fn a_landmark_is_known_before_the_first_edit() {
+    let text: Vec<u8> = "ab\n"
+        .repeat(3000)
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    // An open file could not be held for the edit.
+    let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+    std::fs::write(&path, &text).unwrap();
+    let mut buffer = open(&path, "utf-16le");
+    let at = buffer.offset(2500).unwrap();
+    buffer.edit(at..at, "x", Edit::Other, at..at).unwrap();
+    assert_eq!(buffer.landmark(1500), Some((1001, 6000)));
+    assert_eq!(buffer.landmark(2700), None);
 }

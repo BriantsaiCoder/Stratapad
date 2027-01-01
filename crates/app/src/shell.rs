@@ -1,13 +1,13 @@
 //! The open documents of the window, and what is remembered about them.
 use crate::{
     SHOWN, clear,
-    editor::{Command, Go, Rows, Save},
+    editor::{Command, Go, Rows, Save, Swap},
     leave::{After, Ended, Leave, Step},
     platform::{self, text},
     shelf::{Shelf, UNSET},
     show_page,
     ui::{self, Pad},
-    viewer::{BUSY, Spot},
+    viewer::{BUSY, Find, List, Spot},
     worker::{
         BACKLOG, ENDED, FOLLOW_LATER, FOLLOW_UNSAVED, Origin, Request, SETTLED, say, stop_reads,
         unsay, worker,
@@ -27,6 +27,7 @@ use std::{
     thread::JoinHandle,
     time::{Duration, Instant},
 };
+use stratapad_search::Options;
 use stratapad_session::{Entry, Session, Settings, Store, Version, fold};
 
 const MARKS: i32 = 1;
@@ -54,6 +55,13 @@ pub enum Action {
     /// The bookmark of a row on screen, or of the caret.
     Mark(Option<i32>),
     NextMark(bool),
+    /// The search bar or the list of matches changed.
+    Find,
+    FindNext(bool),
+    /// The new text, and whether it is for every match.
+    Replace(String, bool),
+    /// The first row to show of the list of matches.
+    List(usize),
 }
 
 struct Tab {
@@ -176,6 +184,30 @@ pub struct Shell {
     /// The version to restore, and whether its original is gone.
     found: Arc<Mutex<Option<(Origin, bool)>>>,
     done: Cell<bool>,
+}
+
+/// Take over from the window what to look for.
+fn look(ui: &Pad, req: &mut Request) {
+    let find = ui.get_finding().then(|| Find {
+        text: ui.get_query().into(),
+        options: Options {
+            case: ui.get_match_case(),
+            word: ui.get_whole_word(),
+            regex: ui.get_regex(),
+        },
+    });
+    let mut first = req.list.map_or(0, |list| list.first);
+    if req.find.as_deref() != find.as_ref() {
+        req.find = find.map(Arc::new);
+        first = 0;
+    }
+    let rows = ui.get_list_rows().clamp(1, 512) as usize;
+    let columns = ui.get_list_cols().clamp(1, 2048) as usize;
+    req.list = ui.get_listed().then_some(List {
+        first,
+        rows,
+        columns,
+    });
 }
 
 /// Names for the tabs. Files with the same name also get as much of their
@@ -517,6 +549,7 @@ impl Shell {
             req.view.rows = ui.get_rows().clamp(1, 512) as usize;
             req.view.width = ui.get_cols().clamp(1, 2048) as usize;
             req.listing = ui.get_panel() == MARKS;
+            look(&ui, &mut req);
             req.show();
             ui.set_dirty(req.unsaved());
             ui.set_old(req.origin.is_some());
@@ -990,18 +1023,12 @@ impl Shell {
         self.refresh();
         self.proceed(id, step);
         if id == self.active() {
-            let notice = self.with(id, |tab| {
+            self.with(id, |tab| {
                 let mut req = tab.request();
-                // Only a page on its way would wipe it, and has to bring it again.
-                if req.answered == req.input {
-                    req.notice.take()
-                } else {
-                    req.notice.clone()
+                if let Some(notice) = req.notice.take() {
+                    req.say(&ui, &notice);
                 }
             });
-            if let Some(notice) = notice.flatten() {
-                say(&ui, &notice);
-            }
         }
     }
 
@@ -1183,7 +1210,8 @@ impl Shell {
         }
         req.view.rows = ui.get_rows().clamp(1, 512) as usize;
         req.view.width = ui.get_cols().clamp(1, 2048) as usize;
-        let layout = matches!(action, Action::Move(0));
+        look(&ui, &mut req);
+        let layout = matches!(action, Action::Move(0) | Action::Find | Action::List(_));
         let mut command = None;
         // The numbered page on screen.
         let top = req.shown.0.line(req.total, req.view.rows);
@@ -1258,6 +1286,8 @@ impl Shell {
                     req.generation += 1;
                 }
             }
+            // The reader points at the list on screen, not at one on its way.
+            Action::Do(Command::GoMatch(..)) if req.fresh => return false,
             Action::Do(next) => {
                 // Selecting everything must not lead away from what is being read.
                 req.reveal = next != Command::SelectAll && (req.reveal || next.reveals());
@@ -1268,6 +1298,26 @@ impl Shell {
                 req.reveal = true;
                 let to = Go::Rows(rows.into());
                 command = Some(Command::Go { to, select });
+            }
+            Action::Find => {}
+            Action::List(first) => {
+                req.list.iter_mut().for_each(|list| list.first = first);
+            }
+            Action::FindNext(forward) => {
+                command = Some(Command::FindNext { forward, rows });
+            }
+            // The bar may still tell of the tab that was left, or of the text before it was read again.
+            Action::Replace(..) if req.unseen => {
+                return refuse(&mut req, "文件還沒顯示，沒有取代。請等文件顯示後再試。");
+            }
+            Action::Replace(text, all) => {
+                let find = req.find.clone();
+                let new = Swap { find, text };
+                command = Some(if all {
+                    Command::ReplaceAll(new)
+                } else {
+                    Command::ReplaceNext(new, rows)
+                });
             }
             Action::Mark(row) => {
                 let line = match (row, rows) {
@@ -1351,6 +1401,54 @@ impl Shell {
         if !shown {
             self.submit(Action::Do(Command::Reveal));
         }
+    }
+
+    /// Save the lines with a match to a text file.
+    pub fn export(&self) {
+        let Some(ui) = self.ui() else { return };
+        let id = self.active();
+        let known = self.with(id, |tab| {
+            let req = tab.request();
+            // The list on screen may still belong to another text.
+            if req.unseen {
+                return None;
+            }
+            let origin = req.origin.as_ref().map(|origin| origin.path.clone());
+            let path = origin.or_else(|| req.path.clone()).unwrap_or_default();
+            let name = path.file_stem().map(|name| name.to_string_lossy().into());
+            let name: String = name.unwrap_or_else(|| req.name());
+            let path = path.with_file_name(format!("{name}-搜尋結果.txt"));
+            Some((path, req.generation))
+        });
+        let Some((path, generation)) = known.flatten() else {
+            return self.tell("文件還沒顯示，沒有匯出。請等文件顯示後再試。");
+        };
+        let asked = Instant::now();
+        // The dialog runs its own event loop, so hold nothing here.
+        match platform::pick(ui.window(), Some(&path)) {
+            Ok(Some(path)) => {
+                let path = std::path::absolute(&path).unwrap_or(path);
+                if self.find(&path).is_some() {
+                    self.tell("沒有匯出，因為這個檔案開啟在分頁中。請選擇其他檔名。");
+                } else if self.active() == id
+                    && self.with(id, |tab| tab.request().generation) == Some(generation)
+                {
+                    let state = self.state.borrow();
+                    let open = state
+                        .tabs
+                        .iter()
+                        .filter_map(|tab| tab.request().path.clone());
+                    let open = open.collect();
+                    drop(state);
+                    self.submit(Action::Do(Command::Export { path, asked, open }));
+                } else {
+                    self.tell("文件已經更換，沒有匯出。請再試一次。");
+                }
+            }
+            Ok(None) => {}
+            Err(()) => self.tell("無法開啟另存新檔視窗，沒有匯出。"),
+        }
+        ui.invoke_focus_document();
     }
 
     pub fn panel_changed(&self) {

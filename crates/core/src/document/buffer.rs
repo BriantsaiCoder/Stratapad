@@ -1,19 +1,16 @@
 //! An editable view of an indexed file. A piece names a range of the unchanged
 //! file or of the text typed since, so an edit never copies the document.
-use super::{page::Page, *};
+use super::{page::Page, text::Replacement, *};
 use marks::Move;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    ops::Range,
-};
+use std::{collections::BTreeSet, ops::Range};
 use unicode_segmentation::UnicodeSegmentation;
 
-mod marks;
+pub(super) mod marks;
 
 /// Horizontal step between known positions of a row longer than `SAMPLE`.
 const CELL: u64 = 16 * 1024;
 /// Longest piece of typed text, because an edit scans the pieces it touches.
-const TYPED: usize = 1 << 20;
+pub(super) const TYPED: usize = 1 << 20;
 const CR: u16 = 13;
 const LF: u16 = 10;
 
@@ -33,14 +30,22 @@ pub(super) struct Piece {
     pub(super) cr: bool,
 }
 
-/// One replacement in the piece list. It restores the exact former pieces.
+/// One replacement in the piece list, or one that was taken back. It holds the
+/// exact pieces of the other side, and how many of the present ones they replace.
 struct Step {
     at: usize,
-    old: Vec<Piece>,
-    new: Vec<Piece>,
+    other: Vec<Piece>,
+    here: usize,
     before: Range<u64>,
     after: u64,
     moves: Vec<Move>,
+}
+
+/// Where an undo or a redo changed the text, and how long the new text is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Change {
+    pub old: Range<u64>,
+    pub added: u64,
 }
 
 /// Consecutive edits of one kind form one undo step.
@@ -84,7 +89,7 @@ struct Block {
 pub(super) struct Slice {
     pub text: String,
     map: Vec<(usize, u64)>,
-    end: u64,
+    pub end: u64,
 }
 
 impl Slice {
@@ -95,14 +100,81 @@ impl Slice {
         let (text, offset) = self.map[self.map.partition_point(|m| m.0 <= at) - 1];
         offset + (at - text) as u64
     }
+
+    /// The place in the text of a character that starts in it.
+    pub fn find(&self, at: u64) -> usize {
+        if at == self.end {
+            return self.text.len();
+        }
+        let (text, offset) = self.map[self.map.partition_point(|m| m.1 <= at) - 1];
+        text + (at - offset) as usize
+    }
+
+    /// Drop the text before `at`.
+    pub fn cut(&mut self, at: usize) {
+        if at == self.text.len() {
+            self.text.clear();
+            self.map.clear();
+            return;
+        }
+        let start = self.offset(at);
+        self.map
+            .drain(..self.map.partition_point(|m| m.0 <= at) - 1);
+        self.map[0] = (at, start);
+        self.map.iter_mut().for_each(|m| m.0 -= at);
+        self.text.drain(..at);
+    }
+}
+
+/// A part of a row, as text.
+pub struct Excerpt {
+    slice: Slice,
+    column: usize,
+    /// Whether the line goes on before and behind the text.
+    pub cut: (bool, bool),
+}
+
+impl Excerpt {
+    pub fn text(&self) -> &str {
+        &self.slice.text
+    }
+    /// The position in the document.
+    pub fn offset(&self, at: usize) -> u64 {
+        self.slice.offset(at)
+    }
+    /// The place in the text of a position in the document.
+    pub fn find(&self, at: u64) -> usize {
+        let text = self.text();
+        let mut starts = text.char_indices().map(|c| c.0);
+        starts.find(|&i| self.offset(i) >= at).unwrap_or(text.len())
+    }
+    /// The text as a page shows it, up to this many columns.
+    pub fn shown(&self, width: usize) -> String {
+        let mut page = Page {
+            rows: vec![String::new()],
+            ..Page::default()
+        };
+        let view = Viewport {
+            top: 1,
+            left: 0,
+            rows: 1,
+            width,
+        };
+        page.append(self.text(), &mut 0, view);
+        page.rows.remove(0)
+    }
+    /// The columns that parts of the text take. The parts are in order.
+    pub fn columns(&self, parts: &[Range<usize>]) -> Vec<(usize, usize)> {
+        page::spans(self.text(), self.column, parts)
+    }
 }
 
 pub struct Buffer {
     pub index: LineIndex,
     added: Arc<String>,
-    pieces: Vec<Piece>,
-    len: u64,
-    lines: u64,
+    pieces: Arc<Vec<Piece>>,
+    /// The length and the line endings up to the end of each piece.
+    ends: Vec<(u64, u64)>,
     undo: Vec<Step>,
     redo: Vec<Step>,
     /// The kind of the last step while the next edit may still join it.
@@ -112,9 +184,9 @@ pub struct Buffer {
     /// The same for the last snapshot.
     taken: Option<usize>,
     pub format: Format,
-    /// The pieces on disk, and each one's position by its source range.
+    /// The pieces on disk, and their positions in the order of their sources.
     disk: Arc<Vec<Piece>>,
-    places: BTreeMap<(bool, u64), usize>,
+    places: Vec<usize>,
     longs: Vec<Long>,
     /// The lines with a bookmark.
     pub marks: BTreeSet<u64>,
@@ -131,9 +203,38 @@ pub(super) fn endings(text: &[u8]) -> impl Iterator<Item = usize> {
         .map(|i| i + 1)
 }
 
-fn places(pieces: &[Piece]) -> BTreeMap<(bool, u64), usize> {
-    let key = |(i, p): (usize, &Piece)| ((p.added, p.start), i);
-    pieces.iter().enumerate().map(key).collect()
+/// How much text two lists of pieces share from one end on.
+fn shared<'a>(
+    a: impl IntoIterator<Item = &'a Piece>,
+    b: impl IntoIterator<Item = &'a Piece>,
+    back: bool,
+) -> u64 {
+    let (mut a, mut b) = (a.into_iter().copied(), b.into_iter().copied());
+    let (mut p, mut q, mut size) = (a.next(), b.next(), 0);
+    let edge = |p: &Piece| (p.added, if back { p.start + p.len } else { p.start });
+    while let (Some(one), Some(other)) = (&mut p, &mut q)
+        && edge(one) == edge(other)
+    {
+        let len = one.len.min(other.len);
+        size += len;
+        for piece in [&mut *one, &mut *other] {
+            piece.len -= len;
+            piece.start += if back { 0 } else { len };
+        }
+        if one.len == 0 {
+            p = a.next();
+        }
+        if q.is_some_and(|q| q.len == 0) {
+            q = b.next();
+        }
+    }
+    size
+}
+
+fn places(pieces: &[Piece]) -> Vec<usize> {
+    let mut places: Vec<_> = (0..pieces.len()).collect();
+    places.sort_unstable_by_key(|&i| (pieces[i].added, pieces[i].start));
+    places
 }
 
 impl LineIndex {
@@ -187,7 +288,7 @@ impl LineIndex {
 }
 
 impl FileSource {
-    fn unit(&self) -> u64 {
+    pub(super) fn unit(&self) -> u64 {
         if self.wide() { 2 } else { 1 }
     }
     /// The unit that ends `len` bytes after the start of another one. The file
@@ -198,7 +299,7 @@ impl FileSource {
             cut => cut,
         }
     }
-    fn code(&self, unit: &[u8]) -> u16 {
+    pub(super) fn code(&self, unit: &[u8]) -> u16 {
         match *unit {
             [a, b, ..] if self.encoding == encoding_rs::UTF_16LE => u16::from_le_bytes([a, b]),
             [a, b, ..] if self.wide() => u16::from_be_bytes([a, b]),
@@ -213,9 +314,8 @@ impl Buffer {
         let start = index.source.bom as u64;
         let mut buffer = Self {
             added: Arc::default(),
-            pieces: Vec::new(),
-            len: index.source.bytes - start,
-            lines: index.lines,
+            pieces: Arc::default(),
+            ends: Vec::new(),
             undo: Vec::new(),
             redo: Vec::new(),
             open: None,
@@ -226,29 +326,30 @@ impl Buffer {
                 bom: start > 0,
             },
             disk: Arc::default(),
-            places: BTreeMap::new(),
+            places: Vec::new(),
             longs: Vec::new(),
             marks: BTreeSet::new(),
             index,
         };
-        if buffer.len > 0 {
+        if buffer.index.source.bytes > start {
             let whole = buffer.original(start, buffer.index.source.bytes)?;
-            buffer.pieces.push(whole);
+            buffer.pieces = Arc::new(vec![whole]);
+            buffer.count(0);
         }
-        buffer.disk = Arc::new(buffer.pieces.clone());
+        buffer.disk = buffer.pieces.clone();
         buffer.places = places(&buffer.disk);
         Ok(buffer)
     }
 
     pub fn lines(&self) -> u64 {
-        self.lines
+        self.ends.last().map_or(0, |end| end.1) + 1
     }
     /// Length in bytes. Typed text counts in UTF-8 until it is saved.
     pub fn len(&self) -> u64 {
-        self.len
+        self.ends.last().map_or(0, |end| end.0)
     }
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.len() == 0
     }
     pub fn dirty(&self) -> bool {
         self.saved != Some(self.undo.len())
@@ -272,12 +373,18 @@ impl Buffer {
     pub fn snapshot(&mut self) -> Snapshot {
         self.seal();
         self.taken = Some(self.undo.len());
+        self.now()
+    }
+
+    /// The document as it is, to look at it while editing goes on.
+    pub fn now(&self) -> Snapshot {
         Snapshot {
             source: self.index.source.clone(),
             base: self.index.encoding,
             added: self.added.clone(),
-            pieces: Arc::new(self.pieces.clone()),
+            pieces: self.pieces.clone(),
             format: self.format,
+            counted: true,
         }
     }
 
@@ -343,18 +450,20 @@ impl Buffer {
         }
     }
 
-    // ponytail: walks every piece. Group them in chunks if replacing all
-    // matches makes lists of more than some 100,000 pieces common.
     /// The piece that holds the byte at `at`, and where the piece starts.
     fn find(&self, at: u64) -> (usize, u64) {
-        let mut base = 0;
-        for (i, p) in self.pieces.iter().enumerate() {
-            if at < base + p.len {
-                return (i, base);
-            }
-            base += p.len;
-        }
-        (self.pieces.len(), base)
+        let i = self.ends.partition_point(|end| end.0 <= at);
+        (i, self.base(i).0)
+    }
+
+    /// The length and the line endings before a piece.
+    fn base(&self, i: usize) -> (u64, u64) {
+        i.checked_sub(1).map_or((0, 0), |i| self.ends[i])
+    }
+
+    /// Whether the piece starts with the second half of a line ending.
+    fn joined(&self, i: usize) -> bool {
+        i > 0 && self.pieces[i - 1].cr && self.pieces[i].lf
     }
 
     /// Replace `range` with `text`. `caret` is the selection to restore on undo.
@@ -365,7 +474,7 @@ impl Buffer {
         kind: Edit,
         caret: Range<u64>,
     ) -> io::Result<()> {
-        if range.start > range.end || range.end > self.len {
+        if range.start > range.end || range.end > self.len() {
             return Err(invalid("edit outside document"));
         }
         if range.is_empty() && text.is_empty() {
@@ -375,7 +484,7 @@ impl Buffer {
         let moves = !range.is_empty() || text.contains(['\r', '\n']);
         let spot = if moves {
             let line = self.line(range.start)?;
-            Some((line, self.offset(line)? < range.start, self.lines))
+            Some((line, self.offset(line)? < range.start, self.lines()))
         } else {
             None
         };
@@ -416,18 +525,18 @@ impl Buffer {
         new.extend(rest);
         let mut step = Step {
             at: i,
-            old: self.pieces[i..j].to_vec(),
-            new,
+            other: Vec::new(),
+            here: new.len(),
             before: caret,
             after: range.start + text.len() as u64,
             moves: Vec::new(),
         };
         self.shift(&range, text.len() as u64);
-        self.pieces.splice(i..j, step.new.iter().copied());
-        self.count();
+        step.other = Arc::make_mut(&mut self.pieces).splice(i..j, new).collect();
+        self.count(i);
         if let Some((line, head, lines)) = spot {
             let added = endings(text.as_bytes()).count() as u64;
-            let removed = (lines + added).saturating_sub(self.lines);
+            let removed = (lines + added).saturating_sub(self.lines());
             if removed + added > 0 {
                 let mut lines = Move {
                     line,
@@ -441,10 +550,7 @@ impl Buffer {
                 step.moves.push(lines);
             }
         }
-        self.redo.clear();
-        for depth in [&mut self.saved, &mut self.taken] {
-            *depth = depth.filter(|&depth| depth <= self.undo.len());
-        }
+        self.forget_redo();
         self.open = Some(kind);
         match self.undo.last_mut().filter(|_| joins) {
             Some(last) => last.merge(step),
@@ -471,27 +577,77 @@ impl Buffer {
         }
     }
 
-    /// Return the selection from before the step.
-    pub fn undo(&mut self) -> Option<Range<u64>> {
-        let step = self.undo.pop()?;
-        let caret = step.before.clone();
-        self.apply(step.at, step.new.len(), &step.old);
+    /// A new step takes the place of those that were undone.
+    fn forget_redo(&mut self) {
+        self.redo.clear();
+        for depth in [&mut self.saved, &mut self.taken] {
+            *depth = depth.filter(|&depth| depth <= self.undo.len());
+        }
+    }
+
+    /// Replace many ranges in one step. The text must be the one that the
+    /// replacement was made for. Return the position that a line and a column
+    /// have in the new text.
+    pub fn replace(
+        &mut self,
+        new: Replacement,
+        caret: Range<u64>,
+        (line, column): (u64, usize),
+    ) -> io::Result<u64> {
+        if !Arc::ptr_eq(&new.from, &self.pieces) {
+            return Err(invalid("the document has changed"));
+        }
+        self.index.source.hold()?;
+        Arc::make_mut(&mut self.added).push_str(&new.text);
+        let mut step = Step {
+            at: 0,
+            here: self.pieces.len(),
+            other: new.pieces,
+            before: caret,
+            after: 0,
+            moves: new.moves,
+        };
+        drop(new.from);
+        self.swap(&mut step);
+        step.moves
+            .iter_mut()
+            .for_each(|lines| lines.run(&mut self.marks));
+        let after = self.at(line.min(self.lines()), column);
+        if after.is_err() {
+            // Either everything happened or nothing did.
+            self.swap(&mut step);
+            for lines in step.moves.iter().rev() {
+                lines.back(&mut self.marks);
+            }
+        }
+        step.after = after?;
+        self.forget_redo();
+        let after = step.after;
+        self.undo.push(step);
+        Ok(after)
+    }
+
+    /// Return the selection from before the step, and what changed.
+    pub fn undo(&mut self) -> Option<(Range<u64>, Change)> {
+        let mut step = self.undo.pop()?;
+        let change = self.swap(&mut step);
         for lines in step.moves.iter().rev() {
             lines.back(&mut self.marks);
         }
+        let caret = step.before.clone();
         self.redo.push(step);
-        Some(caret)
+        Some((caret, change))
     }
 
-    pub fn redo(&mut self) -> Option<u64> {
-        let step = self.redo.pop()?;
-        let caret = step.after;
-        self.apply(step.at, step.old.len(), &step.new);
+    pub fn redo(&mut self) -> Option<(u64, Change)> {
+        let mut step = self.redo.pop()?;
+        let change = self.swap(&mut step);
         for lines in &step.moves {
             lines.again(&mut self.marks);
         }
+        let caret = step.after;
         self.undo.push(step);
-        Some(caret)
+        Some((caret, change))
     }
 
     /// Add bookmarks on lines as they were before the first edit. Return where
@@ -510,7 +666,7 @@ impl Buffer {
             }
         }
         let [saved, taken, now] = found;
-        self.marks.extend(now.range(..=self.lines));
+        self.marks.extend(now.range(..=self.lines()));
         [saved, taken]
     }
 
@@ -524,20 +680,36 @@ impl Buffer {
         }
     }
 
-    fn apply(&mut self, at: usize, n: usize, pieces: &[Piece]) {
-        self.pieces.splice(at..at + n, pieces.iter().copied());
+    /// Exchange the pieces of a step with the present ones.
+    fn swap(&mut self, step: &mut Step) -> Change {
+        let range = step.at..step.at + step.here;
+        let start = self.base(range.start).0;
+        let mut old = start..self.base(range.end).0;
+        step.here = step.other.len();
+        let pieces = Arc::make_mut(&mut self.pieces);
+        step.other = pieces.splice(range, step.other.drain(..)).collect();
         self.longs.clear();
-        self.count();
+        self.count(step.at);
         self.seal();
+        let mut added = self.base(step.at + step.here).0 - start;
+        // Pieces that were only cut hold text that stays.
+        let (was, is) = (&step.other, &self.pieces[step.at..step.at + step.here]);
+        let head = shared(was, is, false);
+        let most = added.min(old.end - old.start) - head;
+        let tail = shared(was.iter().rev(), is.iter().rev(), true).min(most);
+        old = old.start + head..old.end - tail;
+        added -= head + tail;
+        Change { old, added }
     }
 
-    fn count(&mut self) {
-        (self.len, self.lines) = (0, 1);
-        let mut cr = false;
-        for p in &self.pieces {
-            self.len += p.len;
-            self.lines += p.breaks - u64::from(cr && p.lf);
-            cr = p.cr;
+    /// Count again from a piece on.
+    fn count(&mut self, from: usize) {
+        self.ends.truncate(from);
+        self.ends.reserve(self.pieces.len() - from);
+        for i in from..self.pieces.len() {
+            let ((len, breaks), p) = (self.base(i), self.pieces[i]);
+            let own = p.breaks - u64::from(self.joined(i));
+            self.ends.push((len + p.len, breaks + own));
         }
     }
 
@@ -561,21 +733,21 @@ impl Buffer {
     /// Where a line starts: its piece, the position inside, the endings of the
     /// piece up to there and the position in the document.
     fn locate(&self, line: u64) -> io::Result<(usize, u64, u64, u64)> {
-        if line == 0 || line > self.lines {
+        if line == 0 || line > self.lines() {
             return Err(invalid("line outside document"));
         }
         let want = line - 1;
         if want == 0 {
             return Ok((0, 0, 0, 0));
         }
-        let (mut count, mut base, mut cr) = (0, 0, false);
-        for (i, p) in self.pieces.iter().enumerate() {
-            let joined = cr && p.lf;
-            let own = p.breaks - u64::from(joined);
+        let first = self.ends.partition_point(|end| end.1 < want);
+        for (i, p) in self.pieces.iter().enumerate().skip(first) {
+            let (base, count) = self.base(i);
+            let joined = self.joined(i);
             let mut found = None;
             if joined && count == want {
                 found = Some((self.unit(p.added), 1));
-            } else if count + own >= want {
+            } else {
                 let nth = want - count + u64::from(joined);
                 let inner = self.ending(p, nth)?;
                 let more = self.pieces.get(i + 1).is_some_and(|next| next.lf);
@@ -590,9 +762,6 @@ impl Buffer {
                     (i, inner, nth, base + inner)
                 });
             }
-            count += own;
-            base += p.len;
-            cr = p.cr;
         }
         Err(io::Error::other("line count does not match the pieces"))
     }
@@ -606,25 +775,21 @@ impl Buffer {
             return None;
         }
         let want = line.checked_sub(1)?;
-        let (mut count, mut base, mut cr) = (0, bom, false);
-        for p in &self.pieces {
-            if p.added && format.encoding != UTF_8 {
-                return None;
-            }
-            let joined = u64::from(cr && p.lf);
-            if count + p.breaks - joined >= want {
-                let nth = want - count + joined;
-                let (start, rest) = index.anchor(p.before + nth + 1);
-                // Other text can come before the piece on its first line.
-                let whole = start > p.start || start == p.start && base == bom;
-                let inside = !p.added && whole && start < p.start + p.len;
-                return (inside && rest <= want).then(|| (line - rest, base + start - p.start));
-            }
-            count += p.breaks - joined;
-            base += p.len;
-            cr = p.cr;
+        let i = self.ends.partition_point(|end| end.1 < want);
+        let p = self.pieces.get(i)?;
+        // Typed text will take another number of bytes there.
+        let counted = format.encoding == UTF_8 || !self.pieces[..i].iter().any(|p| p.added);
+        // The index knows no line of typed text.
+        if p.added || !counted {
+            return None;
         }
-        None
+        let (base, count) = self.base(i);
+        let nth = want - count + u64::from(self.joined(i));
+        let (start, rest) = index.anchor(p.before + nth + 1);
+        // Other text can come before the piece on its first line.
+        let whole = start > p.start || start == p.start && base == 0;
+        let inside = whole && start < p.start + p.len;
+        (inside && rest <= want).then(|| (line - rest, bom + base + start - p.start))
     }
 
     /// Position inside a piece after its `nth` line ending.
@@ -651,26 +816,21 @@ impl Buffer {
 
     /// The line that holds the byte at `at`.
     pub fn line(&self, at: u64) -> io::Result<u64> {
-        let (mut line, mut base, mut cr) = (1, 0, false);
-        for p in &self.pieces {
-            let joined = u64::from(cr && p.lf);
-            if at < base + p.len {
-                let inner = at - base;
-                let own = if inner == 0 {
-                    0
-                } else if p.added {
-                    let ends = endings(self.text_of(p).as_bytes());
-                    ends.take_while(|&end| end as u64 <= inner).count() as u64
-                } else {
-                    self.index.rank(p.start + inner)?.0 - p.before
-                };
-                return Ok(line + own - joined);
-            }
-            line += p.breaks - joined;
-            base += p.len;
-            cr = p.cr;
-        }
-        Ok(line)
+        let (i, base) = self.find(at);
+        let line = 1 + self.base(i).1;
+        let Some(p) = self.pieces.get(i) else {
+            return Ok(line);
+        };
+        let inner = at - base;
+        let own = if inner == 0 {
+            0
+        } else if p.added {
+            let ends = endings(self.text_of(p).as_bytes());
+            ends.take_while(|&end| end as u64 <= inner).count() as u64
+        } else {
+            self.index.rank(p.start + inner)?.0 - p.before
+        };
+        Ok(line + own - u64::from(self.joined(i)))
     }
 
     /// Bytes from `at` to the end of its piece or of a block, and whether they
@@ -784,8 +944,8 @@ impl Buffer {
             return Ok(Row { start, end, next });
         }
         // Too long to look for its end here, but the line positions know it.
-        if line == self.lines {
-            let (end, next) = (self.len, self.len);
+        if line == self.lines() {
+            let (end, next) = (self.len(), self.len());
             return Ok(Row { start, end, next });
         }
         let next = self.offset(line + 1)?;
@@ -908,6 +1068,83 @@ impl Buffer {
         Ok((slice, column))
     }
 
+    /// The rows on screen as they are in the document.
+    pub fn excerpts(&mut self, view: Viewport, cancel: &AtomicBool) -> io::Result<Vec<Excerpt>> {
+        let mut block = Block::default();
+        let mut start = self.offset(view.top)?;
+        let last = (view.top + view.rows as u64 - 1).min(self.lines());
+        let mut excerpts = Vec::with_capacity(view.rows);
+        for line in view.top..=last {
+            let row = self.row_at(&mut block, start, line, cancel)?;
+            let columns = view.left..view.left + view.width;
+            excerpts.push(self.excerpt(&mut block, row, columns, cancel)?);
+            start = row.next;
+        }
+        Ok(excerpts)
+    }
+
+    /// The row, or the part of a long one that holds some columns.
+    fn excerpt(
+        &mut self,
+        block: &mut Block,
+        row: Row,
+        columns: Range<usize>,
+        cancel: &AtomicBool,
+    ) -> io::Result<Excerpt> {
+        let (mut column, mut from, mut to) = (0, row.start, row.end);
+        if row.end - row.start >= SAMPLE as u64 {
+            let (k, last) = self.reach(block, row, Goal::Column(columns.end), cancel)?;
+            let (_, first) = self.reach(block, row, Goal::Column(columns.start), cancel)?;
+            let cells = &self.longs[k].cells;
+            (column, from) = cells[first.saturating_sub(1)];
+            to = cells.get(last + 1).map_or(row.end, |c| c.1);
+        }
+        // Characters without a width can fill any number of bytes.
+        let slice = self.slice(block, from, to, 4 * SAMPLE as u64, cancel)?;
+        let cut = (from > row.start, slice.end < row.end);
+        Ok(Excerpt { slice, column, cut })
+    }
+
+    /// The text of a row from about `before` bytes before a position, which is
+    /// the start of a character, to about `after` bytes behind it.
+    pub fn around(&self, row: Row, at: u64, before: u64, after: u64) -> io::Result<Excerpt> {
+        let mut from = row.start;
+        if at - row.start > before {
+            from = at - before;
+            let (i, base) = self.find(from);
+            let added = self.pieces.get(i).is_some_and(|p| p.added);
+            let wide = !added && self.index.source.wide();
+            if !added && !wide && self.index.encoding != UTF_8 {
+                // Such a file does not tell where a character starts.
+                from = at;
+            }
+            if wide {
+                from += (from - base) % 2;
+            }
+            // Text that was typed ends with a character, so this stays in the piece.
+            for _ in 0..4 {
+                let code = self.code(&mut Block::default(), from)?;
+                let inside = match wide {
+                    true => (0xdc00..0xe000).contains(&code),
+                    false => code & 0xc0 == 0x80,
+                };
+                if from >= at || !inside {
+                    break;
+                }
+                from += self.unit(!wide);
+            }
+        }
+        let limit = at - from + after;
+        let cancel = AtomicBool::new(false);
+        let slice = self.slice(&mut Block::default(), from, row.end, limit, &cancel)?;
+        let cut = (from > row.start, slice.end < row.end);
+        Ok(Excerpt {
+            slice,
+            column: 0,
+            cut,
+        })
+    }
+
     /// Caret positions with their columns around the goal.
     fn stops(&mut self, row: Row, goal: Goal) -> io::Result<Vec<(u64, usize)>> {
         let (slice, mut column) = self.near(row, goal)?;
@@ -957,11 +1194,33 @@ impl Buffer {
 
     /// Line and column of a position.
     pub fn place(&mut self, at: u64) -> io::Result<(u64, usize)> {
+        let (line, [(_, column), _]) = self.sides(at)?;
+        Ok((line, column))
+    }
+
+    /// The same for the end of a range. A part of a character shows as all of
+    /// it.
+    pub fn place_end(&mut self, at: u64) -> io::Result<(u64, usize)> {
+        let (line, [_, (_, column)]) = self.sides(at)?;
+        Ok((line, column))
+    }
+
+    /// The caret position at a place, or beside it if that is in a character. A
+    /// match can start or end there.
+    pub fn edge(&mut self, at: u64, forward: bool) -> io::Result<u64> {
+        let (_, [before, behind]) = self.sides(at)?;
+        Ok(if forward { behind.0 } else { before.0 })
+    }
+
+    /// The line of a position, and the offsets and columns on both sides of the
+    /// character that it is in. They are the same between two characters.
+    fn sides(&mut self, at: u64) -> io::Result<(u64, [(u64, usize); 2])> {
         let (line, row) = self.row_of(at)?;
         let at = at.min(row.end);
         let stops = self.stops(row, Goal::Offset(at))?;
         let i = stops.partition_point(|s| s.0 <= at).max(1) - 1;
-        Ok((line, stops[i].1))
+        let inside = stops[i].0 < at && i + 1 < stops.len();
+        Ok((line, [stops[i], stops[i + usize::from(inside)]]))
     }
 
     /// The caret position closest to a column.
@@ -1007,7 +1266,7 @@ impl Buffer {
         };
         let mut block = Block::default();
         let mut start = self.offset(view.top)?;
-        for line in view.top..(view.top + view.rows as u64).min(self.lines + 1) {
+        for line in view.top..(view.top + view.rows as u64).min(self.lines() + 1) {
             let row = self.row_at(&mut block, start, line, cancel)?;
             page.rows.push(String::new());
             page.changed.push(!self.on_disk(row)?);
@@ -1078,8 +1337,10 @@ impl Buffer {
 
     /// The piece on disk that holds a source position, and where inside.
     fn saved_at(&self, added: bool, at: u64) -> Option<(usize, u64)> {
-        let (&(kind, start), &k) = self.places.range(..=(added, at)).next_back()?;
-        (kind == added && at < start + self.disk[k].len).then(|| (k, at - start))
+        let key = |&k: &usize| (self.disk[k].added, self.disk[k].start) <= (added, at);
+        let k = self.places[self.places.partition_point(key).checked_sub(1)?];
+        let p = self.disk[k];
+        (p.added == added && at < p.start + p.len).then(|| (k, at - p.start))
     }
 
     /// Whether the file on disk has the same row, made of the same bytes.
@@ -1164,19 +1425,18 @@ impl Step {
     fn merge(&mut self, next: Step) {
         // Neighbours that only the later step replaced were there before too.
         if next.at < self.at {
-            let extra = next.old[..self.at - next.at].to_vec();
-            self.old.splice(..0, extra.iter().copied());
-            self.new.splice(..0, extra);
+            let extra = self.at - next.at;
+            self.other.splice(..0, next.other[..extra].iter().copied());
+            self.here += extra;
             self.at = next.at;
         }
         let from = next.at - self.at;
-        let end = from + next.old.len();
-        if end > self.new.len() {
-            let extra = &next.old[self.new.len() - from..];
-            self.old.extend(extra);
-            self.new.extend(extra);
+        let end = from + next.other.len();
+        if end > self.here {
+            self.other.extend(&next.other[self.here - from..]);
+            self.here = end;
         }
-        self.new.splice(from..end, next.new);
+        self.here = self.here - next.other.len() + next.here;
         self.after = next.after;
         self.moves.extend(next.moves);
     }
@@ -1215,7 +1475,7 @@ pub(super) fn read(encoding: &'static Encoding, data: &[u8]) -> Slice {
 }
 
 /// Append the characters of `data` and note where each one starts.
-fn decode(encoding: &'static Encoding, data: &[u8], base: u64, out: &mut Slice) {
+pub(super) fn decode(encoding: &'static Encoding, data: &[u8], base: u64, out: &mut Slice) {
     let mark = |out: &mut Slice, at: usize| out.map.push((out.text.len(), base + at as u64));
     if encoding == UTF_8 {
         let mut at = 0;
