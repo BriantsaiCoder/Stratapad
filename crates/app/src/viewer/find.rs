@@ -1,7 +1,7 @@
 //! Search in one document, the list of what it found, and replacements.
 use super::*;
 use std::sync::{Mutex, atomic::AtomicUsize};
-use stratapad_core::{Change, Replacement};
+use stratapad_core::{Change, Excerpt, Replacement};
 use stratapad_search::{
     Hit, KEPT, MOST, Matches, Options, Query, QueryError, ReplaceError, Template,
 };
@@ -18,12 +18,12 @@ const NEAR: u64 = 100;
 /// How many columns a window with less room than that keeps for the match. Even
 /// the smallest one has room for that and `BEFORE`.
 const ROOM: usize = 20;
-const AFTER: u64 = 600;
+pub const AFTER: u64 = 600;
 const WIDTH: usize = 400;
 /// A longer selection is hardly what somebody wants to look for.
 const SHORT: u64 = 1000;
 const SAME: &str = "沒有取代，內容沒有變更。";
-const ROUGH: &str = "有超長的行只能分段搜尋，結果可能不完整。";
+pub const ROUGH: &str = "有超長的行只能分段搜尋，結果可能不完整。";
 
 /// Which list, the first and last row of it, and how far to the right a match
 /// can be.
@@ -42,6 +42,15 @@ pub struct List {
     pub first: usize,
     pub rows: usize,
     pub columns: usize,
+}
+
+/// A match in a file on disk, which can be another one by now.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Goal {
+    pub at: Range<u64>,
+    /// Its line, and the file at that time.
+    pub near: Near,
+    pub encoding: &'static str,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -257,7 +266,7 @@ impl Drop for Finder {
     }
 }
 
-fn ended<T, E: From<io::Error>>(thread: JoinHandle<Result<T, E>>) -> Result<T, E> {
+pub fn ended<T, E: From<io::Error>>(thread: JoinHandle<Result<T, E>>) -> Result<T, E> {
     let gone = |_| Err(io::Error::other("the work stopped unexpectedly").into());
     thread.join().unwrap_or_else(gone)
 }
@@ -267,6 +276,19 @@ fn same(a: &Path, b: &Path) -> bool {
     let id = |path| Stamp::of(path).ok().and_then(|found| found.id);
     let real = |path: &Path| path.canonicalize().ok();
     (id(a).is_some() && id(a) == id(b)) || (real(a).is_some() && real(a) == real(b))
+}
+
+/// The version that the reader has just agreed to replace. A newer one can have
+/// come after the question, and nothing may replace a file that is `open`.
+pub fn agreed(to: &Path, asked: Instant, open: &[PathBuf]) -> io::Result<Expected> {
+    match Stamp::unless_new(to, asked) {
+        Ok(Some(_)) if open.iter().any(|path| same(path, to)) => {
+            Err(io::ErrorKind::ResourceBusy.into())
+        }
+        Ok(Some(old)) => Ok(Expected::Untouched(old, asked)),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(Expected::Free),
+    }
 }
 
 pub fn grouped(n: u64) -> String {
@@ -293,7 +315,7 @@ pub fn escape(text: &str) -> String {
     out
 }
 
-fn wrong(e: &QueryError) -> String {
+pub fn wrong(e: &QueryError) -> String {
     match e {
         QueryError::LineEnding => "搜尋和取代都逐行進行，不能包含換行。".into(),
         QueryError::WholeText => "不支援 \\A 和 \\z。請用 ^ 和 $ 比對每行的開頭和結尾。".into(),
@@ -841,6 +863,72 @@ impl Document {
         }
     }
 
+    /// Go to a match that was found in the file on disk.
+    pub(super) fn show(&mut self, goal: Goal) {
+        self.finder.stay();
+        if self.index.is_none() {
+            let line = goal.near.line;
+            (self.home, self.leap) = ((line, 0), Some(line));
+            self.goal = Some(goal);
+        } else if self.take_goal(&goal) {
+            (self.moved, self.finder.reached) = (true, true);
+        }
+    }
+
+    /// Select the match, or go to its line if it is not there any more.
+    pub(super) fn take_goal(&mut self, goal: &Goal) -> bool {
+        let there = self.has(goal).unwrap_or(false);
+        let Some(buffer) = self.index.as_mut() else {
+            return false;
+        };
+        let done = if there {
+            // The page shows a selected match even if its text may not be edited.
+            self.finder.current = Some(Hit {
+                nth: None,
+                start: goal.at.start,
+                len: (goal.at.end - goal.at.start) as u32,
+            });
+            self.caret.select(buffer, goal.at.clone())
+        } else {
+            self.caret.place(buffer, (goal.near.line, 0))
+        };
+        if let Err(e) = done {
+            self.tell(platform::edit_error(&e));
+            return false;
+        }
+        if !there {
+            self.tell("內容和搜尋時不同，已移到原本的行號。重新搜尋可更新結果。");
+        }
+        true
+    }
+
+    /// Whether the match is still in the text.
+    fn has(&self, goal: &Goal) -> io::Result<bool> {
+        let (near, stamp) = (&goal.near, &self.stamp);
+        // What was typed can take another number of bytes in the file.
+        let moved = self.detached() && goal.encoding != "UTF-8";
+        if moved || self.unsaved() || self.encoding() != goal.encoding {
+            return Ok(false);
+        }
+        if (near.bytes, near.modified) == (stamp.bytes, stamp.modified) {
+            return Ok(true);
+        }
+        // A log only goes on at its end.
+        let (Some(buffer), Some(query)) = (&self.index, self.finder.query.clone()) else {
+            return Ok(false);
+        };
+        let at = goal.at.clone();
+        if at.end > buffer.len() || buffer.line(at.start)? != near.line {
+            return Ok(false);
+        }
+        let (text, line) = (buffer.now(), buffer.offset(near.line)?);
+        let never = AtomicBool::new(false);
+        let found = within(self.finder.room, &never, move |cancel| {
+            query.finds(&text, line, at, cancel)
+        });
+        found.unwrap_or(Ok(false))
+    }
+
     /// Stop before anything else happens. What was ready in the meantime would
     /// change the text after the reader said no.
     pub fn stop_first(&mut self, commands: Option<&mut Vec<Command>>) {
@@ -1009,20 +1097,10 @@ impl Document {
         let thread = std::thread::spawn({
             let cancel = cancel.clone();
             move || {
-                // The version that the reader has just agreed to replace. A newer
-                // one can have come after the question.
-                let result = match Stamp::unless_new(&to, asked) {
-                    Ok(Some(_)) if open.iter().any(|path| same(path, &to)) => {
-                        Err(io::Error::from(io::ErrorKind::ResourceBusy).into())
-                    }
-                    Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
-                    old => {
-                        let old = old.ok().flatten();
-                        let expected =
-                            old.map_or(Expected::Free, |old| Expected::Untouched(old, asked));
-                        text.export(&to, &expected, platform::newline(), starts, &cancel)
-                    }
-                };
+                let result = agreed(&to, asked, &open).map_err(SaveError::from);
+                let result = result.and_then(|expected| {
+                    text.export(&to, &expected, platform::newline(), starts, &cancel)
+                });
                 drop(text);
                 let _ = wake.try_send(());
                 result
@@ -1069,57 +1147,13 @@ impl Document {
                 }
                 Work::Replace(thread) => self.replaced(ended(thread)),
                 Work::Export(thread, path, note) => {
-                    self.exported(ended(thread), &path, &note, cancelled);
+                    exported(ended(thread), &path, &note, cancelled, |told| {
+                        self.tell(told)
+                    });
                 }
             }
         }
         new || finished
-    }
-
-    fn exported(
-        &mut self,
-        result: Result<(u64, Saved), SaveError>,
-        path: &Path,
-        note: &str,
-        cancelled: bool,
-    ) {
-        let e = match result {
-            Ok((lines, saved)) => {
-                let (lines, path) = (grouped(lines), path.display());
-                self.tell(&format!("已匯出 {lines} 行到「{path}」。{note}"));
-                if let Some(left) = &saved.left {
-                    self.tell(&leftover(left, saved.foreign));
-                }
-                return;
-            }
-            Err(e) => e,
-        };
-        if cancelled && !matches!(e, SaveError::Moved { .. }) {
-            return self.tell("已停止匯出，沒有產生檔案。");
-        }
-        tracing::warn!("cannot export to {}: {e}", path.display());
-        self.tell("沒有匯出。");
-        match &e {
-            SaveError::Changed => {
-                self.tell("其他程式剛剛建立或變更了這個檔案，沒有覆蓋它。請選擇其他檔名。");
-            }
-            // The text could not be read, so the new file is not the reason.
-            SaveError::Io(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
-                ) =>
-            {
-                self.tell(platform::read_error(e));
-            }
-            SaveError::Io(e) if e.kind() == io::ErrorKind::ResourceBusy => {
-                self.tell("這個檔案開啟在分頁中，或正由其他程式使用。請選擇其他檔名。");
-            }
-            SaveError::Io(e) if e.kind() == io::ErrorKind::Unsupported => {
-                self.tell("這個磁碟無法確認檔案剛剛有沒有被換掉，沒有覆蓋它。請選擇其他檔名。");
-            }
-            _ => self.tell(&trouble(&e, cancelled).1),
-        }
     }
 
     /// Tell why nothing was replaced.
@@ -1264,7 +1298,7 @@ impl Document {
     }
 
     fn list(&mut self, list: List, at: &Range<u64>) -> io::Result<Listed> {
-        let near = (list.columns.saturating_sub(ROOM) as u64).clamp(BEFORE, NEAR);
+        let near = near(list.columns);
         let finder = &mut self.finder;
         let (total, cut, current, first, rows) = {
             let hits = finder.hits.lock().expect("matches");
@@ -1352,17 +1386,82 @@ impl Finder {
     }
 }
 
+/// How far to the right a match can be in a list with so many columns.
+pub fn near(columns: usize) -> u64 {
+    (columns.saturating_sub(ROOM) as u64).clamp(BEFORE, NEAR)
+}
+
 fn line_of(buffer: &Buffer, spots: &[Range<u64>], near: u64) -> io::Result<Line> {
     let Some(first) = spots.first() else {
         return Ok(Line::default());
     };
     let number = buffer.line(first.start)?;
     let row = buffer.row(number)?;
-    let ahead = first.start - row.start;
+    let take = |before| buffer.around(row, first.start, before, AFTER);
+    Ok(line_from((number, row.start), spots, near, take)?.0)
+}
+
+/// Tell how an export ended.
+pub fn exported(
+    result: Result<(u64, Saved), SaveError>,
+    path: &Path,
+    note: &str,
+    cancelled: bool,
+    mut tell: impl FnMut(&str),
+) {
+    let e = match result {
+        Ok((lines, saved)) => {
+            let (lines, path) = (grouped(lines), path.display());
+            tell(&format!("已匯出 {lines} 行到「{path}」。{note}"));
+            if let Some(left) = &saved.left {
+                tell(&leftover(left, saved.foreign));
+            }
+            return;
+        }
+        Err(e) => e,
+    };
+    if cancelled && !matches!(e, SaveError::Moved { .. }) {
+        return tell("已停止匯出，沒有產生檔案。");
+    }
+    tracing::warn!("cannot export to {}: {e}", path.display());
+    tell("沒有匯出。");
+    match &e {
+        SaveError::Changed => {
+            tell("其他程式剛剛建立或變更了這個檔案，沒有覆蓋它。請選擇其他檔名。");
+        }
+        // The text could not be read, so the new file is not the reason.
+        SaveError::Io(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+            ) =>
+        {
+            tell(platform::read_error(e));
+        }
+        SaveError::Io(e) if e.kind() == io::ErrorKind::ResourceBusy => {
+            tell("這個檔案開啟在分頁中，或正由其他程式使用。請選擇其他檔名。");
+        }
+        SaveError::Io(e) if e.kind() == io::ErrorKind::Unsupported => {
+            tell("這個磁碟無法確認檔案剛剛有沒有被換掉，沒有覆蓋它。請選擇其他檔名。");
+        }
+        _ => tell(&trouble(&e, cancelled).1),
+    }
+}
+
+/// What the list shows of a line with matches. `take` reads the text around the
+/// first one from so many bytes before it. Return that, too.
+pub fn line_from(
+    (number, start): (u64, u64),
+    spots: &[Range<u64>],
+    near: u64,
+    take: impl Fn(u64) -> io::Result<Excerpt>,
+) -> io::Result<(Line, Excerpt)> {
+    let first = spots.first().ok_or(io::ErrorKind::InvalidInput)?;
+    let ahead = first.start.saturating_sub(start);
     let mut before = if ahead > NEAR { BEFORE } else { ahead };
     // Tabs take more columns than bytes, and most other characters fewer.
     let part = loop {
-        let part = buffer.around(row, first.start, before, AFTER)?;
+        let part = take(before)?;
         let at = part.find(first.start);
         let place = part.columns(std::slice::from_ref(&(at..at)));
         if before == 0 || place.iter().all(|s| s.0 as u64 <= near) {
@@ -1370,7 +1469,7 @@ fn line_of(buffer: &Buffer, spots: &[Range<u64>], near: u64) -> io::Result<Line>
         }
         before = if before > BEFORE { BEFORE } else { before / 2 };
     };
-    let cut = part.offset(0) > row.start;
+    let cut = part.offset(0) > start;
     let end = part.offset(part.text().len());
     let known = spots
         .iter()
@@ -1383,11 +1482,12 @@ fn line_of(buffer: &Buffer, spots: &[Range<u64>], near: u64) -> io::Result<Line>
         (at(from), at(to))
     };
     let text = part.shown(WIDTH);
-    Ok(Line {
+    let line = Line {
         number,
         text: if cut { format!("…{text}") } else { text },
         spots: part.columns(&places).into_iter().map(shift).collect(),
-    })
+    };
+    Ok((line, part))
 }
 
 #[cfg(test)]

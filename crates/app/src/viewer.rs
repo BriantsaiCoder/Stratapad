@@ -1,6 +1,9 @@
 mod find;
 use find::Finder;
-pub use find::{Find, Found, Line, List, Listed, escape, grouped};
+pub use find::{
+    AFTER, Find, Found, Goal, Line, List, Listed, ROUGH, agreed, ended, escape, exported, grouped,
+    line_from, near, wrong,
+};
 
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher, event::ModifyKind};
 use std::{
@@ -192,6 +195,8 @@ pub struct Document {
     marks: BTreeSet<u64>,
     /// A line to show without an index, which knows no caret.
     leap: Option<u64>,
+    /// A match to select once the index is there.
+    goal: Option<Goal>,
     /// The places in the text on disk, while there are unsaved edits.
     places: Places,
     /// Edits so far, to notice that the text of a bookmark may have changed.
@@ -357,6 +362,7 @@ impl Document {
             home: (1, 0),
             marks: BTreeSet::new(),
             leap: None,
+            goal: None,
             places: ((1, 0), BTreeSet::new()),
             edits: 0,
             version: false,
@@ -674,6 +680,7 @@ impl Document {
                 Command::ReplaceNext(new, rows) => self.replace_next(&new, rows, follow),
                 Command::ReplaceAll(new) => self.replace_all(&new, follow),
                 Command::GoMatch(row, list) => self.go_match(row, list),
+                Command::Show(goal) => self.show(goal),
                 Command::StopSearch => self.stop_search(),
                 Command::Export { path, asked, open } => self.export(path, asked, open),
                 command => {
@@ -702,7 +709,7 @@ impl Document {
         }
         let Some(buffer) = self.index.as_mut() else {
             if let Command::Point { line, column, .. } | Command::Word { line, column } = command {
-                self.home = (line, column);
+                (self.home, self.goal) = ((line, column), None);
             }
             return false;
         };
@@ -793,7 +800,7 @@ impl Document {
                 Ok(()) => self.moved = true,
                 Err(e) => self.tell(platform::edit_error(&e)),
             },
-            None => (self.home, self.leap) = ((line, 0), Some(line)),
+            None => (self.home, self.leap, self.goal) = ((line, 0), Some(line), None),
         }
     }
 
@@ -1113,6 +1120,10 @@ impl Document {
                     buffer.marks = std::mem::take(&mut self.marks);
                     buffer.marks.split_off(&(buffer.lines() + 1));
                     self.index = Some(buffer);
+                    if let Some(goal) = self.goal.take() {
+                        // The reader may have gone on, so the page stays.
+                        self.take_goal(&goal);
+                    }
                 }
                 Err(_) if self.source.binary() => _ = self.no_text(),
                 Err(e) => return Err(e),

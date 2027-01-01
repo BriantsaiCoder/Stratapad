@@ -91,6 +91,8 @@ pub struct InFile {
     pub bytes: u64,
     pub modified: Option<SystemTime>,
     pub encoding: &'static str,
+    /// The bytes of its mark, which come before the first position.
+    pub bom: usize,
     pub matches: Matches,
     pub lines: Lines,
 }
@@ -199,6 +201,20 @@ impl Query {
         Ok(())
     }
 
+    /// The matches of a file that is not the same any more, or None if it is no
+    /// text now.
+    pub fn again(
+        &self,
+        source: &Arc<FileSource>,
+        cancel: &AtomicBool,
+    ) -> io::Result<Option<Matches>> {
+        if source.binary() {
+            return Ok(None);
+        }
+        let found = self.lines(source, cancel, &AtomicUsize::new(0))?;
+        Ok(found.map(|found| found.0))
+    }
+
     fn in_file(
         &self,
         entry: &DirEntry,
@@ -239,6 +255,7 @@ impl Query {
             bytes: source.bytes(),
             modified: source.modified(),
             encoding: source.encoding().name(),
+            bom: source.bom(),
             matches,
             lines,
         }))

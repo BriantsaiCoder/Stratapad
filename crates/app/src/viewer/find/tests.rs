@@ -373,7 +373,7 @@ fn the_list_is_exported_with_line_numbers() {
     // Where the former file went is told even after a stop.
     let (kept, source) = ("kept.old".into(), io::ErrorKind::AlreadyExists.into());
     let moved = SaveError::Moved { kept, source };
-    desk.doc.exported(Err(moved), &path, "", true);
+    exported(Err(moved), &path, "", true, |told| desk.doc.tell(told));
     assert!(desk.doc.take_notice().unwrap().contains("kept.old"));
     let nowhere = desk.dir.path().join("gone/out.txt");
     let told = desk.run(export(&nowhere, false)).notice.unwrap();

@@ -510,7 +510,7 @@ const DISCARD: usize = 1;
 fn windows() {
     let (tx, events) = mpsc::channel();
     slint::platform::set_platform(Box::new(Screen(tx))).unwrap();
-    let scenes: [(&str, Scene); 46] = [
+    let scenes: [(&str, Scene); 49] = [
         ("messages stay", messages_stay_until_the_reader_goes_on),
         ("undo", undoing_everything_is_no_unsaved_change),
         ("quit", quitting_asks_about_what_was_typed_meanwhile),
@@ -549,6 +549,12 @@ fn windows() {
         ("search", text_is_found_and_replaced_from_the_keyboard),
         ("stop-replace", a_replacement_stops_with_the_bar),
         ("results", the_list_of_matches_leads_to_their_lines),
+        ("folder", matches_in_a_folder_open_their_files),
+        (
+            "folder: keys",
+            the_list_of_a_folder_opens_files_only_on_demand,
+        ),
+        ("folder: panel", the_search_in_a_folder_needs_no_document),
         ("stay", staying_leaves_no_question_behind),
         ("blocked: stay", staying_does_not_hold_back_a_message),
         ("long", a_long_question_leaves_its_buttons_in_reach),
@@ -1319,6 +1325,173 @@ fn the_list_of_matches_leads_to_their_lines(desk: &Desk) {
     desk.shell.close(vec![a, b], false);
     desk.rest();
     assert!(!desk.ui.get_listed());
+}
+
+/// Search in the files of the desk, but not in its settings.
+fn hunt(desk: &Desk, text: &str) {
+    desk.ui.invoke_open_hunt();
+    desk.ui.set_far_query(text.into());
+    desk.ui.set_far_names("*.txt;*.md".into());
+    desk.ui.invoke_hunt();
+    desk.until(|desk| !desk.ui.get_far_busy() && !desk.ui.get_far_note().is_empty());
+}
+
+fn far_row(desk: &Desk, at: usize) -> String {
+    let row = desk.ui.get_far_hits().row_data(at);
+    row.map_or_else(String::new, |row| format!("{} {}", row.line, row.content))
+}
+
+fn matches_in_a_folder_open_their_files(desk: &Desk) {
+    fs::write(desk.dir.join("b.md"), "no\nhere it is\n".repeat(90)).unwrap();
+    let a = desk.open("a.txt");
+    desk.shell.submit(Action::Follow);
+    // The folder of the document is where it starts.
+    hunt(desk, "here");
+    let folder = desk.dir.display().to_string();
+    assert_eq!(desk.ui.get_far_folder(), folder);
+    assert!(desk.ui.get_far());
+    assert_eq!(desk.ui.get_far_total(), 91);
+    assert_eq!(far_row(desk, 0), "▾ b.md   90 筆");
+    assert_eq!(far_row(desk, 2), "4 here it is");
+    desk.ui.invoke_use_far(2);
+    let at = |desk: &Desk, line: u32| desk.ui.get_position().contains(&format!("行 {line} "));
+    desk.until(|desk| desk.ui.get_label() == "b.md" && at(desk, 4));
+    assert!(desk.ui.get_position().contains("已選 4 欄"));
+    // The page shows the others as well, although the bar is not there.
+    assert!(!desk.ui.get_finding());
+    desk.until(|desk| {
+        let decor = desk.ui.get_decor();
+        decor
+            .iter()
+            .filter(|row| row.found.row_count() == 1)
+            .count()
+            > 5
+    });
+    // F3 goes on with the same text.
+    press(desk, slint::platform::Key::F3);
+    desk.until(|desk| at(desk, 6) && desk.ui.get_finding());
+    assert_eq!(desk.ui.get_query(), "here");
+    press(desk, slint::platform::Key::Escape);
+    // The second visit finds the tab, even while it follows the file.
+    desk.shell.submit(Action::Follow);
+    desk.until(|desk| desk.ui.get_following());
+    desk.ui.invoke_use_far(5);
+    desk.until(|desk| at(desk, 10) && !desk.ui.get_following());
+    assert_eq!(desk.ui.get_tabs().row_count(), 2);
+    // What changed since is told, and the line is still shown.
+    fs::write(desk.dir.join("b.md"), "other\n".repeat(99)).unwrap();
+    desk.shell.reload("".into());
+    desk.until(|desk| at(desk, 1) || at(desk, 10));
+    desk.ui.invoke_use_far(3);
+    desk.until(|desk| at(desk, 6) && desk.told().contains("內容和搜尋時不同"));
+    // A list of the document takes the place of this one.
+    desk.shell.select(a);
+    desk.ui.set_finding(true);
+    desk.ui.set_listing(true);
+    desk.rest();
+    assert!(desk.ui.get_listed() && !desk.ui.get_far());
+    desk.ui.set_far(true);
+    desk.rest();
+    assert!(!desk.ui.get_listed() && !desk.ui.get_listing());
+}
+
+fn the_list_of_a_folder_opens_files_only_on_demand(desk: &Desk) {
+    use slint::platform::Key;
+    for name in ["a.txt", "b.txt"] {
+        fs::write(desk.dir.join(name), "here\n".repeat(50)).unwrap();
+    }
+    desk.open("c.txt");
+    hunt(desk, "here");
+    desk.rest();
+    let shown = desk.ui.get_list_rows();
+    assert_eq!(desk.ui.get_far_hits().row_count() as i32, shown);
+    desk.ui.invoke_focus_far();
+    press(desk, Key::DownArrow);
+    press(desk, Key::DownArrow);
+    desk.until(|desk| desk.ui.get_far_current() == 1);
+    press(desk, Key::End);
+    desk.until(|desk| desk.ui.get_far_start() == 102 - shown);
+    assert_eq!(desk.ui.get_far_current(), 101);
+    desk.rest();
+    assert_eq!(desk.ui.get_label(), "c.txt");
+    // Enter folds a file and opens a line.
+    press(desk, Key::Home);
+    desk.until(|desk| far_row(desk, 0).starts_with("▾ a.txt"));
+    press(desk, Key::Return);
+    desk.until(|desk| desk.ui.get_far_total() == 52);
+    assert!(far_row(desk, 0).starts_with("▸ a.txt"));
+    assert!(far_row(desk, 1).starts_with("▾ b.txt"));
+    for _ in 0..3 {
+        press(desk, Key::DownArrow);
+    }
+    desk.until(|desk| desk.ui.get_far_current() == 3);
+    desk.rest();
+    press(desk, Key::Return);
+    desk.until(|desk| desk.ui.get_label() == "b.txt" && desk.ui.get_position().contains("行 2 "));
+    // Now the document has the keys.
+    press(desk, Key::DownArrow);
+    desk.until(|desk| desk.ui.get_position().contains("行 3 "));
+    assert_eq!(desk.ui.get_far_current(), 3);
+    // A press leaves them in the list.
+    let window = desk.ui.window();
+    let bottom = window.size().height as f32 / window.scale_factor();
+    let position = slint::LogicalPosition::new(600.0, bottom - 90.0);
+    let button = slint::platform::PointerEventButton::Left;
+    use slint::platform::WindowEvent::{PointerPressed, PointerReleased};
+    window.dispatch_event(PointerPressed { position, button });
+    window.dispatch_event(PointerReleased { position, button });
+    desk.rest();
+    let row = desk.ui.get_far_current();
+    assert!(row > 3, "{row}");
+    desk.until(|desk| {
+        let line = format!("行 {} ", row - 1);
+        desk.ui.get_position().contains(&line)
+    });
+    press(desk, Key::UpArrow);
+    desk.until(|desk| desk.ui.get_far_current() == row - 1);
+    press(desk, Key::Escape);
+    desk.rest();
+    assert!(!desk.ui.get_far());
+}
+
+fn the_search_in_a_folder_needs_no_document(desk: &Desk) {
+    use slint::platform::Key;
+    fs::write(desk.dir.join("a.txt"), "here").unwrap();
+    desk.ui.invoke_open_hunt();
+    desk.rest();
+    assert_eq!(desk.ui.get_panel(), 3);
+    // Nothing is searched before somebody says where.
+    for key in ["h", "e"] {
+        press(desk, key);
+    }
+    press(desk, Key::Return);
+    desk.until(|desk| desk.ui.get_far_wrong());
+    assert!(desk.ui.get_far_note().contains("請先選擇"));
+    assert!(!desk.ui.get_far());
+    assert_eq!(desk.ui.get_far_query(), "he");
+    desk.shell.state.borrow_mut().hunt.choose(&desk.dir);
+    desk.ui.set_far_most("x".into());
+    press(desk, Key::Return);
+    assert!(desk.ui.get_far_note().contains("大於 0 的整數"));
+    desk.ui.set_far_most("".into());
+    desk.ui.set_far_names("*.txt".into());
+    press(desk, Key::Return);
+    desk.until(|desk| desk.ui.get_far() && !desk.ui.get_far_busy());
+    assert_eq!(desk.ui.get_far_total(), 2);
+    // It stays when the last document goes.
+    let id = desk.open("b.txt");
+    desk.shell.close(vec![id], false);
+    desk.rest();
+    assert_eq!(desk.ui.get_tabs().row_count(), 0);
+    assert!(desk.ui.get_panel() == 3 && desk.ui.get_far());
+    // Another document does not move a search that somebody began elsewhere.
+    fs::create_dir(desk.dir.join("sub")).unwrap();
+    fs::write(desk.dir.join("sub/c.txt"), "here").unwrap();
+    desk.shell.open(desk.dir.join("sub/c.txt"));
+    desk.ui.invoke_open_hunt();
+    assert_eq!(desk.shell.state.borrow().hunt.place, desk.dir);
+    press(desk, Key::Escape);
+    assert_eq!(desk.ui.get_panel(), 0);
 }
 
 fn a_question_waits_while_text_is_composed(desk: &Desk) {

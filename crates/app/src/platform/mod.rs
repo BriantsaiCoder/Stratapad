@@ -71,6 +71,21 @@ pub fn read_error(e: &std::io::Error) -> &'static str {
     }
 }
 
+/// Why a file or folder among many could not be read, in a few words.
+pub fn unread(e: &std::io::Error) -> &'static str {
+    use std::io::ErrorKind;
+    if in_use(e) {
+        return "正由其他程式使用";
+    }
+    match e.kind() {
+        ErrorKind::NotFound => "已不存在",
+        ErrorKind::PermissionDenied => "沒有讀取權限",
+        ErrorKind::NotADirectory => "不是資料夾",
+        ErrorKind::InvalidData | ErrorKind::UnexpectedEof => "讀取時內容剛好變更",
+        _ => "讀取失敗，請檢查磁碟和連線",
+    }
+}
+
 #[cfg(all(test, windows))]
 #[test]
 fn sharing_conflicts_explain_retry_and_do_not_mask_other_failures() {
@@ -504,7 +519,6 @@ pub fn pick(
     _: &slint::Window,
     save: Option<&std::path::Path>,
 ) -> Result<Option<std::path::PathBuf>, ()> {
-    use std::os::unix::ffi::OsStringExt;
     let mut run = std::process::Command::new("/usr/bin/osascript");
     if let Some(old) = save {
         let ask = "POSIX path of (choose file name default name (item 1 of argv))";
@@ -512,6 +526,13 @@ pub fn pick(
     } else {
         run.args(["-e", "POSIX path of (choose file)"]);
     }
+    picked(&mut run)
+}
+
+/// The path that a dialog of the system returns.
+#[cfg(target_os = "macos")]
+fn picked(run: &mut std::process::Command) -> Result<Option<std::path::PathBuf>, ()> {
+    use std::os::unix::ffi::OsStringExt;
     let output = run.output().map_err(|_| ())?;
     if !output.status.success() {
         // AppleScript reports a user cancellation as error -128.
@@ -533,5 +554,69 @@ pub fn pick(
     _: &slint::Window,
     _: Option<&std::path::Path>,
 ) -> Result<Option<std::path::PathBuf>, ()> {
+    Err(())
+}
+
+/// Ask for a folder.
+#[cfg(windows)]
+#[allow(unsafe_code, reason = "System folder dialog through COM")]
+pub fn pick_folder(window: &slint::Window) -> Result<Option<std::path::PathBuf>, ()> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::{
+        Foundation::{ERROR_CANCELLED, HWND},
+        System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+            CoTaskMemFree, CoUninitialize,
+        },
+        UI::Shell::{
+            FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
+            SIGDN_FILESYSPATH,
+        },
+    };
+    let owner = match window_id(window) {
+        0 => return Err(()),
+        id => HWND(id as *mut _),
+    };
+    let pick = || -> windows::core::Result<std::path::PathBuf> {
+        // SAFETY: COM is ready on this thread and the owner is live until the
+        // synchronous modal call returns. The path ends with a NUL and is freed once.
+        unsafe {
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+            let options = dialog.GetOptions()?;
+            dialog.SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR)?;
+            dialog.Show(Some(owner))?;
+            let name = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let path = std::ffi::OsString::from_wide(name.as_wide());
+            CoTaskMemFree(Some(name.as_ptr().cast()));
+            Ok(path.into())
+        }
+    };
+    // SAFETY: This thread runs the message loop of the window. Every success is
+    // undone below, after everything from COM is gone.
+    let ready = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let picked = pick();
+    if ready.is_ok() {
+        // SAFETY: See above.
+        unsafe { CoUninitialize() };
+    }
+    match picked {
+        Ok(path) => Ok(Some(path)),
+        Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => Ok(None),
+        Err(e) => {
+            tracing::warn!("cannot ask for a folder: {e}");
+            Err(())
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn pick_folder(_: &slint::Window) -> Result<Option<std::path::PathBuf>, ()> {
+    let mut run = std::process::Command::new("/usr/bin/osascript");
+    picked(run.args(["-e", "POSIX path of (choose folder)"]))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn pick_folder(_: &slint::Window) -> Result<Option<std::path::PathBuf>, ()> {
     Err(())
 }

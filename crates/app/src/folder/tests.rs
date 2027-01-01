@@ -1,0 +1,302 @@
+use super::*;
+use std::{fs, sync::mpsc::Receiver};
+
+struct Desk {
+    folder: Folder,
+    news: Receiver<Result<Page, String>>,
+    dir: tempfile::TempDir,
+}
+
+const LIST: List = List {
+    first: 0,
+    rows: 10,
+    columns: 80,
+};
+
+fn find(text: &str) -> Arc<Find> {
+    let mut find = Find {
+        text: text.into(),
+        ..Find::default()
+    };
+    find.options.regex = true;
+    Arc::new(find)
+}
+
+impl Desk {
+    fn new(files: &[(&str, &str)]) -> Self {
+        let (tx, news) = mpsc::channel();
+        let desk = Self {
+            folder: Folder::new(move |news| tx.send(news).is_ok()),
+            news,
+            dir: tempfile::tempdir().unwrap(),
+        };
+        for (name, text) in files {
+            desk.write(name, text);
+        }
+        desk
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join("files").join(name)
+    }
+
+    fn write(&self, name: &str, text: &str) {
+        let path = self.path(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn place(&self) -> Place {
+        Place {
+            folder: self.path(""),
+            deep: true,
+            ..Place::default()
+        }
+    }
+
+    /// The first answer to the last request that fits.
+    #[track_caller]
+    fn until(&self, done: impl Fn(&Page) -> bool) -> Page {
+        loop {
+            let page = self.news.recv_timeout(Duration::from_secs(10)).unwrap();
+            if let Ok(page) = page
+                && self.folder.takes(&page)
+                && done(&page)
+            {
+                return page;
+            }
+        }
+    }
+
+    #[track_caller]
+    fn told(&self) -> String {
+        loop {
+            let news = self.news.recv_timeout(Duration::from_secs(10)).unwrap();
+            if let Err(told) = news {
+                return told;
+            }
+        }
+    }
+
+    #[track_caller]
+    fn search(&self, text: &str) -> Page {
+        self.folder.start(find(text), self.place(), LIST);
+        self.until(|page| !page.busy)
+    }
+
+    fn export(&self, name: &str, open: &[PathBuf]) -> String {
+        // A disk may only know the time of the last tick.
+        std::thread::sleep(Duration::from_millis(50));
+        self.folder.export(Export {
+            path: self.dir.path().join(name),
+            asked: Instant::now(),
+            open: open.to_vec(),
+        });
+        self.told()
+    }
+}
+
+/// What the rows say, with the sign or the number in front.
+fn texts(page: &Page) -> Vec<String> {
+    let row = |row: &Row| match row {
+        Row::Head(text, open) => format!("{} {text}", if *open { "-" } else { "+" }),
+        Row::Line(line, ..) => format!("{} {}", line.number, line.text),
+        Row::Note(text) => text.clone(),
+    };
+    page.rows.iter().map(row).collect()
+}
+
+fn head(name: &str, count: usize) -> String {
+    let name = name.replace('/', std::path::MAIN_SEPARATOR_STR);
+    format!("- {name}   {count} 筆")
+}
+
+#[test]
+fn files_are_in_order_and_hide_their_lines() {
+    let desk = Desk::new(&[
+        ("b.txt", "one hit\nno\nhit hit\n"),
+        ("a/z.txt", "a hit"),
+        ("none.txt", "nothing"),
+    ]);
+    let page = desk.search("h.t");
+    let (a, b) = (head("a/z.txt", 1), head("b.txt", 3));
+    let all = [&a, "1 a hit", &b, "1 one hit", "3 hit hit"];
+    assert_eq!(
+        (texts(&page), page.total),
+        (all.map(String::from).into(), 5)
+    );
+    assert_eq!(page.note, "4 筆，2 個檔案 · 已搜尋 3 個檔案");
+    let Row::Line(line, path, goal) = &page.rows[4] else {
+        panic!("{:?}", page.rows);
+    };
+    assert_eq!(line.spots, [(0, 3), (4, 7)]);
+    assert_eq!((path, goal.near.line), (&desk.path("b.txt"), 3));
+    assert_eq!((goal.at.clone(), goal.near.at), (11..14, 11));
+    // A press on an older list does nothing.
+    desk.folder.toggle(page.version - 1, 0);
+    desk.folder.toggle(page.version, 0);
+    let less = desk.until(|page| page.total == 4);
+    assert_eq!(texts(&less)[0], a.replace('-', "+"));
+    assert_eq!(texts(&less)[1], b);
+    // The end of the list is as far as it goes.
+    let list = List {
+        first: 90,
+        rows: 2,
+        ..LIST
+    };
+    desk.folder.look(list, Some(3));
+    let end = desk.until(|page| page.first == 2);
+    assert_eq!(texts(&end), ["1 one hit", "3 hit hit"]);
+    assert_eq!(end.current, Some(3));
+    desk.folder.close().join().unwrap();
+}
+
+#[test]
+fn a_mistake_leaves_the_last_results_alone() {
+    let desk = Desk::new(&[("a.txt", "hit")]);
+    let before = desk.search("hit");
+    let wrong = |text: &str, place: Place| {
+        desk.folder.start(find(text), place, LIST);
+        let page = desk.until(|page| page.wrong);
+        assert_eq!((page.nth, &page.rows), (before.nth, &before.rows));
+        page.note
+    };
+    assert!(wrong("(", desk.place()).contains("正規表示式"));
+    let names = "[".into();
+    let place = desk.place();
+    assert!(wrong("hit", Place { names, ..place }).contains("檔名篩選「[」"));
+    let place = desk.place();
+    let folder = desk.path("gone");
+    assert!(wrong("hit", Place { folder, ..place }).contains("已不存在"));
+    let place = desk.place();
+    let folder = desk.path("a.txt");
+    assert!(wrong("hit", Place { folder, ..place }).contains("不是資料夾"));
+    assert!(wrong("hit", Place::default()).contains("請先選擇"));
+    let after = desk.search("none");
+    assert_eq!((after.nth, after.total), (before.nth + 1, 0));
+    assert!(after.note.starts_with("沒有符合 · "), "{}", after.note);
+}
+
+#[test]
+fn lines_of_a_changed_file_are_checked_again() {
+    let desk = Desk::new(&[("a.log", "hit 1\nno\nhit 2\n"), ("b.txt", "hit")]);
+    let page = desk.search("hit");
+    let look = |rows| {
+        desk.folder.look(List { rows, ..LIST }, None);
+        texts(&desk.until(|page| page.rows.len() == rows.min(5)))
+    };
+    // A log goes on at its end.
+    desk.write("a.log", "hit 1\nno\nhit 2\nhit 3\n");
+    look(1);
+    assert_eq!(look(10), texts(&page));
+    desk.write("a.log", "hit 1\nno, no hit\n");
+    fs::remove_file(desk.path("b.txt")).unwrap();
+    look(1);
+    let now = look(10);
+    assert_eq!(now[1], "1 hit 1");
+    assert_eq!(now[2], "（這一行在搜尋後已變更）");
+    assert_eq!(now[4], "（無法讀取：已不存在）");
+    // What is exported is what the files hold now.
+    let told = desk.export("out.txt", &[]);
+    for part in [
+        "已匯出 2 行",
+        "1 個檔案在搜尋後已變更",
+        "1 個檔案無法完整讀取",
+    ] {
+        assert!(told.contains(part), "{told}");
+    }
+    let path = desk.path("a.log").display().to_string();
+    let end = platform::newline();
+    let text = fs::read_to_string(desk.dir.path().join("out.txt")).unwrap();
+    let lines = format!("{path}\t1\thit 1{end}{path}\t2\tno, no hit{end}");
+    assert_eq!(text, lines);
+}
+
+#[test]
+fn an_export_replaces_no_file_of_a_tab_and_needs_results() {
+    let desk = Desk::new(&[("a.txt", "hit")]);
+    let told = desk.export("out.txt", &[]);
+    assert!(told.contains("沒有可以匯出"), "{told}");
+    desk.search("hit");
+    let path = desk.dir.path().join("open.txt");
+    fs::write(&path, "mine").unwrap();
+    let told = desk.export("open.txt", std::slice::from_ref(&path));
+    assert!(told.contains("開啟在分頁中"), "{told}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "mine");
+    assert!(desk.export("open.txt", &[]).contains("已匯出 1 行"));
+    assert_ne!(fs::read_to_string(&path).unwrap(), "mine");
+}
+
+#[test]
+fn a_stopped_search_keeps_what_it_found() {
+    let desk = Desk::new(&[]);
+    for n in 0..3000 {
+        desk.write(&format!("{n}.txt"), &"hit\n".repeat(50));
+    }
+    desk.folder.start(find("hit"), desk.place(), LIST);
+    let some = desk.until(|page| page.total > 0);
+    assert!(some.busy);
+    desk.folder.stop();
+    let page = desk.until(|page| !page.busy);
+    assert!(page.note.starts_with("已停止 · "), "{}", page.note);
+    assert!(page.total > 0 && page.total < 3000 * 51);
+    // Nothing comes after that.
+    std::thread::sleep(Duration::from_millis(200));
+    desk.folder.look(List { rows: 5, ..LIST }, None);
+    assert_eq!(desk.until(|_| true).total, page.total);
+    assert!(desk.export("out.txt", &[]).contains("可能還有符合"));
+    // Each of many searches in a row gives up the one before.
+    for _ in 0..20 {
+        desk.folder.start(find("hit"), desk.place(), LIST);
+    }
+    let all = desk.until(|page| !page.busy);
+    assert_eq!(all.total, 3000 * 51);
+}
+
+#[test]
+fn what_cannot_be_read_is_at_the_end_and_rows_move_with_their_files() {
+    let desk = Desk::new(&[("a.txt", "hit"), ("b.txt", "hit\nhit")]);
+    let scope = Scope {
+        folder: desk.path(""),
+        names: Names::new(&desk.path(""), "").unwrap(),
+        deep: true,
+        tracked: false,
+        most: None,
+    };
+    let found = Mutex::new(Vec::new());
+    let query = Query::new("hit", Default::default()).unwrap();
+    let cancel = AtomicBool::new(false);
+    let each = |file| lock(&found).push(file);
+    query
+        .files(&scope, &cancel, &Tally::default(), each)
+        .unwrap();
+    let mut found = found.into_inner().unwrap();
+    let name = |found: &Found| match found {
+        Found::File(file) => file.path.clone(),
+        Found::Failed(failure) => failure.path.clone(),
+    };
+    found.sort_by_key(|found| std::cmp::Reverse(name(found)));
+    let mut results = Results::default();
+    let failure = Failure {
+        path: "locked".into(),
+        error: io::ErrorKind::PermissionDenied.into(),
+    };
+    assert!(!results.add(Found::Failed(failure)));
+    let first: Vec<_> = found.into_iter().map(|found| results.add(found)).collect();
+    assert_eq!(first, [true, false]);
+    assert_eq!(results.total(), 5);
+    // The second line of b.txt and the head of a.txt.
+    let (mut one, mut two) = (2, 3);
+    results.complete = true;
+    results.sort([&mut one, &mut two]);
+    assert_eq!((one, two, results.total()), (4, 0, 7));
+    let seen = results.seen(4..9);
+    assert!(matches!(
+        &seen[..],
+        [Seen::Line(_, 1), Seen::Failures(true), Seen::Failure(why)] if why == "locked：沒有讀取權限"
+    ));
+    results.toggle(5);
+    results.toggle(0);
+    assert_eq!(results.total(), 5);
+    assert!(matches!(results.seen(4..5)[..], [Seen::Failures(false)]));
+}
