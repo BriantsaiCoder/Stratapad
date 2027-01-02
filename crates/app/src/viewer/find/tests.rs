@@ -1428,6 +1428,35 @@ fn a_match_far_to_the_right_comes_into_view_once_the_index_is_there() {
 }
 
 #[test]
+fn a_match_comes_into_view_although_its_first_page_was_given_up() {
+    let lines = "line\n".repeat(1 << 20);
+    let text = format!("{}{}hit\n{lines}", "line\n".repeat(9), "-".repeat(200));
+    let at = text.find("hit").unwrap() as u64;
+    // The page is stopped, or the window gets it after the index is there.
+    for stopped in [true, false] {
+        let mut desk = Desk::new(&text);
+        let hit = goal(&desk.doc, 10, at..at + 3);
+        desk.doc.run(vec![Command::Show(hit)], false).unwrap();
+        let (asked, go) = (Spot::Line(10), AtomicBool::new(false));
+        let doc = &mut desk.doc;
+        let first = doc.frame(VIEW, asked, false, false, false, &AtomicBool::new(stopped));
+        assert_eq!(first.is_err(), stopped);
+        // This one starts the index, if the first did not come that far.
+        if stopped {
+            let page = doc.frame(VIEW, asked, false, false, false, &go).unwrap();
+            assert_eq!((page.spot, page.ready), (Spot::Line(8), false));
+        }
+        let start = Instant::now();
+        while doc.index.is_none() {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            doc.advance().unwrap();
+        }
+        let page = doc.frame(VIEW, asked, false, false, false, &go).unwrap();
+        assert_eq!((page.spot, page.left), (Spot::Line(8), 163));
+    }
+}
+
+#[test]
 fn a_search_without_news_shows_no_other_page() {
     let mut desk = Desk::new("01".repeat(10_000));
     desk.settle();

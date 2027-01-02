@@ -1368,7 +1368,6 @@ fn matches_in_a_folder_open_their_files(desk: &Desk) {
             .count()
             > 5
     });
-    // F3 goes on with the same text.
     // F3 goes on with the same text, whatever the fields hold by now.
     desk.ui.set_query("other".into());
     desk.ui.set_far_query("draft".into());
@@ -1422,18 +1421,31 @@ fn matches_in_a_folder_open_their_files(desk: &Desk) {
 fn a_match_far_to_the_right_of_a_large_file_is_shown(desk: &Desk) {
     // Its index is not there yet when the first page is.
     let lines = "no\n".repeat(2 << 20);
-    let text = format!("{lines}{}there\n{lines}", "-".repeat(1000));
-    fs::write(desk.dir.join("large.txt"), text).unwrap();
-    desk.open("a.txt");
-    hunt(desk, "there");
-    assert!(far_row(desk, 0).starts_with("▾ large.txt"));
-    desk.ui.invoke_use_far(1);
-    desk.until(|desk| desk.ui.get_label() == "large.txt");
-    desk.until(|desk| desk.ui.get_position().contains("已選 5 欄"));
-    desk.rest();
-    let decor = desk.ui.get_decor();
-    let shown = decor.iter().filter(|row| row.select.from < row.select.to);
-    assert_eq!(shown.count(), 1, "{}", desk.ui.get_position());
+    for (word, message) in [("there", false), ("where", true)] {
+        let name = format!("{word}.txt");
+        let text = format!("{lines}{}{word}\n{lines}", "-".repeat(1000));
+        fs::write(desk.dir.join(&name), text).unwrap();
+        desk.open("a.txt");
+        hunt(desk, word);
+        // The results of the last one can still be there.
+        desk.until(|desk| far_row(desk, 0).starts_with(&format!("▾ {name}")));
+        if message {
+            // It goes with its tab, so the page gets more rows meanwhile.
+            desk.shell.tell("已匯出");
+            desk.rest();
+            assert!(desk.told().contains("已匯出"));
+        }
+        desk.ui.invoke_use_far(1);
+        desk.until(|desk| desk.ui.get_label() == name.as_str());
+        desk.until(|desk| {
+            desk.ui.window().take_snapshot().unwrap();
+            desk.ui.get_position().contains("已選 5 欄")
+        });
+        desk.rest();
+        let decor = desk.ui.get_decor();
+        let shown = decor.iter().filter(|row| row.select.from < row.select.to);
+        assert_eq!(shown.count(), 1, "{word} {}", desk.ui.get_position());
+    }
 }
 
 fn the_list_of_a_folder_opens_files_only_on_demand(desk: &Desk) {

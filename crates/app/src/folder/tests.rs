@@ -257,6 +257,22 @@ fn a_long_match_is_still_there_after_its_log_went_on() {
 }
 
 #[test]
+fn a_line_that_starts_elsewhere_or_matches_otherwise_is_another_one() {
+    let desk = Desk::new(&[("a.txt", "b\nhit\n"), ("b.txt", "a hit\n")]);
+    desk.search("hit|a+");
+    desk.write("a.txt", "bbhit\nmore\n");
+    desk.write("b.txt", "aaa hit\n");
+    desk.folder.look(List { rows: 1, ..LIST }, None);
+    desk.until(|page| page.rows.len() == 1);
+    desk.folder.look(LIST, None);
+    let now = texts(&desk.until(|page| page.rows.len() == 4));
+    // The list marks nothing that a click could not select.
+    for row in [1, 3] {
+        assert_eq!(now[row], "（這一行在搜尋後已變更）");
+    }
+}
+
+#[test]
 fn an_export_of_nothing_replaces_no_file() {
     let desk = Desk::new(&[("a.txt", "hit")]);
     desk.search("hit");
@@ -270,6 +286,48 @@ fn an_export_of_nothing_replaces_no_file() {
     assert!(told.contains("沒有可以匯出的內容"), "{told}");
     assert_eq!(fs::read_to_string(&path).unwrap(), "older list");
     assert_eq!(fs::read_dir(desk.dir.path()).unwrap().count(), 2);
+}
+
+/// Windows does not let anybody cut a file that is being read from a local disk.
+#[cfg(unix)]
+#[test]
+fn an_export_that_breaks_off_inside_a_line_replaces_no_file() {
+    let desk = Desk::new(&[("a.txt", "hit"), ("b.txt", "")]);
+    let long = fs::File::options().append(true).open(desk.path("b.txt"));
+    let mut long = long.unwrap();
+    std::io::Write::write_all(&mut long, b"hit").unwrap();
+    let blank = vec![b'-'; 1 << 20];
+    for _ in 0..48 {
+        std::io::Write::write_all(&mut long, &blank).unwrap();
+    }
+    desk.search("hit");
+    let path = desk.dir.path().join("out.txt");
+    fs::write(&path, "older list").unwrap();
+    // A disk may only know the time of the last tick.
+    std::thread::sleep(Duration::from_millis(50));
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            // The new file has some of the line.
+            let some = |entry: std::io::Result<fs::DirEntry>| {
+                let found = entry.ok().and_then(|entry| entry.metadata().ok());
+                found.is_some_and(|found| found.is_file() && found.len() > 1 << 20)
+            };
+            let start = Instant::now();
+            while !fs::read_dir(desk.dir.path()).unwrap().any(some) {
+                assert!(start.elapsed() < Duration::from_secs(10));
+            }
+            long.set_len(100).unwrap();
+        });
+        desk.folder.export(Export {
+            path: path.clone(),
+            asked: Instant::now(),
+            open: Vec::new(),
+        });
+        let told = desk.told();
+        let why = "沒有匯出。讀取「";
+        assert!(told.starts_with(why) && told.contains("b.txt"), "{told}");
+    });
+    assert_eq!(fs::read_to_string(&path).unwrap(), "older list");
 }
 
 #[test]

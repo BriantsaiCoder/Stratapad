@@ -728,6 +728,28 @@ impl FileSource {
         }))
     }
 
+    /// Whether a line starts at this place of the file.
+    pub fn starts_line(&self, at: u64) -> io::Result<bool> {
+        let (first, unit) = (self.bom as u64, if self.wide() { 2 } else { 1 });
+        if at <= first || at > self.bytes || !(at - first).is_multiple_of(unit as u64) {
+            return Ok(at == first);
+        }
+        let sign = |at: u64| {
+            let mut data = [0; 2];
+            self.read_at(at, &mut data[..unit])?;
+            io::Result::Ok(if self.encoding == encoding_rs::UTF_16BE {
+                u16::from_be_bytes(data)
+            } else {
+                u16::from_le_bytes(data)
+            })
+        };
+        let (cr, lf) = (u16::from(b'\r'), u16::from(b'\n'));
+        let before = sign(at - unit as u64)?;
+        // A pair is not over between its signs.
+        let pair = |at| io::Result::Ok(at + unit as u64 <= self.bytes && sign(at)? == lf);
+        Ok(before == lf || before == cr && !pair(at)?)
+    }
+
     /// Find pages after `line` without reading everything before it. Someone who
     /// had an index of the same file says that the line starts at `at`.
     pub fn starts_near(&self, line: u64, at: u64) {
@@ -881,6 +903,34 @@ pub(crate) mod tests {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(&path)));
         fs::remove_file(path).unwrap();
         outcome.unwrap_or_else(|error| std::panic::resume_unwind(error))
+    }
+
+    #[test]
+    fn a_line_starts_only_behind_a_whole_line_ending() {
+        // The sign after the last ending has the bytes of two of them.
+        let text = "a\r\n\nb\rc\u{a0a}\u{a00}d";
+        let wide = |bytes: fn(u16) -> [u8; 2]| {
+            let units = std::iter::once(0xfeff).chain(text.encode_utf16());
+            units.flat_map(bytes).collect::<Vec<_>>()
+        };
+        let files = [
+            (text.as_bytes().to_vec(), 0, 1, vec![0, 3, 4, 6]),
+            (wide(u16::to_le_bytes), 2, 2, vec![0, 3, 4, 6]),
+            (wide(u16::to_be_bytes), 2, 2, vec![0, 3, 4, 6]),
+        ];
+        for (bytes, first, unit, expected) in files {
+            sample(&bytes, |path| {
+                let src = FileSource::open(path).unwrap();
+                let starts = |at: &u64| src.starts_line(*at).unwrap();
+                let lines: Vec<_> = (0..=bytes.len() as u64 + 2).filter(starts).collect();
+                let expected = expected.iter().map(|at| first + at * unit);
+                assert_eq!(lines, expected.collect::<Vec<_>>());
+            });
+        }
+        sample(b"a\r", |path| {
+            let src = FileSource::open(path).unwrap();
+            assert!(src.starts_line(2).unwrap() && !src.starts_line(3).unwrap());
+        });
     }
 
     #[test]

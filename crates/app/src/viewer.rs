@@ -197,8 +197,9 @@ pub struct Document {
     leap: Option<u64>,
     /// A match to select once the index is there.
     goal: Option<Goal>,
-    /// Where the page with its line is, as long as the reader leaves it there.
-    rest: Option<(Spot, usize)>,
+    /// Where the page with its line was asked for and where it is, as long as
+    /// the reader leaves it there. The page itself may never have been shown.
+    rest: Option<[(Spot, usize); 2]>,
     /// The places in the text on disk, while there are unsaved edits.
     places: Places,
     /// Edits so far, to notice that the text of a bookmark may have changed.
@@ -1254,7 +1255,12 @@ impl Document {
             self.job = None;
             self.waiting = false;
         }
-        let mut rests = self.rest.take() == Some((spot, view.left));
+        let asked = (spot, view.left);
+        let rest = self.rest.take().filter(|rest| rest.contains(&asked));
+        let mut rests = rest.is_some();
+        if let Some([_, there]) = rest {
+            (spot, view.left) = there;
+        }
         if let Some(line) = self.leap.take().filter(|_| !follow) {
             spot = Spot::Line(line.saturating_sub(view.rows as u64 / 2).max(1));
             rests = self.goal.is_some();
@@ -1273,8 +1279,11 @@ impl Document {
             self.caret.reveal(&mut view, self.on_match());
             spot = Spot::Line(view.top);
         }
+        self.rest = (rests && self.goal.is_some()).then_some([asked, (spot, view.left)]);
         let (page, lines) = self.locate(&mut view, &mut spot, follow, paused, cancel)?;
-        self.rest = (rests && self.goal.is_some()).then_some((spot, view.left));
+        if let Some([_, there]) = &mut self.rest {
+            *there = (spot, view.left);
+        }
         let src = &self.source;
         // From here on the reader is told when the file changes.
         src.allow_growth(follow);

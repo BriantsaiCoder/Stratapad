@@ -382,7 +382,7 @@ impl Drop for Hunt {
 type Written = (u64, Saved, String);
 
 struct Writing {
-    thread: JoinHandle<Result<Option<Written>, SaveError>>,
+    thread: JoinHandle<Result<Result<Written, String>, SaveError>>,
     cancel: Arc<AtomicBool>,
     path: PathBuf,
     note: String,
@@ -748,6 +748,10 @@ impl Desk {
                 Seen::Failure(text) => Row::Note(text.clone()),
             });
         }
+        if cancel.load(Ordering::Relaxed) {
+            // Some lines may not have been looked at.
+            return false;
+        }
         page.rows = Arc::new(rows);
         self.read = Some((key, page.rows.clone()));
         true
@@ -824,11 +828,11 @@ impl Writing {
         let cancelled = self.cancel.load(Ordering::Relaxed);
         let mut note = self.note;
         let result = match ended(self.thread) {
-            Ok(Some((lines, saved, more))) => {
+            Ok(Ok((lines, saved, more))) => {
                 note.push_str(&more);
                 Ok((lines, saved))
             }
-            Ok(None) => return NOTHING.into(),
+            Ok(Err(why)) => return why,
             Err(e) => Err(e),
         };
         let mut all = String::new();
@@ -882,22 +886,29 @@ fn read(
         let take = |before| Ok(chunk.excerpt(head, spots[0].start, before, AFTER as usize));
         let mut shown = line_from((number, head), spots, near, take);
         if !same && let Ok((_, part)) = &shown {
-            // A log only goes on at its end, so most lines are as they were.
             let late = || cancel.load(Ordering::Relaxed);
             let found = query.find(part.text(), part.cut, late);
             let found = found
                 .iter()
                 .map(|m| part.offset(m.start)..part.offset(m.end));
             let mut now: Vec<_> = found.skip_while(|m| m.start < spots[0].start).collect();
-            if now.first().is_none_or(|m| m.start != spots[0].start) {
-                // It can take more of the line than what is shown.
-                match query.finds(&text, head, spots[0].clone(), cancel) {
-                    Ok(true) => now = vec![spots[0].clone()],
-                    Ok(false) => return,
-                    Err(e) => {
-                        failed = Err(e);
-                        return;
-                    }
+            let same = now.first() == Some(&spots[0]);
+            let there = || {
+                // A log only goes on at its end, so most lines are as they were.
+                if !source.starts_line(file.bom as u64 + head)? {
+                    return Ok(false);
+                }
+                // What is shown can be a part of the line that matches otherwise.
+                let whole = part.offset(0) == head && !part.cut.1;
+                Ok(same && whole || query.finds(&text, head, spots[0].clone(), cancel)?)
+            };
+            match there() {
+                Ok(true) if !same => now = vec![spots[0].clone()],
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(e) => {
+                    failed = Err(e);
+                    return;
                 }
             }
             shown = line_from((number, head), &now, near, take);
@@ -930,24 +941,24 @@ fn read(
 const NOTHING: &str = "沒有匯出。找到的檔案在搜尋後都已變更或無法讀取，沒有可以匯出的內容。";
 
 /// Write every line with a match behind its path and number. Return how many
-/// there are, and what to tell about files that are others now. An empty list
-/// replaces no file.
+/// there are, and what to tell about files that are others now, or why there is
+/// no list. An empty or broken one replaces no file.
 fn write(
     export: &Export,
     files: &[Arc<InFile>],
     query: &Query,
     cancel: &AtomicBool,
-) -> Result<Option<Written>, SaveError> {
+) -> Result<Result<Written, String>, SaveError> {
     let expected = agreed(&export.path, export.asked, &export.open)?;
     let ending = platform::newline();
     let (mut count, mut changed, mut unread) = (0_u64, 0_u64, 0_u64);
     let (mut cut, mut rough) = (0_u64, false);
-    let mut empty = false;
+    let mut why = None;
     let saved = write_file(&export.path, &expected, cancel, |out| {
         for file in files {
             // What goes wrong with the new file ends it. A file that cannot be
             // read only leaves its lines out.
-            let mut broken = None;
+            let (mut broken, before) = (None, count);
             let mut lines = || -> io::Result<()> {
                 let source = FileSource::open(&file.path)?;
                 source.allow_growth(true);
@@ -994,18 +1005,24 @@ fn write(
                     return Err(e.into());
                 }
                 tracing::warn!("cannot export from {}: {e}", file.path.display());
+                if count > before {
+                    // Its last line may not be complete.
+                    let (path, e) = (file.path.display(), platform::unread(&e));
+                    why = Some(format!("沒有匯出。讀取「{path}」時中斷：{e}。"));
+                    return Err(io::Error::other("a file ended early").into());
+                }
                 unread += 1;
             }
         }
         if count == 0 {
-            empty = true;
+            why = Some(NOTHING.into());
             return Err(io::Error::other("nothing is left to export").into());
         }
         out.write_all(ending.as_bytes())?;
         Ok(())
     });
     let saved = match saved {
-        Err(SaveError::Io(_)) if empty => return Ok(None),
+        Err(SaveError::Io(_)) if why.is_some() => return Ok(Err(why.unwrap_or_default())),
         saved => saved?,
     };
     let mut note = String::new();
@@ -1023,7 +1040,7 @@ fn write(
     if unread > 0 {
         note.push_str(&format!("{} 個檔案無法完整讀取。", grouped(unread)));
     }
-    Ok(Some((count, saved, note)))
+    Ok(Ok((count, saved, note)))
 }
 
 /// The name of an exported list of this folder.
