@@ -1352,7 +1352,7 @@ fn matches_in_a_folder_open_their_files(desk: &Desk) {
     assert_eq!(desk.ui.get_far_folder(), folder);
     assert!(desk.ui.get_far());
     assert_eq!(desk.ui.get_far_total(), 91);
-    assert_eq!(far_row(desk, 0), "▾ b.md   90 筆");
+    assert_eq!(far_row(desk, 0), "▾ 90 筆   b.md");
     assert_eq!(far_row(desk, 2), "4 here it is");
     desk.ui.invoke_use_far(2);
     let at = |desk: &Desk, line: u32| desk.ui.get_position().contains(&format!("行 {line} "));
@@ -1428,7 +1428,7 @@ fn a_match_far_to_the_right_of_a_large_file_is_shown(desk: &Desk) {
         desk.open("a.txt");
         hunt(desk, word);
         // The results of the last one can still be there.
-        desk.until(|desk| far_row(desk, 0).starts_with(&format!("▾ {name}")));
+        desk.until(|desk| far_row(desk, 0).ends_with(&name));
         if message {
             // It goes with its tab, so the page gets more rows meanwhile.
             desk.shell.tell("已匯出");
@@ -1469,11 +1469,11 @@ fn the_list_of_a_folder_opens_files_only_on_demand(desk: &Desk) {
     assert_eq!(desk.ui.get_label(), "c.txt");
     // Enter folds a file and opens a line.
     press(desk, Key::Home);
-    desk.until(|desk| far_row(desk, 0).starts_with("▾ a.txt"));
+    desk.until(|desk| far_row(desk, 0) == "▾ 50 筆   a.txt");
     press(desk, Key::Return);
     desk.until(|desk| desk.ui.get_far_total() == 52);
-    assert!(far_row(desk, 0).starts_with("▸ a.txt"));
-    assert!(far_row(desk, 1).starts_with("▾ b.txt"));
+    assert_eq!(far_row(desk, 0), "▸ 50 筆   a.txt");
+    assert_eq!(far_row(desk, 1), "▾ 50 筆   b.txt");
     for _ in 0..3 {
         press(desk, Key::DownArrow);
     }
@@ -1531,6 +1531,16 @@ fn the_search_in_a_folder_needs_no_document(desk: &Desk) {
     press(desk, Key::Return);
     desk.until(|desk| desk.ui.get_far() && !desk.ui.get_far_busy());
     assert_eq!(desk.ui.get_far_total(), 2);
+    // The results tell where they are from, whatever the reader picks next.
+    let place = desk.dir.display().to_string();
+    assert_eq!(desk.ui.get_far_place(), place);
+    fs::create_dir(desk.dir.join("next")).unwrap();
+    fs::write(desk.dir.join("next/d.txt"), "here").unwrap();
+    let next = desk.dir.join("next");
+    desk.shell.state.borrow_mut().hunt.choose(&next);
+    desk.shell.far_moved();
+    desk.rest();
+    assert_eq!(desk.ui.get_far_place(), place);
     // What is wrong stays in view while somebody goes through the last results.
     desk.ui.set_far_most("0".into());
     press(desk, Key::Return);
@@ -1540,7 +1550,13 @@ fn the_search_in_a_folder_needs_no_document(desk: &Desk) {
     desk.rest();
     assert_eq!(desk.ui.get_far_current(), 1);
     assert!(desk.ui.get_far_wrong() && desk.ui.get_far_note().contains("大於 0 的整數"));
+    assert_eq!(desk.ui.get_far_place(), place);
     desk.ui.set_far_most("".into());
+    press(desk, Key::Return);
+    desk.until(|desk| desk.ui.get_far_place() == next.display().to_string());
+    desk.until(|desk| !desk.ui.get_far_busy());
+    assert_eq!(far_row(desk, 0), "▾ 1 筆   d.txt");
+    desk.shell.state.borrow_mut().hunt.choose(&desk.dir);
     // It stays when the last document goes.
     let id = desk.open("b.txt");
     desk.shell.close(vec![id], false);

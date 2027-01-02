@@ -114,7 +114,7 @@ fn texts(page: &Page) -> Vec<String> {
 
 fn head(name: &str, count: usize) -> String {
     let name = name.replace('/', std::path::MAIN_SEPARATOR_STR);
-    format!("- {name}   {count} 筆")
+    format!("- {count} 筆   {name}")
 }
 
 #[test]
@@ -502,7 +502,7 @@ fn what_cannot_be_read_is_at_the_end_and_rows_move_with_their_files() {
     let seen = results.seen(4..9);
     assert!(matches!(
         &seen[..],
-        [Seen::Line(_, 1), Seen::Failures(true), Seen::Failure(why)] if why == "locked：沒有讀取權限"
+        [Seen::Line(_, 1), Seen::Failures(true), Seen::Failure(why)] if why == "沒有讀取權限：locked"
     ));
     results.toggle(5);
     results.toggle(0);

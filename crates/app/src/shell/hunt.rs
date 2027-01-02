@@ -152,6 +152,7 @@ impl Shell {
             return;
         }
         ui.set_far_note(page.note.as_str().into());
+        ui.set_far_place(page.folder.display().to_string().into());
         ui.set_far_wrong(page.wrong);
         ui.set_far_busy(page.busy);
         ui.set_far_first(page.first as i32);

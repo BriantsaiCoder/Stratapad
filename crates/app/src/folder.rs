@@ -337,7 +337,7 @@ impl Results {
                 Seen::Failures(!self.hides_failures)
             } else if let Some(failure) = self.failures.get(row - self.rows - 1) {
                 let why = platform::unread(&failure.error);
-                Seen::Failure(format!("{}：{why}", failure.path.display()))
+                Seen::Failure(format!("{why}：{}", failure.path.display()))
             } else {
                 break;
             });
@@ -722,7 +722,8 @@ impl Desk {
                     let path = file.path.strip_prefix(&hunt.folder);
                     let path = path.unwrap_or(&file.path).display();
                     let count = grouped(file.matches.total());
-                    Row::Head(format!("{path}   {count} 筆"), *open)
+                    // A long path may not fit, so what it is about comes first.
+                    Row::Head(format!("{count} 筆   {path}"), *open)
                 }
                 Seen::Line(file, first) => {
                     let of_file =

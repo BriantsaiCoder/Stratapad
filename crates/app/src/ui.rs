@@ -29,6 +29,20 @@ slint::slint! {
         HorizontalLayout { padding: 6px; padding-left: 8px; padding-right: 8px; Text { text: root.text; color: Palette.foreground; } }
     }
 
+    // A text that may be longer than its place, or than the window.
+    component Whole inherits Rectangle {
+        in property <string> text;
+        in property <length> most;
+        width: told.width + 16px;
+        height: told.height + 12px;
+        background: Palette.alternate-background;
+        border-width: 1px; border-color: Palette.border; border-radius: 4px;
+        told := Text {
+            x: 8px; y: 6px; width: min(self.preferred-width, root.most);
+            text: root.text; color: Palette.foreground; wrap: char-wrap;
+        }
+    }
+
     component TabItem inherits Rectangle {
         in property <Tab> tab;
         in property <string> key;
@@ -183,6 +197,8 @@ slint::slint! {
         in property <int> total;
         in property <int> current;
         in property <string> note;
+        // The folder they are in, if that is not plain.
+        in property <string> place;
         in property <bool> busy;
         // An input method is at work, so nothing may take the focus from it.
         in property <bool> locked;
@@ -221,6 +237,17 @@ slint::slint! {
         HorizontalLayout {
             y: 2px; height: 34px; padding-left: 12px; padding-right: 8px; padding-top: 2px; padding-bottom: 2px; spacing: 6px;
             Text { text: "搜尋結果"; font-weight: 600; vertical-alignment: center; }
+            // The end of a long path tells more than its beginning.
+            if root.place != "": Rectangle {
+                width: min(path.preferred-width, max(120px, (root.width - 300px) / 2));
+                clip: true;
+                path := Text { x: parent.width - self.width; width: self.preferred-width; height: parent.height; text: root.place; vertical-alignment: center; }
+                if path.preferred-width > self.width: Rectangle {
+                    x: 0px; width: 16px; background: Palette.background;
+                    Text { x: 0px; text: "…"; vertical-alignment: center; }
+                }
+                Tooltip { Whole { text: root.place; most: root.width - 40px; } }
+            }
             Text { text: root.note; vertical-alignment: center; overflow: elide; min-width: 0px; horizontal-stretch: 1; }
             Chip { text: "匯出…"; name: "匯出搜尋結果"; enabled: root.total > 0; clicked => { root.export(); } }
             if root.busy: Chip { text: "停止"; name: "停止搜尋"; clicked => { root.stop(); } }
@@ -238,10 +265,13 @@ slint::slint! {
                     accept
                 }
             }
-            for hit[i] in root.hits: Rectangle {
+            for hit[i] in root.hits: row := Rectangle {
                 y: i * root.line-size; height: root.line-size;
                 // A file or a remark has no number and begins further to the left.
                 property <length> left: hit.kind == 0 ? 96px : hit.kind == 1 ? 32px : 96px;
+                property <[Run]> parts: root.runs(hit.content);
+                property <Run> last: self.parts[self.parts.length - 1];
+                property <length> end: self.left + root.cell * (self.last.column + self.last.content.character-count * (self.last.wide ? 2 : 1));
                 background: root.start + i == root.current ? #1a9c8f40 : over.has-hover || hit.kind == 1 ? Palette.alternate-background : transparent;
                 accessible-role: list-item;
                 accessible-label: hit.kind == 0 ? "第 " + hit.line + " 行 " + hit.content : hit.content;
@@ -257,7 +287,7 @@ slint::slint! {
                     horizontal-alignment: right; vertical-alignment: center;
                     color: Palette.foreground; opacity: hit.kind == 1 ? 1 : 0.7; text: hit.line;
                 }
-                for run in root.runs(hit.content): Text {
+                for run in row.parts: Text {
                     x: parent.left + root.cell * run.column;
                     font-family: run.control ? root.control-font : run.wide ? root.cjk : root.mono;
                     font-size: run.control ? root.control : run.wide ? 2 * root.cell : 16px;
@@ -265,6 +295,8 @@ slint::slint! {
                     horizontal-alignment: TextHorizontalAlignment.left; vertical-alignment: center; color: Palette.foreground; text: run.content;
                 }
                 over := TouchArea { clicked => { root.focus(); root.use(root.start + i); } }
+                // The name of the file is at the end of its path.
+                if hit.kind != 0 && row.end > root.width - 17px: Tooltip { Whole { text: hit.content; most: root.width - 40px; } }
             }
         }
         Rail {
@@ -412,6 +444,8 @@ slint::slint! {
         in-out property <bool> far-tracked: true;
         in-out property <string> far-most <=> most.text;
         in property <string> far-note;
+        // Where the results are from. The reader may have picked another folder since.
+        in property <string> far-place;
         in property <bool> far-wrong;
         in property <bool> far-busy;
         in property <[Hit]> far-hits;
@@ -1023,6 +1057,7 @@ slint::slint! {
                             most := LineEdit { enabled: hunter.open && root.far-more; text: "100"; input-type: number; placeholder-text: "不限"; horizontal-stretch: 1; accepted => { hunter.search(); } }
                         }
                         Button { primary: true; text: root.far-busy ? "停止" : "搜尋"; enabled: root.far-busy || far-text.text != ""; clicked => { if (root.far-busy) { root.stop-hunt(); } else { hunter.search(); } } }
+                        if root.far-note != "" && !root.far-wrong && root.far-place != root.far-folder: Text { text: "以下是 " + root.far-place + " 的結果"; wrap: char-wrap; }
                         if root.far-note != "" && !root.far-wrong: Text { text: root.far-note; wrap: word-wrap; }
                         if !root.far && root.far-total > 0: Button { text: "顯示搜尋結果"; clicked => { root.far = true; } }
                         Text { text: "只搜尋磁碟上的檔案，不含尚未儲存的修改。二進位檔會略過。"; wrap: word-wrap; opacity: 0.8; }
@@ -1223,7 +1258,7 @@ slint::slint! {
                 size: root.list-size;
                 hits: root.far-hits; start: root.far-start; total: root.far-total; current: root.far-current;
                 first: root.far-first; shown: root.list-rows;
-                note: root.far-wrong ? "" : root.far-note;
+                note: root.far-wrong ? "" : root.far-note; place: root.far-place;
                 busy: root.far-busy; locked: root.composing;
                 mono: root.mono; cjk: root.cjk; control-font: control-measure.font-family;
                 line-size: root.line-height-px; cell: root.cell; control: root.control-size; mark: root.surface.found;
