@@ -248,9 +248,9 @@ slint::slint! {
         HorizontalLayout {
             y: 2px; height: 34px; padding-left: 12px; padding-right: 8px; padding-top: 2px; padding-bottom: 2px; spacing: 6px;
             Text { text: "搜尋結果"; font-weight: 600; vertical-alignment: center; }
-            // The end of a long path tells more than its beginning.
+            // The end of a long path tells more than its beginning, and the note more than both.
             if root.place != "": source := Rectangle {
-                width: min(path.preferred-width, max(120px, (root.width - 300px) / 2));
+                width: min(path.preferred-width, max(120px, root.width - 300px - told.preferred-width));
                 clip: true;
                 path := Text { x: parent.width - self.width; width: self.preferred-width; height: parent.height; text: root.place; vertical-alignment: center; }
                 if path.preferred-width > self.width: Rectangle {
@@ -260,7 +260,7 @@ slint::slint! {
                 near := TouchArea { }
                 Tooltip { Whole { text: root.place; pointer-x: source.x + near.mouse-x; pointer-y: source.y + near.mouse-y; wide: root.width; high: root.height; } }
             }
-            Text { text: root.note; vertical-alignment: center; overflow: elide; min-width: 0px; horizontal-stretch: 1; }
+            told := Text { text: root.note; vertical-alignment: center; overflow: elide; min-width: 0px; horizontal-stretch: 1; }
             Chip { text: "匯出…"; name: "匯出搜尋結果"; enabled: root.total > 0; clicked => { root.export(); } }
             if root.busy: Chip { text: "停止"; name: "停止搜尋"; clicked => { root.stop(); } }
             Chip { text: "×"; name: "關閉搜尋結果"; clicked => { root.close(); } }
