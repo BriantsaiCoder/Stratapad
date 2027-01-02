@@ -500,7 +500,7 @@ fn a_stopped_export_opens_no_more_files() {
     assert_eq!(fs::read_dir(desk.dir.path()).unwrap().count(), 1);
 }
 
-/// No log is kept here, as with a level that leaves this message out.
+/// As with a level that leaves the message out.
 #[test]
 fn the_end_waits_for_an_export_whatever_is_logged() {
     let (wake, _wakes) = mpsc::sync_channel(1);
@@ -523,7 +523,8 @@ fn the_end_waits_for_an_export_whatever_is_logged() {
         path: "out.txt".into(),
         note: String::new(),
     });
-    desk.end();
+    let quiet = tracing::subscriber::NoSubscriber::default();
+    tracing::subscriber::with_default(quiet, || desk.end());
     assert!(gone.load(Ordering::Relaxed));
 }
 
