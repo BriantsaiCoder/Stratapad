@@ -156,7 +156,7 @@ pub fn files(folder: &Path, text: &str, names: &str, mut out: impl io::Write) ->
     let query = Query::new(text, Options::default()).map_err(|e| bad(e.to_string()))?;
     let scope = Scope {
         folder: folder.into(),
-        names: Names::new(folder, names).map_err(bad)?,
+        names: Names::new(folder, names, |_| None).map_err(bad)?,
         deep: true,
         tracked: true,
         most: Some(100 * 1024 * 1024),

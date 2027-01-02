@@ -95,6 +95,8 @@ impl Page {
 
 /// Where to write the list, and when the reader agreed to replace a file there.
 pub struct Export {
+    /// The search that was shown when the reader asked.
+    pub nth: u64,
     pub path: PathBuf,
     pub asked: Instant,
     /// The files in the tabs. Another path can lead to one of them.
@@ -456,7 +458,7 @@ impl Desk {
         }
         self.finish_hunt(&mut page);
         let written = self.finish_writing();
-        let refused = export.and_then(|export| self.export(export));
+        let refused = export.and_then(|export| self.export(export, page.nth));
         for told in written.into_iter().chain(refused) {
             if !show(Err(told)) {
                 return false;
@@ -530,7 +532,7 @@ impl Desk {
                 return;
             }
         };
-        let names = match Names::new(&real, &place.names) {
+        let names = match Names::new(&real, &place.names, platform::compose) {
             Ok(names) => names,
             Err(part) => {
                 self.wrong = format!("檔名篩選「{part}」寫錯了。例如 *.cs;*.log。");
@@ -758,13 +760,17 @@ impl Desk {
     }
 
     /// Write the list to a file. Return what to tell if that is not possible.
-    fn export(&mut self, export: Export) -> Option<String> {
+    fn export(&mut self, export: Export, nth: u64) -> Option<String> {
         if self.writing.is_some() {
             return Some("匯出還在進行。請等它完成或先停止。".into());
         }
         let hunt = self.hunt.as_ref();
         if self.waiting.is_some() || hunt.is_some_and(|hunt| hunt.thread.is_some()) {
             return Some("搜尋還沒完成。請等它完成或先停止，再匯出結果。".into());
+        }
+        if export.nth != nth {
+            let text = "沒有匯出。選擇檔名時清單已換成另一次搜尋的結果，請核對後再匯出一次。";
+            return Some(text.into());
         }
         let files: Vec<_> = hunt.map_or_else(Vec::new, |hunt| {
             let results = lock(&hunt.results);

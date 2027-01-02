@@ -19,10 +19,15 @@ fn folder(files: &[(&str, &[u8])], check: impl FnOnce(&Path)) {
     fs::remove_dir_all(folder).unwrap();
 }
 
+/// Enough of it for these tests.
+fn compose(text: &str) -> Option<String> {
+    Some(text.replace("e\u{301}", "é"))
+}
+
 fn scope(folder: &Path, names: &str) -> Scope {
     Scope {
         folder: folder.into(),
-        names: Names::new(folder, names).unwrap(),
+        names: Names::new(folder, names, compose).unwrap(),
         deep: true,
         tracked: true,
         most: None,
@@ -85,7 +90,7 @@ fn names_choose_the_files() {
         assert_eq!(names("./sub/**/*.cs"), ["sub/deep/f.cs", "sub/e.cs"]);
         assert_eq!(names("#d"), ["#d"]);
         assert!(names("nothing").is_empty());
-        let wrong = Names::new(folder, "*.cs; [b-a]").err();
+        let wrong = Names::new(folder, "*.cs; [b-a]", compose).err();
         assert_eq!(wrong.as_deref(), Some("[b-a]"));
         let mut scope = scope(folder, "");
         scope.deep = false;
@@ -93,6 +98,20 @@ fn names_choose_the_files() {
             super::tests::names(&scope),
             ["#d", "A.CS", "b.log", "c.txt"]
         );
+    });
+}
+
+#[test]
+fn names_that_read_the_same_are_the_same() {
+    let apart = ["cafe\u{301}.txt", "re\u{301}/a.txt", "b.txt"];
+    folder(&apart.map(|name| (name, b"hit".as_slice())), |folder| {
+        let names = |text| names(&scope(folder, text));
+        for text in ["café.txt", "cafe\u{301}.*"] {
+            // The path stays as it is.
+            assert_eq!(names(text), ["cafe\u{301}.txt"]);
+        }
+        assert_eq!(names("ré/"), ["re\u{301}/a.txt"]);
+        assert_eq!(names("!café.*;!ré"), ["b.txt"]);
     });
 }
 
@@ -274,6 +293,24 @@ fn files_that_are_no_text_or_too_large_only_count() {
             (2, 2)
         );
     });
+}
+
+#[test]
+fn a_zero_within_a_match_that_goes_on_in_the_next_part_is_seen() {
+    // The first part of a long line ends 64 KiB before what is read of it.
+    let end = (1 << 20) - (64 << 10);
+    let mut data = vec![b'a'; 3 << 20];
+    data[end - 3] = b'x';
+    data[end + 3] = b'y';
+    for zero in [end - 1, end + 1] {
+        data[zero] = 0;
+        folder(&[("a", &data)], |folder| {
+            let found = run(&query("x.....y", REGEX), &scope(folder, ""), &NEVER);
+            assert!(found.files.is_empty());
+            assert_eq!(found.tally.binary.into_inner(), 1);
+        });
+        data[zero] = b'a';
+    }
 }
 
 #[test]

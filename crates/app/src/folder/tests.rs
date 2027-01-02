@@ -1,11 +1,13 @@
 use super::*;
-use std::{fs, sync::mpsc::Receiver};
+use std::{cell::Cell, fs, sync::mpsc::Receiver};
 use stratapad_search::KEPT;
 
 struct Desk {
     folder: Folder,
     news: Receiver<Result<Page, String>>,
     dir: tempfile::TempDir,
+    /// The search that was shown last.
+    nth: Cell<u64>,
 }
 
 const LIST: List = List {
@@ -30,6 +32,7 @@ impl Desk {
             folder: Folder::new(move |news| tx.send(news).is_ok()),
             news,
             dir: tempfile::tempdir().unwrap(),
+            nth: Cell::default(),
         };
         for (name, text) in files {
             desk.write(name, text);
@@ -64,6 +67,7 @@ impl Desk {
                 && self.folder.takes(&page)
                 && done(&page)
             {
+                self.nth.set(page.nth);
                 return page;
             }
         }
@@ -89,6 +93,7 @@ impl Desk {
         // A disk may only know the time of the last tick.
         std::thread::sleep(Duration::from_millis(50));
         self.folder.export(Export {
+            nth: self.nth.get(),
             path: self.dir.path().join(name),
             asked: Instant::now(),
             open: open.to_vec(),
@@ -273,6 +278,25 @@ fn a_line_that_starts_elsewhere_or_matches_otherwise_is_another_one() {
 }
 
 #[test]
+fn an_export_is_of_the_search_that_was_shown() {
+    let desk = Desk::new(&[("a.txt", "hit\nother\n")]);
+    desk.search("hit");
+    let shown = desk.nth.get();
+    desk.search("other");
+    let path = desk.dir.path().join("out.txt");
+    fs::write(&path, "older list").unwrap();
+    let now = desk.nth.replace(shown);
+    let told = desk.export("out.txt", &[]);
+    assert!(
+        told.starts_with("沒有匯出。") && told.contains("另一次搜尋"),
+        "{told}"
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), "older list");
+    desk.nth.set(now);
+    assert!(desk.export("out.txt", &[]).starts_with("已匯出"));
+}
+
+#[test]
 fn an_export_of_nothing_replaces_no_file() {
     let desk = Desk::new(&[("a.txt", "hit")]);
     desk.search("hit");
@@ -319,6 +343,7 @@ fn an_export_that_breaks_off_inside_a_line_replaces_no_file() {
             long.set_len(100).unwrap();
         });
         desk.folder.export(Export {
+            nth: desk.nth.get(),
             path: path.clone(),
             asked: Instant::now(),
             open: Vec::new(),
@@ -442,7 +467,7 @@ fn what_cannot_be_read_is_at_the_end_and_rows_move_with_their_files() {
     let desk = Desk::new(&[("a.txt", "hit"), ("b.txt", "hit\nhit")]);
     let scope = Scope {
         folder: desk.path(""),
-        names: Names::new(&desk.path(""), "").unwrap(),
+        names: Names::new(&desk.path(""), "", |_| None).unwrap(),
         deep: true,
         tracked: false,
         most: None,

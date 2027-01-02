@@ -14,7 +14,7 @@ use stratapad_core::{Chunk, Replacement, Snapshot, Spot};
 
 mod files;
 mod matches;
-pub use files::{Failure, Found, InFile, Names, Scope, Tally};
+pub use files::{Compose, Failure, Found, InFile, Names, Scope, Tally};
 pub use matches::Matches;
 
 /// This many matches are kept. Further ones only count.

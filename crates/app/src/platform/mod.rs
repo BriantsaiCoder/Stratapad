@@ -392,6 +392,78 @@ fn local_times_differ_from_utc_by_the_zone_only() {
     assert!((-12..=14).contains(&((day - 29) * 24 + hour - 12)));
 }
 
+/// Put letters and their marks together (NFC). A name can have them apart and
+/// still read the same.
+#[cfg(windows)]
+#[allow(unsafe_code, reason = "Text in and out of a system function")]
+pub fn compose(text: &str) -> Option<String> {
+    use windows::Win32::Globalization::{NormalizationC, NormalizeString};
+    let text: Vec<u16> = text.encode_utf16().collect();
+    // It never gets three times as long.
+    let mut whole = vec![0; text.len() * 3];
+    // SAFETY: Both are slices that are live during the call.
+    let len = unsafe { NormalizeString(NormalizationC, &text, Some(&mut whole)) };
+    let whole = whole.get(..usize::try_from(len).ok()?)?;
+    String::from_utf16(whole)
+        .ok()
+        .filter(|text| !text.is_empty())
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code, reason = "Text in and out of Core Foundation")]
+pub fn compose(text: &str) -> Option<String> {
+    use std::ffi::c_void;
+    const UTF_8: u32 = 0x0800_0100;
+    const COMPOSED: isize = 2;
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFStringCreateMutable(alloc: *const c_void, most: isize) -> *mut c_void;
+        fn CFStringAppendCharacters(text: *mut c_void, from: *const u16, len: isize);
+        fn CFStringNormalize(text: *mut c_void, form: isize);
+        fn CFStringGetLength(text: *const c_void) -> isize;
+        fn CFStringGetCString(text: *const c_void, to: *mut u8, len: isize, encoding: u32) -> u8;
+        fn CFRelease(text: *const c_void);
+    }
+    let text: Vec<u16> = text.encode_utf16().collect();
+    // SAFETY: The string is made and released here, and both buffers are live
+    // during the calls that get them along with their lengths.
+    unsafe {
+        let whole = CFStringCreateMutable(std::ptr::null(), 0);
+        if whole.is_null() {
+            return None;
+        }
+        CFStringAppendCharacters(whole, text.as_ptr(), text.len().cast_signed());
+        CFStringNormalize(whole, COMPOSED);
+        // No UTF-16 unit takes more than three bytes, and a NUL ends it.
+        let most = CFStringGetLength(whole) * 3 + 1;
+        let mut bytes = vec![0; most.cast_unsigned()];
+        let done = CFStringGetCString(whole, bytes.as_mut_ptr(), most, UTF_8) != 0;
+        CFRelease(whole);
+        let end = bytes.iter().position(|byte| *byte == 0)?;
+        bytes.truncate(end);
+        done.then(|| String::from_utf8(bytes).ok()).flatten()
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn compose(_: &str) -> Option<String> {
+    None
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn letters_and_marks_come_together() {
+    for (apart, whole) in [
+        ("cafe\u{301}.txt", "café.txt"),
+        ("\u{1112}\u{1161}\u{11ab}", "한"),
+        // Composition leaves these three apart, so the text gets longer.
+        ("\u{1d160}", "\u{1d158}\u{1d165}\u{1d16e}"),
+        ("報告\u{1f600}", "報告\u{1f600}"),
+    ] {
+        assert_eq!(compose(apart).as_deref(), Some(whole));
+    }
+}
+
 pub fn is_mac() -> bool {
     cfg!(target_os = "macos")
 }

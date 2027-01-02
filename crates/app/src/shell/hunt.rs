@@ -226,12 +226,20 @@ impl Shell {
 
     pub fn export_far(&self) {
         let Some(ui) = self.ui() else { return };
-        let name = export_name(&self.state.borrow().hunt.page.folder);
+        let (name, nth) = {
+            let page = &self.state.borrow().hunt.page;
+            (export_name(&page.folder), page.nth)
+        };
         let asked = Instant::now();
         if let Some((path, open)) = self.pick_list(&ui, &name) {
             let hunt = &self.state.borrow().hunt;
             if let Some(folder) = &hunt.folder {
-                folder.export(Export { path, asked, open });
+                folder.export(Export {
+                    nth,
+                    path,
+                    asked,
+                    open,
+                });
             }
         }
     }

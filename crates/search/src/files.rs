@@ -5,6 +5,7 @@ use ignore::{
     overrides::{Override, OverrideBuilder},
 };
 use std::{
+    borrow::Cow,
     path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicUsize},
     time::SystemTime,
@@ -26,14 +27,18 @@ pub struct Scope {
     pub most: Option<u64>,
 }
 
+/// How the system puts letters and their marks together (NFC), or `None` if it
+/// cannot. A name can have them apart and still read the same.
+pub type Compose = fn(&str) -> Option<String>;
+
 /// The names that somebody asked for, or any if there are none.
-pub struct Names(Override);
+pub struct Names(Override, Compose);
 
 impl Names {
     /// Patterns like `*.cs;*.log`. One that starts with `!` leaves files out, and
     /// one with a slash is about the path below the folder. The error holds the
     /// one that is wrong.
-    pub fn new(folder: &Path, text: &str) -> Result<Self, String> {
+    pub fn new(folder: &Path, text: &str, compose: Compose) -> Result<Self, String> {
         let mut all = OverrideBuilder::new(folder);
         all.case_insensitive(true).map_err(|e| e.to_string())?;
         // A comma can also be within braces.
@@ -57,15 +62,28 @@ impl Names {
             if glob.starts_with('#') {
                 glob.insert(0, '\\');
             }
+            let glob = composed(&glob, compose);
             all.add(&glob).map_err(|_| part.trim().to_owned())?;
         }
-        all.build().map(Self).map_err(|_| text.to_owned())
+        let all = all.build().map_err(|_| text.to_owned())?;
+        Ok(Self(all, compose))
     }
 
     fn leaves_out(&self, entry: &DirEntry) -> bool {
         let folder = entry.file_type().is_some_and(|kind| kind.is_dir());
-        self.0.matched(entry.path(), folder).is_ignore()
+        let path = entry.path();
+        let below = path.strip_prefix(self.0.path()).unwrap_or(path);
+        let found = match below.to_str() {
+            Some(name) => self.0.matched(composed(name, self.1).as_ref(), folder),
+            None => self.0.matched(below, folder),
+        };
+        found.is_ignore()
     }
+}
+
+fn composed(text: &str, compose: Compose) -> Cow<'_, str> {
+    let whole = (!text.is_ascii()).then(|| compose(text)).flatten();
+    whole.map_or(text.into(), Cow::Owned)
 }
 
 /// The line of each row of matches, and where it starts.
@@ -400,6 +418,11 @@ impl Query {
                 last = place.0;
                 true
             });
+            // The next part starts behind a match that goes on after this one.
+            if chunk.text[end..done.max(end)].contains(&0) {
+                binary = true;
+                return ControlFlow::Break(());
+            }
             matches.rough |= self.open && chunk.cut;
             if chunk.range.end <= chunk.text.len() {
                 go(end);
