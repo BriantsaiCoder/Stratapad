@@ -1349,6 +1349,46 @@ fn a_match_from_the_folder_is_replaced_only_if_the_document_has_it_too() {
 }
 
 #[test]
+fn a_match_far_to_the_right_comes_into_view_once_the_index_is_there() {
+    // A file of that size is shown before its index is there.
+    let lines = "line\n".repeat(1 << 20);
+    let text = format!("{}{}hit\n{lines}", "line\n".repeat(9), "-".repeat(200));
+    let at = text.find("hit").unwrap() as u64;
+    // The reader waits, or goes on before the match can be selected.
+    for moves in [false, true] {
+        let mut desk = Desk::new(&text);
+        let hit = goal(&desk.doc, 10, at..at + 3);
+        desk.doc.run(vec![Command::Show(hit)], false).unwrap();
+        let (mut view, mut spot) = (VIEW, Spot::Line(1));
+        let mut frame = |desk: &mut Desk, top: Option<u64>| {
+            spot = top.map_or(spot, Spot::Line);
+            let cancel = AtomicBool::new(false);
+            let doc = &mut desk.doc;
+            let frame = doc.frame(view, spot, false, false, false, &cancel);
+            let frame = frame.unwrap();
+            (view.left, spot) = (frame.left, frame.spot);
+            (frame.spot, frame.left, frame.ready)
+        };
+        assert_eq!(frame(&mut desk, None), (Spot::Line(8), 0, false));
+        assert_eq!(frame(&mut desk, None), (Spot::Line(8), 0, false));
+        if moves {
+            frame(&mut desk, Some(9));
+        }
+        let start = Instant::now();
+        while desk.doc.index.is_none() {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            desk.doc.advance().unwrap();
+        }
+        assert_eq!(desk.doc.caret.range(), at..at + 3);
+        let (top, left) = if moves { (9, 0) } else { (8, 163) };
+        assert_eq!(frame(&mut desk, None), (Spot::Line(top), left, true));
+        assert_eq!(desk.doc.take_reached(), !moves);
+        // It stays wherever the reader goes from there.
+        assert_eq!(frame(&mut desk, Some(1)).0, Spot::Line(1));
+    }
+}
+
+#[test]
 fn a_search_without_news_shows_no_other_page() {
     let mut desk = Desk::new("01".repeat(10_000));
     desk.settle();

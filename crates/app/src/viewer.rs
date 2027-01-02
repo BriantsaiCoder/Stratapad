@@ -197,6 +197,8 @@ pub struct Document {
     leap: Option<u64>,
     /// A match to select once the index is there.
     goal: Option<Goal>,
+    /// Where the page with its line is, as long as the reader leaves it there.
+    rest: Option<(Spot, usize)>,
     /// The places in the text on disk, while there are unsaved edits.
     places: Places,
     /// Edits so far, to notice that the text of a bookmark may have changed.
@@ -363,6 +365,7 @@ impl Document {
             marks: BTreeSet::new(),
             leap: None,
             goal: None,
+            rest: None,
             places: ((1, 0), BTreeSet::new()),
             edits: 0,
             version: false,
@@ -1121,7 +1124,7 @@ impl Document {
                     buffer.marks.split_off(&(buffer.lines() + 1));
                     self.index = Some(buffer);
                     if let Some(goal) = self.goal.take() {
-                        // The reader may have gone on, so the page stays.
+                        // The reader may have gone on, see `rest`.
                         self.take_goal(&goal);
                     }
                 }
@@ -1251,8 +1254,14 @@ impl Document {
             self.job = None;
             self.waiting = false;
         }
+        let mut rests = self.rest.take() == Some((spot, view.left));
         if let Some(line) = self.leap.take().filter(|_| !follow) {
             spot = Spot::Line(line.saturating_sub(view.rows as u64 / 2).max(1));
+            rests = self.goal.is_some();
+        }
+        if rests && self.goal.is_none() && self.index.is_some() {
+            // The match was selected in the meantime, maybe far to the right.
+            (self.moved, self.finder.reached) = (true, true);
         }
         self.moved &= reveal || self.finder.reached;
         if self.moved
@@ -1265,6 +1274,7 @@ impl Document {
             spot = Spot::Line(view.top);
         }
         let (page, lines) = self.locate(&mut view, &mut spot, follow, paused, cancel)?;
+        self.rest = (rests && self.goal.is_some()).then_some((spot, view.left));
         let src = &self.source;
         // From here on the reader is told when the file changes.
         src.allow_growth(follow);

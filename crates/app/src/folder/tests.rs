@@ -237,6 +237,22 @@ fn a_changed_line_shows_only_what_still_matches() {
 }
 
 #[test]
+fn an_export_tells_if_a_changed_file_holds_more_than_it_writes() {
+    let desk = Desk::new(&[("a.txt", "h\n")]);
+    desk.search("h");
+    let row = format!("{}\n", "h".repeat(1000));
+    desk.write("a.txt", &row.repeat(1000));
+    let told = desk.export("out.txt", &[]);
+    assert!(told.contains("已變更") && !told.contains("只含"), "{told}");
+    desk.write("a.txt", &row.repeat(1001));
+    let told = desk.export("more.txt", &[]);
+    assert!(
+        told.contains("1 個變更過的檔案只含前 1,000,000 筆"),
+        "{told}"
+    );
+}
+
+#[test]
 fn text_is_shown_and_exported_in_an_encoding_that_shows_late() {
     let desk = Desk::new(&[("a.log", "")]);
     let plain = b"INFO ok\n".repeat(20_000);

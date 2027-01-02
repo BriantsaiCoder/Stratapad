@@ -19,7 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 use stratapad_core::{Encoding, FileSource, SaveError, Saved, Snapshot, write_file};
-use stratapad_search::{Failure, Found, InFile, Names, Query, Scope, Tally};
+use stratapad_search::{Failure, Found, InFile, KEPT, Names, Query, Scope, Tally};
 use stratapad_session::Near;
 
 /// How often to look after what runs in the background.
@@ -918,6 +918,7 @@ fn write(
     let expected = agreed(&export.path, export.asked, &export.open)?;
     let ending = platform::newline();
     let (mut count, mut changed, mut unread) = (0_u64, 0_u64, 0_u64);
+    let (mut cut, mut rough) = (0_u64, false);
     let saved = write_file(&export.path, &expected, cancel, |out| {
         for file in files {
             // What goes wrong with the new file ends it. A file that cannot be
@@ -934,7 +935,11 @@ fn write(
                 };
                 let (matches, encoding): (_, &Encoding) = match &again {
                     None => (&file.matches, file.encoding),
-                    Some(Some((now, encoding))) => (now, encoding),
+                    Some(Some((now, encoding))) => {
+                        cut += u64::from(!now.complete());
+                        rough |= now.rough();
+                        (now, encoding)
+                    }
                     Some(None) => return Ok(()),
                 };
                 let starts = matches.starts().iter().copied();
@@ -977,6 +982,13 @@ fn write(
     if changed > 0 {
         let changed = grouped(changed);
         note = format!("{changed} 個檔案在搜尋後已變更，匯出的是它們現在的內容。");
+    }
+    if cut > 0 {
+        let (cut, kept) = (grouped(cut), grouped(KEPT as u64));
+        note.push_str(&format!("{cut} 個變更過的檔案只含前 {kept} 筆。"));
+    }
+    if rough {
+        note.push_str(&format!("變更過的檔案{ROUGH}"));
     }
     if unread > 0 {
         note.push_str(&format!("{} 個檔案無法完整讀取。", grouped(unread)));

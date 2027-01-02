@@ -510,7 +510,7 @@ const DISCARD: usize = 1;
 fn windows() {
     let (tx, events) = mpsc::channel();
     slint::platform::set_platform(Box::new(Screen(tx))).unwrap();
-    let scenes: [(&str, Scene); 49] = [
+    let scenes: [(&str, Scene); 50] = [
         ("messages stay", messages_stay_until_the_reader_goes_on),
         ("undo", undoing_everything_is_no_unsaved_change),
         ("quit", quitting_asks_about_what_was_typed_meanwhile),
@@ -550,6 +550,7 @@ fn windows() {
         ("stop-replace", a_replacement_stops_with_the_bar),
         ("results", the_list_of_matches_leads_to_their_lines),
         ("folder", matches_in_a_folder_open_their_files),
+        ("right", a_match_far_to_the_right_of_a_large_file_is_shown),
         (
             "folder: keys",
             the_list_of_a_folder_opens_files_only_on_demand,
@@ -1416,6 +1417,23 @@ fn matches_in_a_folder_open_their_files(desk: &Desk) {
     desk.ui.set_far(true);
     desk.rest();
     assert!(!desk.ui.get_listed() && !desk.ui.get_listing());
+}
+
+fn a_match_far_to_the_right_of_a_large_file_is_shown(desk: &Desk) {
+    // Its index is not there yet when the first page is.
+    let lines = "no\n".repeat(2 << 20);
+    let text = format!("{lines}{}there\n{lines}", "-".repeat(1000));
+    fs::write(desk.dir.join("large.txt"), text).unwrap();
+    desk.open("a.txt");
+    hunt(desk, "there");
+    assert!(far_row(desk, 0).starts_with("▾ large.txt"));
+    desk.ui.invoke_use_far(1);
+    desk.until(|desk| desk.ui.get_label() == "large.txt");
+    desk.until(|desk| desk.ui.get_position().contains("已選 5 欄"));
+    desk.rest();
+    let decor = desk.ui.get_decor();
+    let shown = decor.iter().filter(|row| row.select.from < row.select.to);
+    assert_eq!(shown.count(), 1, "{}", desk.ui.get_position());
 }
 
 fn the_list_of_a_folder_opens_files_only_on_demand(desk: &Desk) {
