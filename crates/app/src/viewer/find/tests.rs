@@ -1330,7 +1330,46 @@ fn goal(doc: &Document, line: u64, at: Range<u64>) -> Goal {
             modified: doc.stamp.modified,
         },
         encoding: doc.encoding(),
+        find: find("hit", Options::default()).unwrap(),
     }
+}
+
+#[test]
+fn a_match_in_a_file_that_was_converted_is_not_looked_for_at_its_place() {
+    let chinese = b"\xa4\xa4\xa4\xe5\xb4\xfa\xb8\xd5\xa4\xba\xaee\xa1A\xb3o\xacO\xa4\x40\xad\xd3\xc0\xc9\xae\xd7\xa1C";
+    let mut desk = Desk::new([chinese, &b"hit, and more\n"[..]].concat());
+    assert_eq!(desk.settle().encoding, "Big5");
+    desk.run(Command::Insert("😀".into()));
+    desk.run(Command::Save(crate::editor::Save {
+        utf8: true,
+        ..Default::default()
+    }));
+    while desk.doc.saving() {
+        desk.settle();
+    }
+    assert!(!desk.doc.unsaved() && desk.doc.encoding() == "UTF-8");
+    let now = fs::read_to_string(desk.dir.path().join("a.txt")).unwrap();
+    let at = now.find("hit").unwrap() as u64;
+    let hit = goal(&desk.doc, 1, at..at + 3);
+    let told = "文件編輯過，已移到原本的行號。重新載入後可移到符合的文字。";
+    assert_eq!(desk.doc.other_than(&hit), told);
+    desk.run(Command::Show(hit));
+    assert!(desk.doc.caret.range().is_empty());
+}
+
+#[test]
+fn a_match_of_the_folder_stays_while_the_document_looks_for_something_else() {
+    let mut desk = Desk::new("no\nhit\nmore\n");
+    desk.look("more", Options::default());
+    let mut hit = goal(&desk.doc, 2, 3..6);
+    // The log went on after the search in the folder.
+    hit.near.bytes -= 5;
+    desk.run(Command::Show(hit));
+    assert_eq!(desk.doc.caret.range(), 3..6);
+    let mut gone = goal(&desk.doc, 3, 7..10);
+    gone.near.bytes -= 5;
+    desk.run(Command::Show(gone));
+    assert_eq!(desk.doc.caret.range(), 7..7);
 }
 
 #[test]

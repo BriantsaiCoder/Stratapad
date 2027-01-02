@@ -362,6 +362,7 @@ struct Next {
 }
 
 struct Hunt {
+    find: Arc<Find>,
     cancel: Arc<AtomicBool>,
     thread: Option<JoinHandle<io::Result<()>>>,
     tally: Arc<Tally>,
@@ -377,8 +378,11 @@ impl Drop for Hunt {
     }
 }
 
+/// The number of lines, the new file, and what to tell about it.
+type Written = (u64, Saved, String);
+
 struct Writing {
-    thread: JoinHandle<Result<(u64, Saved, String), SaveError>>,
+    thread: JoinHandle<Result<Option<Written>, SaveError>>,
     cancel: Arc<AtomicBool>,
     path: PathBuf,
     note: String,
@@ -564,7 +568,7 @@ impl Desk {
         if page.nth == self.page.nth {
             page.begin(&next);
         }
-        let Next { query, scope, .. } = next;
+        let Next { find, query, scope } = next;
         let (cancel, tally) = (Arc::<AtomicBool>::default(), Arc::<Tally>::default());
         let results = Arc::<Mutex<Results>>::default();
         let folder = scope.folder.clone();
@@ -584,6 +588,7 @@ impl Desk {
             }
         });
         self.hunt = Some(Hunt {
+            find,
             cancel,
             thread: Some(thread),
             tally,
@@ -723,7 +728,7 @@ impl Desk {
                     let count = 1 + seen[at..].iter().take_while(of_file).count();
                     at += count - 1;
                     let lines = *first..*first + count;
-                    match read(file, lines, key.3, &hunt.query, cancel) {
+                    match read(file, lines, key.3, (&hunt.find, &hunt.query), cancel) {
                         Ok(read) => rows.extend(read),
                         Err(_) if cancel.load(Ordering::Relaxed) => return false,
                         Err(e) => {
@@ -818,10 +823,14 @@ impl Writing {
     fn end(self) -> String {
         let cancelled = self.cancel.load(Ordering::Relaxed);
         let mut note = self.note;
-        let result = ended(self.thread).map(|(lines, saved, more)| {
-            note.push_str(&more);
-            (lines, saved)
-        });
+        let result = match ended(self.thread) {
+            Ok(Some((lines, saved, more))) => {
+                note.push_str(&more);
+                Ok((lines, saved))
+            }
+            Ok(None) => return NOTHING.into(),
+            Err(e) => Err(e),
+        };
         let mut all = String::new();
         exported(result, &self.path, &note, cancelled, |told| {
             all.push_str(told);
@@ -848,7 +857,7 @@ fn read(
     file: &InFile,
     rows: Range<usize>,
     near: u64,
-    query: &Query,
+    (find, query): (&Arc<Find>, &Query),
     cancel: &AtomicBool,
 ) -> io::Result<Vec<Row>> {
     let source = FileSource::open(&file.path)?;
@@ -867,7 +876,8 @@ fn read(
         .map(|(line, spots)| (line.1, spots[0].start))
         .collect();
     let mut failed = Ok(());
-    Snapshot::of_as(&source, file.encoding).visit(&places, cancel, |chunk, i| {
+    let text = Snapshot::of_as(&source, file.encoding);
+    text.visit(&places, cancel, |chunk, i| {
         let ((number, head), spots) = (lines[i], &spots[i]);
         let take = |before| Ok(chunk.excerpt(head, spots[0].start, before, AFTER as usize));
         let mut shown = line_from((number, head), spots, near, take);
@@ -878,9 +888,17 @@ fn read(
             let found = found
                 .iter()
                 .map(|m| part.offset(m.start)..part.offset(m.end));
-            let now: Vec<_> = found.skip_while(|m| m.start < spots[0].start).collect();
+            let mut now: Vec<_> = found.skip_while(|m| m.start < spots[0].start).collect();
             if now.first().is_none_or(|m| m.start != spots[0].start) {
-                return;
+                // It can take more of the line than what is shown.
+                match query.finds(&text, head, spots[0].clone(), cancel) {
+                    Ok(true) => now = vec![spots[0].clone()],
+                    Ok(false) => return,
+                    Err(e) => {
+                        failed = Err(e);
+                        return;
+                    }
+                }
             }
             shown = line_from((number, head), &now, near, take);
         }
@@ -892,6 +910,7 @@ fn read(
             }
         };
         let goal = Goal {
+            find: find.clone(),
             at: spots[0].clone(),
             near: Near {
                 line: number,
@@ -907,18 +926,23 @@ fn read(
     Ok(read)
 }
 
+/// What to tell if no file has a match any more, or none can be read.
+const NOTHING: &str = "沒有匯出。找到的檔案在搜尋後都已變更或無法讀取，沒有可以匯出的內容。";
+
 /// Write every line with a match behind its path and number. Return how many
-/// there are, and what to tell about files that are others now.
+/// there are, and what to tell about files that are others now. An empty list
+/// replaces no file.
 fn write(
     export: &Export,
     files: &[Arc<InFile>],
     query: &Query,
     cancel: &AtomicBool,
-) -> Result<(u64, Saved, String), SaveError> {
+) -> Result<Option<Written>, SaveError> {
     let expected = agreed(&export.path, export.asked, &export.open)?;
     let ending = platform::newline();
     let (mut count, mut changed, mut unread) = (0_u64, 0_u64, 0_u64);
     let (mut cut, mut rough) = (0_u64, false);
+    let mut empty = false;
     let saved = write_file(&export.path, &expected, cancel, |out| {
         for file in files {
             // What goes wrong with the new file ends it. A file that cannot be
@@ -973,11 +997,17 @@ fn write(
                 unread += 1;
             }
         }
-        if count > 0 {
-            out.write_all(ending.as_bytes())?;
+        if count == 0 {
+            empty = true;
+            return Err(io::Error::other("nothing is left to export").into());
         }
+        out.write_all(ending.as_bytes())?;
         Ok(())
-    })?;
+    });
+    let saved = match saved {
+        Err(SaveError::Io(_)) if empty => return Ok(None),
+        saved => saved?,
+    };
     let mut note = String::new();
     if changed > 0 {
         let changed = grouped(changed);
@@ -993,7 +1023,7 @@ fn write(
     if unread > 0 {
         note.push_str(&format!("{} 個檔案無法完整讀取。", grouped(unread)));
     }
-    Ok((count, saved, note))
+    Ok(Some((count, saved, note)))
 }
 
 /// The name of an exported list of this folder.

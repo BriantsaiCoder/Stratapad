@@ -237,6 +237,42 @@ fn a_changed_line_shows_only_what_still_matches() {
 }
 
 #[test]
+fn a_long_match_is_still_there_after_its_log_went_on() {
+    let row = format!("BEGIN{}END hit\n", "-".repeat(5000));
+    let desk = Desk::new(&[("a.log", &row)]);
+    let page = desk.search("^BEGIN.*END");
+    desk.write("a.log", &format!("{row}more\n"));
+    desk.folder.look(List { rows: 1, ..LIST }, None);
+    desk.until(|page| page.rows.len() == 1);
+    desk.folder.look(LIST, None);
+    let now = desk.until(|page| page.rows.len() == 2);
+    assert_eq!(now.rows, page.rows);
+    // Without its end it is another text.
+    desk.write("a.log", &row.replace("END", "and"));
+    desk.folder.look(List { rows: 1, ..LIST }, None);
+    desk.until(|page| page.rows.len() == 1);
+    desk.folder.look(LIST, None);
+    let now = desk.until(|page| page.rows.len() == 2);
+    assert_eq!(texts(&now)[1], "（這一行在搜尋後已變更）");
+}
+
+#[test]
+fn an_export_of_nothing_replaces_no_file() {
+    let desk = Desk::new(&[("a.txt", "hit")]);
+    desk.search("hit");
+    let path = desk.dir.path().join("out.txt");
+    fs::write(&path, "older list").unwrap();
+    desk.write("a.txt", "other");
+    let told = desk.export("out.txt", &[]);
+    assert!(told.contains("沒有可以匯出的內容"), "{told}");
+    fs::remove_file(desk.path("a.txt")).unwrap();
+    let told = desk.export("out.txt", &[]);
+    assert!(told.contains("沒有可以匯出的內容"), "{told}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "older list");
+    assert_eq!(fs::read_dir(desk.dir.path()).unwrap().count(), 2);
+}
+
+#[test]
 fn an_export_tells_if_a_changed_file_holds_more_than_it_writes() {
     let desk = Desk::new(&[("a.txt", "h\n")]);
     desk.search("h");

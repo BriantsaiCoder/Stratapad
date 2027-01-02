@@ -51,6 +51,8 @@ pub struct Goal {
     /// Its line, and the file at that time.
     pub near: Near,
     pub encoding: &'static str,
+    /// What was looked for. The document can look for something else.
+    pub find: Arc<Find>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -912,26 +914,32 @@ impl Document {
             "文件有未存的修改，已移到原本的行號。存檔後重新搜尋可更新結果。"
         } else if self.encoding() != goal.encoding {
             "文件目前的編碼和搜尋時不同，已移到原本的行號。"
-        } else if self.detached() && goal.encoding != "UTF-8" {
+        } else if self.apart(goal) {
             "文件編輯過，已移到原本的行號。重新載入後可移到符合的文字。"
         } else {
             "內容和搜尋時不同，已移到原本的行號。重新搜尋可更新結果。"
         }
     }
 
+    /// Whether the text was edited and takes other numbers of bytes than in the
+    /// file, where it is in UTF-8 only if it says so.
+    fn apart(&self, goal: &Goal) -> bool {
+        let read = self.index.as_ref().map(|b| b.index.encoding.name());
+        self.detached() && (goal.encoding != "UTF-8" || read != Some("UTF-8"))
+    }
+
     /// Whether the match is still in the text.
     fn has(&self, goal: &Goal) -> io::Result<bool> {
         let (near, stamp) = (&goal.near, &self.stamp);
-        // What was typed can take another number of bytes in the file.
-        let moved = self.detached() && goal.encoding != "UTF-8";
-        if moved || self.unsaved() || self.encoding() != goal.encoding {
+        if self.apart(goal) || self.unsaved() || self.encoding() != goal.encoding {
             return Ok(false);
         }
         if (near.bytes, near.modified) == (stamp.bytes, stamp.modified) {
             return Ok(true);
         }
         // A log only goes on at its end.
-        let (Some(buffer), Some(query)) = (&self.index, self.finder.query.clone()) else {
+        let query = Query::new(&goal.find.text, goal.find.options);
+        let (Some(buffer), Ok(query)) = (&self.index, query) else {
             return Ok(false);
         };
         let at = goal.at.clone();
