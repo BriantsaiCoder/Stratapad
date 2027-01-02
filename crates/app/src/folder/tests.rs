@@ -463,6 +463,71 @@ fn a_stopped_search_keeps_what_it_found() {
 }
 
 #[test]
+fn a_stopped_export_opens_no_more_files() {
+    let desk = Desk::new(&[("a.txt", "hit")]);
+    let scope = Scope {
+        folder: desk.path(""),
+        names: Names::new(&desk.path(""), "", |_| None).unwrap(),
+        deep: true,
+        tracked: false,
+        most: None,
+    };
+    let query = Query::new("hit", Default::default()).unwrap();
+    let (files, tally) = (Mutex::new(Vec::new()), Tally::default());
+    let each = |found| {
+        if let Found::File(file) = found {
+            lock(&files).push(Arc::new(file));
+        }
+    };
+    let cancel = AtomicBool::new(false);
+    query.files(&scope, &cancel, &tally, each).unwrap();
+    let files = files.into_inner().unwrap();
+    // Nothing in it is read, so nothing else would notice the stop.
+    desk.write("a.txt", "binary\0");
+    cancel.store(true, Ordering::Relaxed);
+    let export = Export {
+        nth: 0,
+        path: desk.dir.path().join("out.txt"),
+        asked: Instant::now(),
+        open: Vec::new(),
+    };
+    let end = write(&export, &files, &query, &cancel);
+    assert!(
+        matches!(&end, Err(SaveError::Io(e)) if e.kind() == io::ErrorKind::Interrupted),
+        "{:?}",
+        end.map(|end| end.map(|(count, ..)| count))
+    );
+    assert_eq!(fs::read_dir(desk.dir.path()).unwrap().count(), 1);
+}
+
+/// No log is kept here, as with a level that leaves this message out.
+#[test]
+fn the_end_waits_for_an_export_whatever_is_logged() {
+    let (wake, _wakes) = mpsc::sync_channel(1);
+    let (cancel, gone) = (Arc::<AtomicBool>::default(), Arc::<AtomicBool>::default());
+    let thread = std::thread::spawn({
+        let (cancel, gone) = (cancel.clone(), gone.clone());
+        move || {
+            while !cancel.load(Ordering::Relaxed) {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            gone.store(true, Ordering::Relaxed);
+            Err(io::Error::from(io::ErrorKind::Interrupted).into())
+        }
+    });
+    let mut desk = super::Desk::new(wake);
+    desk.writing = Some(Writing {
+        thread,
+        cancel,
+        path: "out.txt".into(),
+        note: String::new(),
+    });
+    desk.end();
+    assert!(gone.load(Ordering::Relaxed));
+}
+
+#[test]
 fn what_cannot_be_read_is_at_the_end_and_rows_move_with_their_files() {
     let desk = Desk::new(&[("a.txt", "hit"), ("b.txt", "hit\nhit")]);
     let scope = Scope {

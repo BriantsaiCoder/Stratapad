@@ -824,7 +824,8 @@ impl Desk {
         if let Some(writing) = self.writing.take() {
             writing.cancel.store(true, Ordering::Relaxed);
             // It has to remove the unfinished file before the program ends.
-            tracing::info!("{}", writing.end());
+            let told = writing.end();
+            tracing::info!("{told}");
         }
     }
 }
@@ -963,6 +964,10 @@ fn write(
     let mut why = None;
     let saved = write_file(&export.path, &expected, cancel, |out| {
         for file in files {
+            // An empty file is read without a look at this.
+            if cancel.load(Ordering::Relaxed) {
+                return Err(io::Error::from(io::ErrorKind::Interrupted).into());
+            }
             // What goes wrong with the new file ends it. A file that cannot be
             // read only leaves its lines out.
             let (mut broken, before) = (None, count);
