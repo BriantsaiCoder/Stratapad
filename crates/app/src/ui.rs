@@ -258,7 +258,7 @@ slint::slint! {
                     Text { x: 0px; text: "…"; vertical-alignment: center; }
                 }
                 near := TouchArea { }
-                Tooltip { Whole { text: root.place; pointer-x: source.x + near.mouse-x; pointer-y: source.y + near.mouse-y; wide: root.width; high: root.height; } }
+                if root.open: Tooltip { Whole { text: root.place; pointer-x: source.x + near.mouse-x; pointer-y: source.y + near.mouse-y; wide: root.width; high: root.height; } }
             }
             told := Text { text: root.note; vertical-alignment: center; overflow: elide; min-width: 0px; horizontal-stretch: 1; }
             Chip { text: "匯出…"; name: "匯出搜尋結果"; enabled: root.total > 0; clicked => { root.export(); } }
@@ -308,7 +308,7 @@ slint::slint! {
                 }
                 over := TouchArea { clicked => { root.focus(); root.use(root.start + i); } }
                 // The name of the file is at the end of its path.
-                if hit.kind != 0 && row.end > root.width - 17px: Tooltip { Whole { text: hit.content; pointer-x: over.mouse-x; pointer-y: row.y + over.mouse-y; wide: root.width; high: root.height - 14px; } }
+                if root.open && hit.kind != 0 && row.end > root.width - 17px: Tooltip { Whole { text: hit.content; pointer-x: over.mouse-x; pointer-y: row.y + over.mouse-y; wide: root.width; high: root.height - 14px; } }
             }
         }
         Rail {

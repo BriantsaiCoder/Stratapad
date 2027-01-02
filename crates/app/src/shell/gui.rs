@@ -1506,6 +1506,20 @@ fn a_path_that_does_not_fit_is_shown_as_a_whole(desk: &Desk) {
             "{bottom} {scale}"
         );
     }
+    // It goes with the list, from a row and from the title.
+    for y in [180.0, 20.0] {
+        desk.ui.set_far(true);
+        desk.ui.invoke_focus_far();
+        look(200.0, top + y);
+        press(desk, slint::platform::Key::Escape);
+        for _ in 0..3 {
+            desk.rest();
+        }
+        assert!(!desk.ui.get_far());
+        let closed = window.take_snapshot().unwrap();
+        let [left, ..] = changed(&closed, &away());
+        assert_eq!(left, u32::MAX, "{y}");
+    }
 }
 
 fn the_list_of_a_folder_opens_files_only_on_demand(desk: &Desk) {
