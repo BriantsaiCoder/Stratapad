@@ -384,7 +384,10 @@ slint::slint! {
         changed match-case => { root.find-changed(); }
         changed whole-word => { root.find-changed(); }
         changed regex => { root.find-changed(); }
-        changed finding => { root.find-changed(); }
+        changed finding => {
+            if (root.finding) { root.far-next = false; }
+            root.find-changed();
+        }
         changed listing => {
             if (root.listing) { root.far = false; }
             root.find-changed();
@@ -396,6 +399,9 @@ slint::slint! {
         changed list-cols => { if (root.far) { root.far-moved(); } }
         // The search in the files of a folder, and whether its list is shown.
         in-out property <bool> far;
+        // F3 goes on with that after a file of the list was opened.
+        in-out property <bool> far-next;
+        callback take-far();
         in-out property <string> far-query <=> far-text.text;
         in-out property <bool> far-case;
         in-out property <bool> far-word;
@@ -461,13 +467,8 @@ slint::slint! {
             root.focus-document();
         }
         function step-find(forward: bool) {
-            if (query.text == "" && root.far && far-text.text != "") {
-                // Go on with what was found in the folder.
-                root.match-case = root.far-case;
-                root.whole-word = root.far-word;
-                root.regex = root.far-regex;
-                query.text = far-text.text;
-            }
+            // Go on with what was found in the folder.
+            if (root.far && (query.text == "" || (root.far-next && !root.finding))) { root.take-far(); }
             if (query.text == "") { root.open-find(false); return; }
             root.finding = true;
             root.find-next(forward);

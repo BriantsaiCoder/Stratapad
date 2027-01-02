@@ -607,6 +607,7 @@ fn connect(ui: &Pad, shell: &Rc<Shell>, typing: bool) {
     on!(on_far_moved, |s| s.far_moved());
     on!(on_far_ready, |s| s.far_ready());
     on!(on_use_far, |s, row| s.use_far(row));
+    on!(on_take_far, |s| s.take_far());
     on!(on_export_far, |s| s.export_far());
     ui.on_escape(|text| viewer::escape(&text).into());
     on!(on_clear_marks, |s| s

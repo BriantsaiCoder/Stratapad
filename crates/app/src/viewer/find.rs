@@ -224,6 +224,8 @@ pub struct Finder {
     /// Where the text ends that came in place of the last match, and what was
     /// looked for. A match without text would be found there again and again.
     filled: Option<(u64, Option<Arc<Find>>)>,
+    /// Another search found the match that was gone to, the one in the folder.
+    foreign: bool,
     /// A single match took too long for a page, so there are no more marks.
     tough: bool,
     /// Whoever looks for marks holds one. A match can keep them after their page
@@ -790,6 +792,7 @@ impl Document {
         };
         if self.select(span(&hit)) {
             (self.finder.current, self.finder.filled) = (Some(hit), None);
+            self.finder.foreign = false;
             self.finder.turned = turned.then_some(forward);
         }
     }
@@ -883,6 +886,7 @@ impl Document {
         };
         let done = if there {
             // The page shows a selected match even if its text may not be edited.
+            self.finder.foreign = true;
             self.finder.current = Some(Hit {
                 nth: None,
                 start: goal.at.start,
@@ -1029,7 +1033,8 @@ impl Document {
             return Ok(None);
         };
         let line = buffer.offset(buffer.line(range.start)?)?;
-        let (text, at, sure) = (buffer.now(), range.start, self.on_match());
+        let sure = self.on_match() && !self.finder.foreign;
+        let (text, at) = (buffer.now(), range.start);
         let found = within(self.finder.room, &AtomicBool::new(false), move |cancel| {
             let found = query.expand(&text, line, range.clone(), &new, cancel)?;
             let there = sure || found.is_some() && query.finds(&text, line, range, cancel)?;

@@ -194,7 +194,22 @@ impl Shell {
                 _ => return,
             }
         };
+        if let Some(ui) = self.ui() {
+            ui.set_far_next(!ui.get_finding());
+        }
         self.open_goal(goal.0, goal.1);
+    }
+
+    /// Look in the document for what was found in the folder. The fields there
+    /// can hold something else by now.
+    pub fn take_far(&self) {
+        let (Some(ui), Some(find)) = (self.ui(), self.state.borrow().hunt.find.clone()) else {
+            return;
+        };
+        ui.set_query(find.text.as_str().into());
+        ui.set_match_case(find.options.case);
+        ui.set_whole_word(find.options.word);
+        ui.set_regex(find.options.regex);
     }
 
     fn open_goal(&self, path: PathBuf, goal: Goal) {

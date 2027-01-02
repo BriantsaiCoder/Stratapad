@@ -7,7 +7,6 @@ use crate::{
     },
 };
 use std::{
-    collections::HashSet,
     io,
     ops::Range,
     path::{Path, PathBuf},
@@ -871,22 +870,27 @@ fn read(
     Snapshot::of_as(&source, file.encoding).visit(&places, cancel, |chunk, i| {
         let ((number, head), spots) = (lines[i], &spots[i]);
         let take = |before| Ok(chunk.excerpt(head, spots[0].start, before, AFTER as usize));
-        let (line, part) = match line_from((number, head), spots, near, take) {
-            Ok(both) => both,
+        let mut shown = line_from((number, head), spots, near, take);
+        if !same && let Ok((_, part)) = &shown {
+            // A log only goes on at its end, so most lines are as they were.
+            let late = || cancel.load(Ordering::Relaxed);
+            let found = query.find(part.text(), part.cut, late);
+            let found = found
+                .iter()
+                .map(|m| part.offset(m.start)..part.offset(m.end));
+            let now: Vec<_> = found.skip_while(|m| m.start < spots[0].start).collect();
+            if now.first().is_none_or(|m| m.start != spots[0].start) {
+                return;
+            }
+            shown = line_from((number, head), &now, near, take);
+        }
+        let line = match shown {
+            Ok((line, _)) => line,
             Err(e) => {
                 failed = Err(e);
                 return;
             }
         };
-        if !same {
-            // A log only goes on at its end, so most lines are as they were.
-            let late = || cancel.load(Ordering::Relaxed);
-            let found = query.find(part.text(), part.cut, late);
-            let found: HashSet<_> = found.iter().map(|m| part.offset(m.start)).collect();
-            if !found.contains(&spots[0].start) {
-                return;
-            }
-        }
         let goal = Goal {
             at: spots[0].clone(),
             near: Near {

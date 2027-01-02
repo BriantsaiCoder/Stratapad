@@ -1319,6 +1319,35 @@ fn a_part_of_a_match_is_not_replaced() {
     assert_eq!(desk.doc.caret.range(), 0..3);
 }
 
+/// What a search in the folder found at this place of the file.
+fn goal(doc: &Document, line: u64, at: Range<u64>) -> Goal {
+    Goal {
+        at,
+        near: Near {
+            line,
+            at: 0,
+            bytes: doc.stamp.bytes,
+            modified: doc.stamp.modified,
+        },
+        encoding: doc.encoding(),
+    }
+}
+
+#[test]
+fn a_match_from_the_folder_is_replaced_only_if_the_document_has_it_too() {
+    let mut desk = Desk::new("abc d");
+    desk.look(r"\w+", regex());
+    let part = goal(&desk.doc, 1, 1..3);
+    desk.run(Command::Show(part));
+    assert_eq!(desk.doc.caret.range(), 1..3);
+    desk.run(Command::ReplaceNext(desk.swap("x"), ROWS));
+    assert_eq!(desk.text(), "abc d");
+    let whole = goal(&desk.doc, 1, 0..3);
+    desk.run(Command::Show(whole));
+    desk.run(Command::ReplaceNext(desk.swap("x"), ROWS));
+    assert_eq!(desk.text(), "x d");
+}
+
 #[test]
 fn a_search_without_news_shows_no_other_page() {
     let mut desk = Desk::new("01".repeat(10_000));

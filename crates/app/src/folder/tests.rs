@@ -222,6 +222,21 @@ fn lines_of_a_changed_file_are_checked_again() {
 }
 
 #[test]
+fn a_changed_line_shows_only_what_still_matches() {
+    let desk = Desk::new(&[("a.txt", "hit hit\n")]);
+    desk.search("hit");
+    desk.write("a.txt", "hit xyz, hit\n");
+    desk.folder.look(List { rows: 1, ..LIST }, None);
+    desk.until(|page| page.rows.len() == 1);
+    desk.folder.look(LIST, None);
+    let page = desk.until(|page| page.rows.len() == 2);
+    let Row::Line(line, ..) = &page.rows[1] else {
+        panic!("{:?}", page.rows);
+    };
+    assert_eq!(line.spots, [(0, 3), (9, 12)]);
+}
+
+#[test]
 fn text_is_shown_and_exported_in_an_encoding_that_shows_late() {
     let desk = Desk::new(&[("a.log", "")]);
     let plain = b"INFO ok\n".repeat(20_000);

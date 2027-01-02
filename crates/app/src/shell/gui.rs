@@ -1368,9 +1368,21 @@ fn matches_in_a_folder_open_their_files(desk: &Desk) {
             > 5
     });
     // F3 goes on with the same text.
+    // F3 goes on with the same text, whatever the fields hold by now.
+    desk.ui.set_query("other".into());
+    desk.ui.set_far_query("draft".into());
     press(desk, slint::platform::Key::F3);
     desk.until(|desk| at(desk, 6) && desk.ui.get_finding());
     assert_eq!(desk.ui.get_query(), "here");
+    press(desk, slint::platform::Key::Escape);
+    assert_eq!(desk.ui.get_query(), "here");
+    // What was looked for in the document since then comes first.
+    desk.ui.set_query("no".into());
+    desk.rest();
+    press(desk, slint::platform::Key::Escape);
+    press(desk, slint::platform::Key::F3);
+    desk.until(|desk| at(desk, 7));
+    assert_eq!(desk.ui.get_query(), "no");
     press(desk, slint::platform::Key::Escape);
     // The second visit finds the tab, even while it follows the file.
     desk.shell.submit(Action::Follow);
