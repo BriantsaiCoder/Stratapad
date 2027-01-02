@@ -156,6 +156,71 @@ fn a_wrong_rule_for_git_is_no_failure() {
     });
 }
 
+#[test]
+fn rules_come_from_the_repository_alone() {
+    let hit = b"hit".as_slice();
+    let files = [
+        ("else/info/exclude", b"a\n".as_slice()),
+        ("else/commondir", b"."),
+        ("work/a", hit),
+        ("work/b", hit),
+        ("work/in/a", hit),
+        ("work/in/b", hit),
+    ];
+    folder(&files, |folder| {
+        let (work, other) = (folder.join("work"), folder.join("else"));
+        let scope = scope(&work, "");
+        let every = ["a", "b", "in/a", "in/b"];
+        // A file can name any place, also one on another computer.
+        let named = format!("gitdir: {}\n", other.display());
+        for place in ["", "in"] {
+            let file = work.join(place).join(".git");
+            fs::write(&file, &named).unwrap();
+            assert_eq!(names(&scope), every, "{place}");
+            fs::remove_file(file).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            let link = |from: &Path, name| {
+                let link = work.join(name);
+                std::os::unix::fs::symlink(from, &link).unwrap();
+                assert_eq!(names(&scope), every, "{name}");
+                fs::remove_file(link).unwrap();
+            };
+            link(&other.join("info/exclude"), ".gitignore");
+            link(&other, ".git");
+        }
+        // The rules of this repository end where the one in the folder starts.
+        fs::create_dir_all(work.join(".git/info")).unwrap();
+        fs::write(work.join(".git/info/exclude"), "a\n").unwrap();
+        assert_eq!(names(&scope), ["b", "in/b"]);
+        fs::create_dir(work.join("in/.git")).unwrap();
+        assert_eq!(names(&scope), ["b", "in/a", "in/b"]);
+    });
+}
+
+#[test]
+fn too_many_rules_for_git_are_told_and_not_used() {
+    let many = b"a?\n".repeat(200_000);
+    let files = [
+        (".gitignore", b"*.out\n".as_slice()),
+        ("a1", b"hit"),
+        ("b.out", b"hit"),
+        ("in/.gitignore", &many),
+        ("in/a2", b"hit"),
+        ("in/b.out", b"hit"),
+    ];
+    folder(&files, |folder| {
+        let found = run(&query("hit", PLAIN), &scope(folder, ""), &NEVER);
+        assert_eq!(found.files.keys().collect::<Vec<_>>(), ["a1", "in/a2"]);
+        let [failure] = &found.failed[..] else {
+            panic!("{:?}", found.failed)
+        };
+        assert_eq!(failure.path, folder.join("in/.gitignore"));
+        assert_eq!(failure.error.kind(), io::ErrorKind::FileTooLarge);
+    });
+}
+
 #[cfg(windows)]
 #[test]
 fn the_size_of_a_file_is_what_it_has_now() {

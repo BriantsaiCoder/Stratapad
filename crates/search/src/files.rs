@@ -11,6 +11,9 @@ use std::{
 };
 use stratapad_core::{Encoding, FileSource, endings};
 
+mod rules;
+use rules::Rules;
+
 /// Which files to look into.
 pub struct Scope {
     pub folder: PathBuf,
@@ -203,23 +206,15 @@ impl Query {
             *path = named(std::mem::take(path));
             each(found);
         };
-        let repository = folder.ancestors().find(|p| p.join(".git").exists());
-        let inside = repository.is_some();
+        let rules = scope
+            .tracked
+            .then(|| Rules::above(folder, |failure| each(Found::Failed(failure))));
         // Leave one for the window.
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
         let mut walk = WalkBuilder::new(folder);
         walk.threads(cores.saturating_sub(1).clamp(1, 8))
             .max_depth((!scope.deep).then_some(1))
-            .hidden(false)
-            .ignore(false)
-            .git_ignore(scope.tracked)
-            .git_exclude(scope.tracked)
-            // Outside of a repository only the files below the folder count.
-            .git_global(scope.tracked && inside)
-            .parents(scope.tracked && inside)
-            .require_git(inside)
-            .current_dir(repository.unwrap_or(folder))
-            .filter_entry(|entry| entry.depth() == 0 || entry.file_name() != ".git");
+            .standard_filters(false);
         walk.build_parallel().run(|| {
             Box::new(|entry| {
                 if cancel.load(Ordering::Relaxed) {
@@ -228,20 +223,22 @@ impl Query {
                 let entry = match entry {
                     Ok(entry) => entry,
                     Err(e) => {
-                        // A rule for Git that is written wrong hides nothing.
-                        if e.io_error().is_some() {
-                            each(Found::Failed(Failure::new(e, folder)));
-                        }
+                        each(Found::Failed(Failure::new(e, folder)));
                         return WalkState::Continue;
                     }
                 };
-                if let Some(e) = entry.error().filter(|e| e.io_error().is_some()) {
-                    each(Found::Failed(Failure::new(e.clone(), folder)));
-                }
-                if entry.depth() > 0 && scope.names.leaves_out(&entry) {
+                let (path, kind) = (entry.path(), entry.file_type());
+                let below = kind.is_some_and(|kind| kind.is_dir());
+                let ignored = || rules.as_ref().is_some_and(|all| all.leave_out(path, below));
+                if entry.depth() > 0
+                    && (entry.file_name() == ".git" || scope.names.leaves_out(&entry) || ignored())
+                {
                     return WalkState::Skip;
                 }
-                if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+                if let Some(rules) = rules.as_ref().filter(|_| below) {
+                    rules.enter(path, |failure| each(Found::Failed(failure)));
+                }
+                if !kind.is_some_and(|kind| kind.is_file()) {
                     return WalkState::Continue;
                 }
                 match self.in_file(&entry, scope.most, cancel, tally) {
