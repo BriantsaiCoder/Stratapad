@@ -93,6 +93,19 @@ pub(super) struct Slice {
 }
 
 impl Slice {
+    /// The same text, with its positions.
+    pub fn part(&self, range: Range<usize>) -> Self {
+        let text = &self.text[range.clone()];
+        let map = text.char_indices();
+        Self {
+            map: map
+                .map(|(i, _)| (i, self.offset(range.start + i)))
+                .collect(),
+            text: text.into(),
+            end: self.offset(range.end),
+        }
+    }
+
     pub fn offset(&self, at: usize) -> u64 {
         if at == self.text.len() {
             return self.end;
@@ -128,8 +141,8 @@ impl Slice {
 
 /// A part of a row, as text.
 pub struct Excerpt {
-    slice: Slice,
-    column: usize,
+    pub(super) slice: Slice,
+    pub(super) column: usize,
     /// Whether the line goes on before and behind the text.
     pub cut: (bool, bool),
 }
@@ -196,8 +209,8 @@ fn invalid(what: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, what)
 }
 
-/// Positions after each line ending of typed text.
-pub(super) fn endings(text: &[u8]) -> impl Iterator<Item = usize> {
+/// Positions after each line ending. A CR at the very end counts as one.
+pub fn endings(text: &[u8]) -> impl Iterator<Item = usize> {
     memchr::memchr2_iter(b'\r', b'\n', text)
         .filter(|&i| text[i] == b'\n' || text.get(i + 1) != Some(&b'\n'))
         .map(|i| i + 1)

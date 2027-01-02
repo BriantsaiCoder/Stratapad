@@ -16,9 +16,9 @@ mod buffer;
 mod page;
 mod save;
 mod text;
-pub use buffer::{Buffer, Change, Edit, Excerpt, Row};
+pub use buffer::{Buffer, Change, Edit, Excerpt, Row, endings};
 pub use page::{Page, Viewport, spans};
-pub use save::{Expected, Format, SaveError, Saved, Snapshot, Stamp};
+pub use save::{Expected, Format, SaveError, Saved, Snapshot, Stamp, write_file};
 pub use text::{Chunk, Replacement, Spot};
 
 const SAMPLE: usize = 64 * 1024;
@@ -89,6 +89,60 @@ fn detect(bytes: &[u8], eof: bool, seen: usize) -> &'static Encoding {
     let mut detector = EncodingDetector::new(Iso2022JpDetection::Deny);
     detector.feed(bytes, eof);
     detector.guess(Some(b"tw"), Utf8Detection::Deny)
+}
+
+/// What all bytes up to a place say about the encoding. The start of the file
+/// alone can be plain ASCII.
+struct Evidence {
+    encoding: &'static Encoding,
+    open: bool,
+    seen: usize,
+}
+
+impl Evidence {
+    fn new(source: &FileSource) -> Self {
+        Self {
+            encoding: source.encoding,
+            open: !source.explicit && source.bom == 0,
+            seen: 0,
+        }
+    }
+
+    /// Look at the next block. Return how much of it is done.
+    fn look(
+        &mut self,
+        source: &FileSource,
+        at: u64,
+        data: &[u8],
+        cancel: &AtomicBool,
+    ) -> io::Result<usize> {
+        if !self.open || self.encoding != UTF_8 {
+            return Ok(data.len());
+        }
+        let valid = Encoding::utf8_valid_up_to(data);
+        // Enough evidence to outweigh any single damaged sample.
+        if self.seen <= 4 * SAMPLE {
+            self.seen += multibyte(&data[..valid]);
+        }
+        if valid < data.len() {
+            // Reread up to three trailing bytes with the next block.
+            let pos = at + valid as u64;
+            let more = at + (data.len() as u64) < source.bytes;
+            if data.len() - valid < 4 && more {
+                return Ok(valid);
+            }
+            let mut sample = vec![0; (source.bytes - pos).min(SAMPLE as u64) as usize];
+            source.read_block(pos, &mut sample, cancel)?;
+            let eof = pos + sample.len() as u64 == source.bytes;
+            self.encoding = detect(&sample, eof, self.seen);
+            // Damage earlier in this block must not hide a character that
+            // continues in the next one.
+            if self.encoding == UTF_8 && more {
+                return Ok(page::complete(UTF_8, data));
+            }
+        }
+        Ok(data.len())
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Copy, Clone)]
@@ -306,6 +360,10 @@ impl FileSource {
     pub fn bom(&self) -> usize {
         self.bom
     }
+    /// When the file was written last, as far as the disk knows.
+    pub fn modified(&self) -> Option<std::time::SystemTime> {
+        self.modified
+    }
     pub fn encoding(&self) -> &'static Encoding {
         self.encoding
     }
@@ -420,8 +478,7 @@ impl FileSource {
         let mut anchor = start;
         let mut lines = 1u64;
         let mut counts = [0u64; 3];
-        let mut encoding = self.encoding;
-        let mut seen = 0;
+        let mut evidence = Evidence::new(self);
         let mut last = start;
         let mut spans = Vec::new();
         let mut max_row_bytes = 0;
@@ -445,30 +502,7 @@ impl FileSource {
                 if nul {
                     return Err(binary_error());
                 }
-                if !self.explicit && self.bom == 0 && encoding == UTF_8 {
-                    let valid = Encoding::utf8_valid_up_to(data);
-                    // Enough evidence to outweigh any single damaged sample.
-                    if seen <= 4 * SAMPLE {
-                        seen += multibyte(&data[..valid]);
-                    }
-                    if valid < data.len() {
-                        // Reread up to three trailing bytes with the next block.
-                        let pos = at + valid as u64;
-                        if data.len() - valid < 4 && at + (data.len() as u64) < self.bytes {
-                            return Ok(valid);
-                        }
-                        let mut sample = vec![0; (self.bytes - pos).min(SAMPLE as u64) as usize];
-                        self.read_block(pos, &mut sample, cancel)?;
-                        let eof = pos + sample.len() as u64 == self.bytes;
-                        encoding = detect(&sample, eof, seen);
-                        // Damage earlier in this block must not hide a
-                        // character that continues in the next one.
-                        if encoding == UTF_8 && at + (data.len() as u64) < self.bytes {
-                            return Ok(page::complete(UTF_8, data));
-                        }
-                    }
-                }
-                Ok(data.len())
+                evidence.look(self, at, data, cancel)
             },
             |offset, eol| {
                 let ending = if eol == Eol::CrLf { 2 * unit } else { unit };
@@ -492,6 +526,7 @@ impl FileSource {
             },
         )?;
         // finish validates the active snapshot once, before publication.
+        let encoding = evidence.encoding;
         let eol = [Eol::Cr, Eol::Lf, Eol::CrLf]
             .into_iter()
             .filter(|kind| counts[*kind as usize] > 0)
@@ -533,6 +568,18 @@ impl FileSource {
         )?;
         self.check()?;
         Ok(lines)
+    }
+
+    /// The encoding that the index finds out from all of the file.
+    pub fn settled(&self, cancel: &AtomicBool) -> io::Result<&'static Encoding> {
+        let mut evidence = Evidence::new(self);
+        let (mut at, mut buf) = (self.bom as u64, Vec::new());
+        while evidence.open && evidence.encoding == UTF_8 && at < self.bytes {
+            buf.resize((self.bytes - at).min(BLOCK as u64) as usize, 0);
+            self.read_block(at, &mut buf, cancel)?;
+            at += evidence.look(self, at, &buf, cancel)? as u64;
+        }
+        Ok(evidence.encoding)
     }
 
     // A pending CR is paired only with an immediately adjacent LF, even
@@ -679,6 +726,28 @@ impl FileSource {
             protected: false,
             blank: true,
         }))
+    }
+
+    /// Whether a line starts at this place of the file.
+    pub fn starts_line(&self, at: u64) -> io::Result<bool> {
+        let (first, unit) = (self.bom as u64, if self.wide() { 2 } else { 1 });
+        if at <= first || at > self.bytes || !(at - first).is_multiple_of(unit as u64) {
+            return Ok(at == first);
+        }
+        let sign = |at: u64| {
+            let mut data = [0; 2];
+            self.read_at(at, &mut data[..unit])?;
+            io::Result::Ok(if self.encoding == encoding_rs::UTF_16BE {
+                u16::from_be_bytes(data)
+            } else {
+                u16::from_le_bytes(data)
+            })
+        };
+        let (cr, lf) = (u16::from(b'\r'), u16::from(b'\n'));
+        let before = sign(at - unit as u64)?;
+        // A pair is not over between its signs.
+        let pair = |at| io::Result::Ok(at + unit as u64 <= self.bytes && sign(at)? == lf);
+        Ok(before == lf || before == cr && !pair(at)?)
     }
 
     /// Find pages after `line` without reading everything before it. Someone who
@@ -834,6 +903,34 @@ pub(crate) mod tests {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(&path)));
         fs::remove_file(path).unwrap();
         outcome.unwrap_or_else(|error| std::panic::resume_unwind(error))
+    }
+
+    #[test]
+    fn a_line_starts_only_behind_a_whole_line_ending() {
+        // The sign after the last ending has the bytes of two of them.
+        let text = "a\r\n\nb\rc\u{a0a}\u{a00}d";
+        let wide = |bytes: fn(u16) -> [u8; 2]| {
+            let units = std::iter::once(0xfeff).chain(text.encode_utf16());
+            units.flat_map(bytes).collect::<Vec<_>>()
+        };
+        let files = [
+            (text.as_bytes().to_vec(), 0, 1, vec![0, 3, 4, 6]),
+            (wide(u16::to_le_bytes), 2, 2, vec![0, 3, 4, 6]),
+            (wide(u16::to_be_bytes), 2, 2, vec![0, 3, 4, 6]),
+        ];
+        for (bytes, first, unit, expected) in files {
+            sample(&bytes, |path| {
+                let src = FileSource::open(path).unwrap();
+                let starts = |at: &u64| src.starts_line(*at).unwrap();
+                let lines: Vec<_> = (0..=bytes.len() as u64 + 2).filter(starts).collect();
+                let expected = expected.iter().map(|at| first + at * unit);
+                assert_eq!(lines, expected.collect::<Vec<_>>());
+            });
+        }
+        sample(b"a\r", |path| {
+            let src = FileSource::open(path).unwrap();
+            assert!(src.starts_line(2).unwrap() && !src.starts_line(3).unwrap());
+        });
     }
 
     #[test]
@@ -1764,6 +1861,7 @@ pub(crate) mod tests {
                 let idx = job.finish(&doc).unwrap();
                 assert!(idx.long_line);
                 assert_eq!(idx.encoding, want);
+                assert_eq!(doc.settled(&AtomicBool::new(false)).unwrap(), want);
                 assert!(doc.preview.starts_with("a\n"));
             });
         }

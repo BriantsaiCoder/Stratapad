@@ -59,16 +59,12 @@ pub struct Shown {
 
 pub struct Painter {
     mailbox: Arc<Mutex<Option<(Job, Instant)>>>,
-    wake: Option<mpsc::SyncSender<()>>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    thread: Mutex<Option<(mpsc::SyncSender<()>, std::thread::JoinHandle<()>)>>,
 }
 
 impl Drop for Painter {
     fn drop(&mut self) {
-        self.wake.take();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.close();
     }
 }
 
@@ -91,9 +87,19 @@ impl Painter {
             .ok()?;
         Some(Self {
             mailbox,
-            wake: Some(wake),
-            thread: Some(thread),
+            thread: Mutex::new(Some((wake, thread))),
         })
+    }
+
+    /// Wait for the thread to end. A timer can outlive the window and keep the
+    /// painter. At the end of the program it would wait for a thread that
+    /// Windows has already ended, and that ends the program with an error.
+    pub fn close(&self) {
+        let thread = self.thread.lock().ok().and_then(|mut held| held.take());
+        if let Some((wake, thread)) = thread {
+            drop(wake);
+            let _ = thread.join();
+        }
     }
 
     pub fn submit(&self, mut job: Job) {
@@ -113,7 +119,7 @@ impl Painter {
         }
         *slot = Some((job, queued));
         drop(slot);
-        if let Some(wake) = &self.wake {
+        if let Some((wake, _)) = &*self.thread.lock().expect("text thread") {
             let _ = wake.try_send(());
         }
     }
@@ -972,11 +978,35 @@ fn scrolling_reuses_drawn_rows_and_never_shows_a_stale_slot() {
 }
 
 #[test]
+fn the_thread_ends_although_something_still_holds_the_painter() {
+    let (wake, asleep) = mpsc::sync_channel(1);
+    let (done, ended) = mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        while asleep.recv().is_ok() {}
+        done.send(()).unwrap();
+    });
+    let painter = Arc::new(Painter {
+        mailbox: Arc::default(),
+        thread: Mutex::new(Some((wake, thread))),
+    });
+    let held = painter.clone();
+    painter.close();
+    assert!(ended.try_recv().is_ok());
+    // A late page has nowhere to go, and the last one has nothing to wait for.
+    held.submit(Job {
+        window: 1,
+        style: Style::default(),
+        rows: None,
+        sent: None,
+    });
+    assert!(held.thread.lock().unwrap().is_none());
+}
+
+#[test]
 fn a_style_update_keeps_the_page_it_overtakes() {
     let painter = Painter {
         mailbox: Arc::default(),
-        wake: None,
-        thread: None,
+        thread: Mutex::default(),
     };
     let job = |ink, rows: Option<&str>, sent| Job {
         window: 1,

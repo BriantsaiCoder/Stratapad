@@ -163,12 +163,30 @@ fn main() -> io::Result<()> {
             _ => bench::search(path, texts[0], options, out),
         };
     }
+    if let [cmd, folder, text, rest @ ..] = args.as_slice()
+        && cmd == "bench-files"
+        && let Some(text) = text.to_str()
+        && let Some(names) = match rest {
+            [] => Some(""),
+            [flag, names] if flag == "--names" => names.to_str(),
+            _ => None,
+        }
+    {
+        return bench::files(Path::new(folder), text, names, io::stdout().lock());
+    }
+    if args.len() == 1 && args[0] == "gen-files" {
+        let dir = Path::new("testdata/files");
+        let bytes = publish(dir, write_many)?;
+        // As with the other fixtures, a closed pipe changes nothing.
+        let _ = writeln!(io::stdout(), "{}  bytes={bytes}", dir.display());
+        return Ok(());
+    }
     if args.first().is_none_or(|s| s != "gen-testdata")
         || args.iter().skip(1).any(|s| s != "--ci" && s != "--crlf")
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "cargo xtask gen-testdata [--ci] [--crlf] | cargo xtask bench-open <path> | cargo xtask bench-save <path> | cargo xtask bench-search <path> <text> [--case] [--word] [--regex] | cargo xtask bench-replace <path> <text> <new> [--case] [--word] [--regex]",
+            "cargo xtask gen-testdata [--ci] [--crlf] | cargo xtask gen-files | cargo xtask bench-open <path> | cargo xtask bench-save <path> | cargo xtask bench-search <path> <text> [--case] [--word] [--regex] | cargo xtask bench-replace <path> <text> <new> [--case] [--word] [--regex] | cargo xtask bench-files <folder> <text> [--names <patterns>]",
         ));
     }
     let ci = args.iter().any(|s| s == "--ci");
@@ -193,7 +211,7 @@ fn report_published(dir: &Path, stats: &Stats, mut out: impl Write) {
     );
 }
 
-fn publish(dir: &Path, write: impl FnOnce(&Path) -> io::Result<Stats>) -> io::Result<Stats> {
+fn publish<T>(dir: &Path, write: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
     if dir.try_exists().map_err(|e| file_error("check", dir, e))? {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -226,6 +244,49 @@ fn publish(dir: &Path, write: impl FnOnce(&Path) -> io::Result<Stats>) -> io::Re
         let _ = writeln!(io::stderr(), "cleanup {}: {e}", staging.display());
     }
     result
+}
+
+/// Texts in `gen-files`. The needle is in every 100th of them.
+const FILES: usize = 10_000;
+const NEEDLE: &str = "needle-42";
+
+/// Write many small files in 100 folders, some more that Git ignores, and some
+/// that are no text. Return the bytes of the texts.
+fn write_many(dir: &Path) -> io::Result<u64> {
+    let mut data = Sequence(42);
+    let mut bytes = 0;
+    let put = |path: PathBuf, content: &[u8]| {
+        fs::write(&path, content).map_err(|e| file_error("write", &path, e))
+    };
+    put(dir.join(".gitignore"), b"*.tmp\n")?;
+    for folder in 0..100 {
+        let at = dir.join(format!("part-{folder:02}"));
+        fs::create_dir(&at).map_err(|e| file_error("create", &at, e))?;
+        for n in 0..FILES / 100 {
+            let id = folder * 100 + n;
+            let mut text = String::new();
+            // About 1 to 32 KiB, 16 on average.
+            let size = 1024 * (1 + data.next(32));
+            let needle = (id % 100 == 99).then_some(size / 2);
+            let mut told = false;
+            while text.len() < size {
+                if needle.is_some_and(|at| !told && text.len() >= at) {
+                    text.push_str(NEEDLE);
+                    told = true;
+                }
+                text.push_str(data.word());
+                text.push(if data.next(8) == 0 { '\n' } else { ' ' });
+            }
+            let kind = ["cs", "log", "txt", "json"][id % 4];
+            put(at.join(format!("{id:05}.{kind}")), text.as_bytes())?;
+            bytes += text.len() as u64;
+        }
+        for n in 0..5 {
+            put(at.join(format!("{n}.tmp")), NEEDLE.as_bytes())?;
+        }
+        put(at.join("0.bin"), b"\0\x01needle-42\0")?;
+    }
+    Ok(bytes)
 }
 
 fn write_fixtures(dir: &Path, ci: bool, eol: &str) -> io::Result<Stats> {
@@ -365,7 +426,7 @@ mod tests {
         }
         publish(&dir, |_| Ok(Stats::default())).unwrap();
         assert_eq!(
-            publish(&dir, |_| unreachable!()).unwrap_err().kind(),
+            publish::<()>(&dir, |_| unreachable!()).unwrap_err().kind(),
             io::ErrorKind::AlreadyExists
         );
         fs::remove_dir(&dir).unwrap();
@@ -379,6 +440,26 @@ mod tests {
         report_published(&dir, &stats, writer);
         assert!(dir.is_dir());
         fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn a_search_in_many_files_tells_when_the_first_was_found() {
+        let dir = std::env::temp_dir().join(format!("stratapad-many-{}", std::process::id()));
+        let bytes = publish(&dir, write_many).unwrap();
+        assert!((140 << 20..190 << 20).contains(&bytes), "{bytes}");
+        let run = |names: &str| {
+            let mut out = Vec::new();
+            bench::files(&dir, NEEDLE, names, &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let (all, some) = (run(""), run("*.json;*.tmp"));
+        fs::remove_dir_all(&dir).unwrap();
+        let counts = "files=10001 binary=100 matches=100 found_files=100 failed=0 first_ms=";
+        assert!(all.starts_with(counts), "{all}");
+        assert!(
+            some.starts_with("files=2500 binary=0 matches=100 "),
+            "{some}"
+        );
     }
 
     #[test]

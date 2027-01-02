@@ -19,23 +19,27 @@ pub struct Matches {
 
 impl Matches {
     /// Add the next match. `joined` tells that it is on the line of the last one.
-    pub(crate) fn push(&mut self, start: u64, len: u32, joined: bool) {
-        let nth = self.total;
-        self.total += 1;
-        self.last = Some(Hit {
-            nth: Some(nth),
-            start,
-            len,
-        });
+    /// Return whether it starts a row.
+    pub(crate) fn push(&mut self, start: u64, len: u32, joined: bool) -> bool {
+        self.count(start, len);
         if self.starts.len() == KEPT {
-            return;
+            return false;
         }
         let first = self.rows.last().map(|&i| self.starts[i as usize]);
-        if !joined || first.is_none_or(|first| start - first > REACH) {
+        let new = !joined || first.is_none_or(|first| start - first > REACH);
+        if new {
             self.rows.push(self.starts.len() as u32);
         }
         self.starts.push(start);
         self.lens.push(len);
+        new
+    }
+
+    /// Only count the next match. None can be kept after that.
+    pub(crate) fn count(&mut self, start: u64, len: u32) {
+        let nth = Some(self.total);
+        self.total += 1;
+        self.last = Some(Hit { nth, start, len });
     }
 
     /// All matches, including those that are not kept.

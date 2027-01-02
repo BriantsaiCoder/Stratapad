@@ -17,8 +17,8 @@ slint::slint! {
     export struct Run { column: int, wide: bool, control: bool, content: string }
     export struct Tab { id: int, name: string, tip: string, dirty: bool, saving: bool }
     export struct MarkRow { line: string, text: string }
-    // A line with matches, and where they are in it.
-    export struct Hit { line: string, content: string, spots: [Span] }
+    // A row in a list of matches: a line and where they are in it, a file (1) or a remark (2).
+    export struct Hit { kind: int, line: string, content: string, spots: [Span] }
     export struct VersionRow { when: string, size: string }
 
     // What a button without words does, and the key for it.
@@ -27,6 +27,31 @@ slint::slint! {
         background: Palette.alternate-background;
         border-width: 1px; border-color: Palette.border; border-radius: 4px;
         HorizontalLayout { padding: 6px; padding-left: 8px; padding-right: 8px; Text { text: root.text; color: Palette.foreground; } }
+    }
+
+    // A text that may be longer than its place. Slint puts a tooltip 8 px below the
+    // pointer and centers it there, even if that is not inside the window. It stays
+    // while the pointer moves on.
+    component Whole inherits Rectangle {
+        in property <string> text;
+        // Where the pointer is, and how far the window goes to the right and below.
+        in property <length> pointer-x;
+        in property <length> pointer-y;
+        in property <length> wide;
+        in property <length> high;
+        private property <length> from-x;
+        private property <length> from-y;
+        init => { root.from-x = root.pointer-x; root.from-y = root.pointer-y; }
+        x: clamp(self.width / -2, 12px - root.from-x, root.wide - 12px - root.from-x - self.width);
+        y: min(0px, root.high - 8px - root.from-y - self.height);
+        width: told.width + 16px;
+        height: told.height + 12px;
+        background: Palette.alternate-background;
+        border-width: 1px; border-color: Palette.border; border-radius: 4px;
+        told := Text {
+            x: 8px; y: 6px; width: min(self.preferred-width, root.wide - 40px);
+            text: root.text; color: Palette.foreground; wrap: char-wrap;
+        }
     }
 
     component TabItem inherits Rectangle {
@@ -171,6 +196,147 @@ slint::slint! {
         }
     }
 
+    // The list of matches at the bottom, with the rows on screen only.
+    component Results inherits FocusScope {
+        in property <bool> open;
+        in property <length> size;
+        in property <[Hit]> hits;
+        // The row of the first one of them, the one that belongs there, and how many fit.
+        in property <int> start;
+        in property <int> first;
+        in property <int> shown;
+        in property <int> total;
+        in property <int> current;
+        in property <string> note;
+        // The folder they are in, if that is not plain.
+        in property <string> place;
+        in property <bool> busy;
+        // An input method is at work, so nothing may take the focus from it.
+        in property <bool> locked;
+        in property <string> mono;
+        in property <string> cjk;
+        in property <string> control-font;
+        in property <length> line-size;
+        in property <length> cell;
+        in property <length> control;
+        in property <brush> mark;
+        pure callback runs(string) -> [Run];
+        callback scroll(int);
+        // A key leads to a row, and a press on one uses it, too.
+        callback go(int);
+        callback use(int);
+        callback enter();
+        callback close();
+        callback stop();
+        callback export();
+        callback resize(length);
+        height: root.open ? root.size : 0px;
+        visible: root.open;
+        enabled: root.open;
+        key-pressed(ev) => {
+            if (ev.text == Key.Escape) { root.close(); return accept; }
+            if (ev.text == Key.Return) { root.enter(); return accept; }
+            if (ev.text == Key.DownArrow) { root.go(root.current + 1); return accept; }
+            if (ev.text == Key.UpArrow) { root.go(root.current - 1); return accept; }
+            if (ev.text == Key.PageDown) { root.go(max(root.current, 0) + root.shown); return accept; }
+            if (ev.text == Key.PageUp) { root.go(root.current - root.shown); return accept; }
+            if (ev.text == Key.Home) { root.go(0); return accept; }
+            if (ev.text == Key.End) { root.go(root.total - 1); return accept; }
+            reject
+        }
+        Rectangle { background: Palette.background; }
+        HorizontalLayout {
+            y: 2px; height: 34px; padding-left: 12px; padding-right: 8px; padding-top: 2px; padding-bottom: 2px; spacing: 6px;
+            Text { text: "搜尋結果"; font-weight: 600; vertical-alignment: center; }
+            // The end of a long path tells more than its beginning, and the note more than both.
+            if root.place != "": source := Rectangle {
+                width: min(path.preferred-width, max(120px, root.width - 300px - told.preferred-width));
+                clip: true;
+                path := Text { x: parent.width - self.width; width: self.preferred-width; height: parent.height; text: root.place; vertical-alignment: center; }
+                if path.preferred-width > self.width: Rectangle {
+                    x: 0px; width: 16px; background: Palette.background;
+                    Text { x: 0px; text: "…"; vertical-alignment: center; }
+                }
+                near := TouchArea { }
+                if root.open: Tooltip { Whole { text: root.place; pointer-x: source.x + near.mouse-x; pointer-y: source.y + near.mouse-y; wide: root.width; high: root.height; } }
+            }
+            told := Text { text: root.note; vertical-alignment: center; overflow: elide; min-width: 0px; horizontal-stretch: 1; }
+            Chip { text: "匯出…"; name: "匯出搜尋結果"; enabled: root.total > 0; clicked => { root.export(); } }
+            if root.busy: Chip { text: "停止"; name: "停止搜尋"; clicked => { root.stop(); } }
+            Chip { text: "×"; name: "關閉搜尋結果"; clicked => { root.close(); } }
+        }
+        Rectangle {
+            y: 38px; height: parent.height - 38px; clip: true;
+            TouchArea {
+                property <length> turned;
+                scroll-event(event) => {
+                    self.turned += event.delta-y;
+                    let lines = round(self.turned / 20px);
+                    self.turned -= lines * 20px;
+                    if (lines != 0) { root.scroll(root.first - lines); }
+                    accept
+                }
+            }
+            for hit[i] in root.hits: row := Rectangle {
+                y: i * root.line-size; height: root.line-size;
+                // A file or a remark has no number and begins further to the left.
+                property <length> left: hit.kind == 0 ? 96px : hit.kind == 1 ? 32px : 96px;
+                property <[Run]> parts: root.runs(hit.content);
+                property <Run> last: self.parts[self.parts.length - 1];
+                property <length> end: self.left + root.cell * (self.last.column + self.last.content.character-count * (self.last.wide ? 2 : 1));
+                background: root.start + i == root.current ? #1a9c8f40 : over.has-hover || hit.kind == 1 ? Palette.alternate-background : transparent;
+                accessible-role: list-item;
+                accessible-label: hit.kind == 0 ? "第 " + hit.line + " 行 " + hit.content : hit.content;
+                accessible-expandable: hit.kind == 1;
+                accessible-expanded: hit.kind == 1 && hit.line == "▾";
+                accessible-item-selected: root.start + i == root.current;
+                accessible-action-default => { root.use(root.start + i); }
+                for spot in hit.spots: Rectangle {
+                    x: parent.left + root.cell * spot.from; width: max(2px, root.cell * (spot.to - spot.from)); background: root.mark;
+                }
+                Text {
+                    x: 0px; width: hit.kind == 1 ? 24px : 84px; font-family: root.mono; font-size: 14px;
+                    horizontal-alignment: right; vertical-alignment: center;
+                    color: Palette.foreground; opacity: hit.kind == 1 ? 1 : 0.7; text: hit.line;
+                }
+                for run in row.parts: Text {
+                    x: parent.left + root.cell * run.column;
+                    font-family: run.control ? root.control-font : run.wide ? root.cjk : root.mono;
+                    font-size: run.control ? root.control : run.wide ? 2 * root.cell : 16px;
+                    font-weight: hit.kind == 1 ? 600 : 400;
+                    horizontal-alignment: TextHorizontalAlignment.left; vertical-alignment: center; color: Palette.foreground; text: run.content;
+                }
+                over := TouchArea { clicked => { root.focus(); root.use(root.start + i); } }
+                // The name of the file is at the end of its path.
+                if root.open && hit.kind != 0 && row.end > root.width - 17px: Tooltip { Whole { text: hit.content; pointer-x: over.mouse-x; pointer-y: row.y + over.mouse-y; wide: root.width; high: root.height - 14px; } }
+            }
+        }
+        Rail {
+            x: parent.width - 17px; y: 38px; width: 17px; height: parent.height - 38px;
+            visible: root.total > root.shown;
+            fraction: root.first / max(1, root.total - root.shown);
+            seek(f) => { root.scroll(round(f * (root.total - root.shown))); }
+        }
+        Rectangle { y: 0px; height: 1px; background: Palette.border; }
+        TouchArea {
+            y: 0px; height: 6px;
+            mouse-cursor: ns-resize;
+            moved => { root.resize(root.size - self.mouse-y + self.pressed-y); }
+        }
+        if root.locked: TouchArea { }
+    }
+
+    // The right edge of the side bar, to make that wider.
+    component Edge inherits Rectangle {
+        in-out property <length> size;
+        width: 6px;
+        Rectangle { x: 5px; width: 1px; background: Palette.border; }
+        TouchArea {
+            mouse-cursor: ew-resize;
+            moved => { root.size = clamp(root.size + self.mouse-x - self.pressed-x, 220px, 480px); }
+        }
+    }
+
     export component Pad inherits Window {
         title: root.label == "" ? "Stratapad" : (root.dirty ? "● " : "") + root.full + "  —  Stratapad";
         background: Palette.background;
@@ -207,7 +373,7 @@ slint::slint! {
         callback trouble(string);
         // The document is a former version of a file.
         in property <bool> old;
-        // The side bar shows nothing, the bookmarks or the former versions.
+        // The side bar shows nothing, the bookmarks, the former versions or the search in a folder.
         in-out property <int> panel;
         private property <length> side-width: 280px;
         in-out property <int> picked: -1;
@@ -215,7 +381,7 @@ slint::slint! {
         changed panel => {
             root.picked = -1;
             root.panel-changed();
-            if (root.panel == 0) { root.focus-document(); } else { side.focus(); }
+            if (root.panel == 0) { root.focus-document(); } else if (root.panel != 3) { side.focus(); }
         }
         in property <[MarkRow]> mark-rows;
         in property <string> marks-note;
@@ -226,7 +392,7 @@ slint::slint! {
         in-out property <bool> finding;
         in-out property <bool> replacing;
         in-out property <bool> listing;
-        out property <bool> listed: root.finding && root.listing && root.opened;
+        out property <bool> listed: root.finding && root.listing && root.opened && !root.far;
         in-out property <string> query <=> query.text;
         in-out property <bool> match-case;
         in-out property <bool> whole-word;
@@ -246,7 +412,7 @@ slint::slint! {
         // How high the reader wants the list, and what the window has room for.
         private property <length> list-wanted: 200px;
         private property <length> list-size: 200px;
-        out property <int> list-rows: max(1, floor((results.height - 38px) / root.line-height-px));
+        out property <int> list-rows: max(1, floor((root.list-size - 38px) / root.line-height-px));
         // The numbers are on the left and the rail is on the right.
         out property <int> list-cols: max(1, floor((results.width - 113px) / root.cell));
         callback find-changed();
@@ -262,9 +428,75 @@ slint::slint! {
         changed match-case => { root.find-changed(); }
         changed whole-word => { root.find-changed(); }
         changed regex => { root.find-changed(); }
-        changed finding => { root.find-changed(); }
-        changed listing => { root.find-changed(); }
-        changed list-rows => { if (root.listing) { root.find-changed(); } }
+        changed finding => {
+            if (root.finding) { root.far-next = false; }
+            root.find-changed();
+        }
+        changed listing => {
+            if (root.listing) { root.far = false; }
+            root.find-changed();
+        }
+        changed list-rows => {
+            if (root.listing) { root.find-changed(); }
+            if (root.far) { root.far-moved(); }
+        }
+        changed list-cols => { if (root.far) { root.far-moved(); } }
+        // The search in the files of a folder, and whether its list is shown.
+        in-out property <bool> far;
+        // F3 goes on with that after a file of the list was opened.
+        in-out property <bool> far-next;
+        callback take-far();
+        in-out property <string> far-query <=> far-text.text;
+        in-out property <bool> far-case;
+        in-out property <bool> far-word;
+        in-out property <bool> far-regex;
+        in-out property <string> far-folder;
+        in-out property <string> far-names <=> names.text;
+        in-out property <bool> far-deep: true;
+        in-out property <bool> far-tracked: true;
+        in-out property <string> far-most <=> most.text;
+        in property <string> far-note;
+        // Where the results are from. The reader may have picked another folder since.
+        in property <string> far-place;
+        in property <bool> far-wrong;
+        in property <bool> far-busy;
+        in property <[Hit]> far-hits;
+        in-out property <int> far-first;
+        in property <int> far-start;
+        in property <int> far-total;
+        in-out property <int> far-current: -1;
+        // What is less often needed.
+        private property <bool> far-more;
+        callback hunt();
+        callback stop-hunt();
+        callback far-moved();
+        callback far-ready();
+        callback use-far(int);
+        callback export-far();
+        callback pick-far();
+        // The folder of the document is the first one to look at.
+        callback open-far();
+        changed far => {
+            if (root.far) { root.listing = false; root.far-moved(); }
+            root.find-changed();
+        }
+        public function open-hunt() {
+            if (root.selection != "") { far-text.text = root.far-regex ? root.escape(root.selection) : root.selection; }
+            root.open-far();
+            root.panel = 3;
+            far-text.focus();
+            far-text.select-all();
+        }
+        public function focus-far() { far-results.focus(); }
+        function scroll-far(row: int) {
+            root.far-first = clamp(row, 0, max(0, root.far-total - root.list-rows));
+            root.far-moved();
+        }
+        function go-far(row: int) {
+            if (root.far-total == 0) { return; }
+            root.far-current = clamp(row, 0, root.far-total - 1);
+            root.scroll-far(clamp(root.far-first, root.far-current - root.list-rows + 1, root.far-current));
+        }
         public function open-find(replace: bool) {
             if (root.selection != "") { query.text = root.regex ? root.escape(root.selection) : root.selection; }
             root.finding = true;
@@ -281,6 +513,8 @@ slint::slint! {
             root.focus-document();
         }
         function step-find(forward: bool) {
+            // Go on with what was found in the folder.
+            if (root.far && (query.text == "" || (root.far-next && !root.finding))) { root.take-far(); }
             if (query.text == "") { root.open-find(false); return; }
             root.finding = true;
             root.find-next(forward);
@@ -438,9 +672,9 @@ slint::slint! {
         out property <bool> adjustable: root.free && !root.starting;
         // These shortcuts belong to the line number field while it is in use.
         private property <bool> text-keys: root.ready && root.free && !root.digits && !root.searching;
-        private property <bool> searching: query.has-focus || other.has-focus;
+        private property <bool> searching: query.has-focus || other.has-focus || far-text.has-focus || names.has-focus || most.has-focus;
         // What a list has the keys for is not the selection in the text.
-        private property <bool> on-list: results.has-focus || side.has-focus;
+        private property <bool> on-list: results.has-focus || far-results.has-focus || side.has-focus;
         // An input method is at work in one of the fields.
         in property <bool> drafting;
         callback bypass-ime();
@@ -508,7 +742,12 @@ slint::slint! {
                 if root.mac: MenuItem { enabled: root.opened && root.free; title: "下一筆"; shortcut: @keys(Control + G); activated => { root.step-find(true); } }
                 if root.mac: MenuItem { enabled: root.opened && root.free; title: "上一筆"; shortcut: @keys(Control + Shift + G); activated => { root.step-find(false); } }
                 MenuItem { enabled: root.opened && root.free; title: "列出全部"; activated => { root.list-all(); } }
-                MenuItem { enabled: root.listed && root.list-total > 0 && root.free; title: "匯出搜尋結果…"; activated => { root.export(); } }
+                MenuItem { enabled: root.free; title: "在資料夾中搜尋…"; shortcut: @keys(Control + Shift + F); activated => { root.open-hunt(); } }
+                MenuItem {
+                    enabled: (root.far ? root.far-total > 0 : root.listed && root.list-total > 0) && root.free;
+                    title: "匯出搜尋結果…";
+                    activated => { if (root.far) { root.export-far(); } else { root.export(); } }
+                }
                 MenuSeparator { }
                 if !root.mac: MenuItem { enabled: root.opened && root.free; title: "取代…"; shortcut: @keys(Control + H); activated => { root.open-find(true); } }
                 if root.mac: MenuItem { enabled: root.opened && root.free; title: "取代…"; shortcut: @keys(Control + Alt + F); activated => { root.open-find(true); } }
@@ -716,9 +955,10 @@ slint::slint! {
             HorizontalLayout {
             vertical-stretch: 1;
             side := FocusScope {
-                width: root.panel == 0 ? 0px : root.side-width;
-                visible: root.panel != 0;
-                enabled: root.panel != 0;
+                property <bool> open: root.panel == 1 || root.panel == 2;
+                width: self.open ? root.side-width : 0px;
+                visible: self.open;
+                enabled: self.open;
                 property <int> count: root.panel == 1 ? root.mark-rows.length : root.versions.length;
                 function use() {
                     if (root.picked < 0 || root.picked >= self.count) { return; }
@@ -774,12 +1014,79 @@ slint::slint! {
                         Button { text: "還原…"; enabled: root.picked >= 0 && root.picked < root.versions.length; clicked => { root.restore-version(root.picked); } }
                     }
                 }
-                Rectangle { x: parent.width - 1px; width: 1px; background: Palette.border; }
-                TouchArea {
-                    x: parent.width - 6px; width: 6px;
-                    mouse-cursor: ew-resize;
-                    moved => { root.side-width = clamp(root.side-width + self.mouse-x - self.pressed-x, 220px, 480px); }
+                Edge { x: parent.width - 6px; size <=> root.side-width; }
+            }
+            // It keeps its fields while it is closed.
+            hunter := FocusScope {
+                property <bool> open: root.panel == 3;
+                width: self.open ? root.side-width : 0px;
+                visible: self.open;
+                enabled: self.open;
+                focus-on-tab-navigation: false;
+                focus-on-click: false;
+                function search() {
+                    if (far-text.text == "") { far-text.focus(); } else { root.hunt(); }
                 }
+                key-pressed(ev) => {
+                    if (ev.text == Key.Escape) { root.panel = 0; return accept; }
+                    reject
+                }
+                Rectangle { background: Palette.background; }
+                ScrollView {
+                    y: 0px;
+                    width: parent.width - 6px;
+                    height: parent.height - mistake.height;
+                    content-width: self.width;
+                    content-height: max(self.height, form.preferred-height);
+                    form := VerticalLayout {
+                        x: 0px; y: 0px; width: hunter.width - 6px;
+                        padding: 8px; spacing: 8px; alignment: start;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Text { text: "在資料夾中搜尋"; font-weight: 600; font-size: 15px; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; min-width: 0px; }
+                            Button { text: "關閉"; clicked => { root.panel = 0; } }
+                        }
+                        far-text := LineEdit { enabled: hunter.open; placeholder-text: "搜尋文字"; accepted => { hunter.search(); } }
+                        HorizontalLayout {
+                            spacing: 4px; alignment: start;
+                            Chip { text: "Aa"; name: "區分大小寫"; toggles: true; on: root.far-case; clicked => { root.far-case = !root.far-case; } }
+                            Chip { text: "整字"; name: "只找完整的字"; toggles: true; on: root.far-word; clicked => { root.far-word = !root.far-word; } }
+                            Chip { text: ".*"; name: "正規表示式"; toggles: true; on: root.far-regex; clicked => { root.far-regex = !root.far-regex; } }
+                        }
+                        Text { text: "搜尋範圍（磁碟檔案）"; font-weight: 600; }
+                        if root.far-folder != "": Text { text: root.far-folder; wrap: char-wrap; }
+                        Button { text: root.far-folder == "" ? "選擇資料夾…" : "更換資料夾…"; clicked => { root.pick-far(); } }
+                        names := LineEdit { enabled: hunter.open; placeholder-text: "檔名，例如 *.cs;*.log"; accepted => { hunter.search(); } }
+                        CheckBox { text: "包含子資料夾"; checked <=> root.far-deep; }
+                        CheckBox { text: "遵循 .gitignore"; checked <=> root.far-tracked; }
+                        Chip { text: root.far-more ? "▲ 進階選項" : "▼ 進階選項"; name: self.text; toggles: true; on: root.far-more; clicked => { root.far-more = !root.far-more; } }
+                        HorizontalLayout {
+                            property <bool> open: root.far-more;
+                            height: self.open ? 32px : 0px;
+                            visible: self.open;
+                            spacing: 6px;
+                            Text { text: "略過大於（MB）"; vertical-alignment: center; }
+                            most := LineEdit { enabled: hunter.open && root.far-more; text: "100"; input-type: number; placeholder-text: "不限"; horizontal-stretch: 1; accepted => { hunter.search(); } }
+                        }
+                        Button { primary: true; text: root.far-busy ? "停止" : "搜尋"; enabled: root.far-busy || far-text.text != ""; clicked => { if (root.far-busy) { root.stop-hunt(); } else { hunter.search(); } } }
+                        if root.far-note != "" && !root.far-wrong && root.far-place != root.far-folder: Text { text: "以下是 " + root.far-place + " 的結果"; wrap: char-wrap; }
+                        if root.far-note != "" && !root.far-wrong: Text { text: root.far-note; wrap: word-wrap; }
+                        if !root.far && root.far-total > 0: Button { text: "顯示搜尋結果"; clicked => { root.far = true; } }
+                        Text { text: "只搜尋磁碟上的檔案，不含尚未儲存的修改。二進位檔會略過。"; wrap: word-wrap; opacity: 0.8; }
+                    }
+                }
+                // What is wrong shows wherever the fields are scrolled to.
+                mistake := Rectangle {
+                    visible: root.far-wrong;
+                    y: parent.height - self.height;
+                    width: parent.width - 6px;
+                    height: self.visible ? min(told.preferred-height + 16px, max(parent.height / 2, 60px)) : 0px;
+                    background: Palette.alternate-background;
+                    clip: true;
+                    told := Text { x: 8px; y: 8px; width: parent.width - 16px; text: root.far-wrong ? root.far-note : ""; wrap: word-wrap; font-weight: 600; }
+                }
+                Edge { x: parent.width - 6px; size <=> root.side-width; }
+                if root.composing: TouchArea { }
             }
             view := Rectangle {
                 horizontal-stretch: 1; clip: true;
@@ -899,6 +1206,7 @@ slint::slint! {
                         alignment: center; spacing: 8px;
                         Button { primary: true; text: root.mac ? "開啟檔案   ⌘O" : "開啟檔案   Ctrl+O"; clicked => { root.open-file(); } }
                         Button { text: root.mac ? "新增文件   ⌘N" : "新增文件   Ctrl+N"; clicked => { root.new-file(); } }
+                        Button { text: "在資料夾中搜尋"; clicked => { root.open-hunt(); } }
                     }
                     if root.recent.length > 0: Text { horizontal-alignment: center; font-weight: 600; text: "最近開啟"; }
                     if root.recent.length > 0: HorizontalLayout {
@@ -937,79 +1245,44 @@ slint::slint! {
                 }
             }
             }
-            results := FocusScope {
-                height: root.listed ? root.list-size : 0px;
-                visible: root.listed;
-                enabled: root.listed;
-                key-pressed(ev) => {
-                    if (ev.text == Key.Escape) { root.listing = false; root.focus-document(); return accept; }
-                    if (ev.text == Key.Return) { root.focus-document(); return accept; }
-                    if (ev.text == Key.DownArrow) { root.go-row(root.list-current + 1); return accept; }
-                    if (ev.text == Key.UpArrow) { root.go-row(root.list-current - 1); return accept; }
-                    if (ev.text == Key.PageDown) { root.go-row(max(root.list-current, 0) + root.list-rows); return accept; }
-                    if (ev.text == Key.PageUp) { root.go-row(root.list-current - root.list-rows); return accept; }
-                    if (ev.text == Key.Home) { root.go-row(0); return accept; }
-                    if (ev.text == Key.End) { root.go-row(root.list-total - 1); return accept; }
-                    reject
-                }
-                Rectangle { background: Palette.background; }
-                HorizontalLayout {
-                    y: 2px; height: 34px; padding-left: 12px; padding-right: 8px; padding-top: 2px; padding-bottom: 2px; spacing: 6px;
-                    Text { text: "搜尋結果"; font-weight: 600; vertical-alignment: center; }
-                    Text { text: root.list-total == 0 ? root.find-note : root.list-lines + " 行   ·   " + root.find-note; vertical-alignment: center; overflow: elide; min-width: 0px; horizontal-stretch: 1; }
-                    Chip { text: "匯出…"; name: "匯出搜尋結果"; enabled: root.list-total > 0; clicked => { root.export(); } }
-                    if root.find-busy: Chip { text: "停止"; name: "停止搜尋"; clicked => { root.stop-search(); } }
-                    Chip { text: "×"; name: "關閉搜尋結果"; clicked => { root.listing = false; root.focus-document(); } }
-                }
-                found := Rectangle {
-                    y: 38px; height: parent.height - 38px; clip: true;
-                    TouchArea {
-                        property <length> turned;
-                        scroll-event(event) => {
-                            self.turned += event.delta-y;
-                            let lines = round(self.turned / 20px);
-                            self.turned -= lines * 20px;
-                            if (lines != 0) { root.scroll-list(root.list-first - lines); }
-                            accept
-                        }
-                    }
-                    for hit[i] in root.hits: Rectangle {
-                        y: i * root.line-height-px; height: root.line-height-px;
-                        background: root.list-start + i == root.list-current ? #1a9c8f40 : over.has-hover ? Palette.alternate-background : transparent;
-                        accessible-role: list-item;
-                        accessible-label: "第 " + hit.line + " 行 " + hit.content;
-                        accessible-item-selected: root.list-start + i == root.list-current;
-                        accessible-action-default => { root.go-row(root.list-start + i); }
-                        for spot in hit.spots: Rectangle {
-                            x: 96px + root.cell * spot.from; width: max(2px, root.cell * (spot.to - spot.from)); background: root.surface.found;
-                        }
-                        Text {
-                            x: 0px; width: 84px; font-family: root.mono; font-size: 14px;
-                            horizontal-alignment: right; vertical-alignment: center;
-                            color: Palette.foreground; opacity: 0.7; text: hit.line;
-                        }
-                        for run in root.runs(hit.content): Text {
-                            x: 96px + root.cell * run.column;
-                            font-family: run.control ? control-measure.font-family : run.wide ? root.cjk : root.mono;
-                            font-size: run.control ? root.control-size : run.wide ? 2 * root.cell : 16px;
-                            horizontal-alignment: left; vertical-alignment: center; color: Palette.foreground; text: run.content;
-                        }
-                        over := TouchArea { clicked => { results.focus(); root.go-row(root.list-start + i); } }
-                    }
-                }
-                Rail {
-                    x: parent.width - 17px; y: 38px; width: 17px; height: parent.height - 38px;
-                    visible: root.list-total > root.list-rows;
-                    fraction: root.list-first / max(1, root.list-total - root.list-rows);
-                    seek(f) => { root.scroll-list(round(f * (root.list-total - root.list-rows))); }
-                }
-                Rectangle { y: 0px; height: 1px; background: Palette.border; }
-                TouchArea {
-                    y: 0px; height: 6px;
-                    mouse-cursor: ns-resize;
-                    moved => { root.size-list(root.list-size - self.mouse-y + self.pressed-y); }
-                }
-                if root.composing: TouchArea { }
+            results := Results {
+                open: root.listed;
+                size: root.list-size;
+                hits: root.hits; start: root.list-start; total: root.list-total; current: root.list-current;
+                first: root.list-first; shown: root.list-rows;
+                note: root.list-total == 0 ? root.find-note : root.list-lines + " 行   ·   " + root.find-note;
+                busy: root.find-busy; locked: root.composing;
+                mono: root.mono; cjk: root.cjk; control-font: control-measure.font-family;
+                line-size: root.line-height-px; cell: root.cell; control: root.control-size; mark: root.surface.found;
+                runs(s) => { root.runs(s) }
+                scroll(row) => { root.scroll-list(row); }
+                go(row) => { root.go-row(row); }
+                use(row) => { root.go-row(row); }
+                enter => { root.focus-document(); }
+                close => { root.listing = false; root.focus-document(); }
+                stop => { root.stop-search(); }
+                export => { root.export(); }
+                resize(size) => { root.size-list(size); }
+            }
+            // The same for the files of a folder. Going through it opens nothing.
+            far-results := Results {
+                open: root.far;
+                size: root.list-size;
+                hits: root.far-hits; start: root.far-start; total: root.far-total; current: root.far-current;
+                first: root.far-first; shown: root.list-rows;
+                note: root.far-wrong ? "" : root.far-note; place: root.far-place;
+                busy: root.far-busy; locked: root.composing;
+                mono: root.mono; cjk: root.cjk; control-font: control-measure.font-family;
+                line-size: root.line-height-px; cell: root.cell; control: root.control-size; mark: root.surface.found;
+                runs(s) => { root.runs(s) }
+                scroll(row) => { root.scroll-far(row); }
+                go(row) => { root.go-far(row); }
+                use(row) => { root.go-far(row); root.use-far(row); self.focus(); }
+                enter => { if (root.far-current >= 0) { root.go-far(root.far-current); root.use-far(root.far-current); } }
+                close => { root.far = false; root.focus-document(); }
+                stop => { root.stop-hunt(); }
+                export => { root.export-far(); }
+                resize(size) => { root.size-list(size); }
             }
             Rectangle {
                 height: 38px; background: Palette.alternate-background;
@@ -1037,7 +1310,7 @@ slint::slint! {
                 TouchArea { }
                 VerticalLayout {
                     alignment: center; spacing: 12px;
-                    Text { text: "Stratapad   ·   M5"; horizontal-alignment: center; font-size: 22px; }
+                    Text { text: "Stratapad   ·   M6"; horizontal-alignment: center; font-size: 22px; }
                     AboutSlint { height: 112px; }
                     HorizontalLayout {
                         alignment: center;

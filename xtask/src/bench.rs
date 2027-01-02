@@ -2,11 +2,14 @@ use super::file_error;
 use std::{
     io,
     path::Path,
-    sync::{Mutex, atomic::AtomicBool},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Instant,
 };
 use stratapad_core::{Buffer, Edit, Expected, FileSource, Snapshot};
-use stratapad_search::{Matches, Options, Query};
+use stratapad_search::{Found, Matches, Names, Options, Query, Scope, Tally};
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -141,6 +144,57 @@ pub fn search(
         doc.bytes(),
         found.total(),
         found.rows(),
+    )
+}
+
+/// Search the files below a folder like the app does, and tell when the first
+/// one with a match was there.
+pub fn files(folder: &Path, text: &str, names: &str, mut out: impl io::Write) -> io::Result<()> {
+    #[cfg(not(windows))]
+    let private_bytes = || io::Result::Ok(0_usize);
+    let bad = |e: String| io::Error::new(io::ErrorKind::InvalidInput, e);
+    let query = Query::new(text, Options::default()).map_err(|e| bad(e.to_string()))?;
+    let scope = Scope {
+        folder: folder.into(),
+        names: Names::new(folder, names, |_| None).map_err(bad)?,
+        deep: true,
+        tracked: true,
+        most: Some(100 * 1024 * 1024),
+    };
+    let tally = Tally::default();
+    // The files stay in memory, as in the list of the app.
+    let found = Mutex::new((Vec::new(), None, 0));
+    let before = private_bytes()?;
+    let start = Instant::now();
+    let each = |next| {
+        let mut found = found.lock().expect("files");
+        match next {
+            Found::File(file) => {
+                let now = || start.elapsed().as_secs_f64() * 1000.;
+                found.1.get_or_insert_with(now);
+                found.0.push(file);
+            }
+            Found::Failed(_) => found.2 += 1,
+        }
+    };
+    query
+        .files(&scope, &AtomicBool::new(false), &tally, each)
+        .map_err(|e| file_error("search", folder, e))?;
+    let elapsed = start.elapsed().as_secs_f64() * 1000.;
+    let kept = if cfg!(windows) {
+        private_bytes()?.saturating_sub(before).to_string()
+    } else {
+        "unavailable".into()
+    };
+    let (files, first, failed) = found.into_inner().expect("files");
+    let first = first.map_or("none".into(), |ms| format!("{ms:.3}"));
+    writeln!(
+        out,
+        "files={} binary={} matches={} found_files={} failed={failed} first_ms={first} search_ms={elapsed:.3} kept_bytes={kept}",
+        tally.files.load(Ordering::Relaxed),
+        tally.binary.load(Ordering::Relaxed),
+        tally.matches.load(Ordering::Relaxed),
+        files.len(),
     )
 }
 

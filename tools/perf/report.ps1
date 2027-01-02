@@ -46,6 +46,22 @@ function Add-UiBudget($Report) {
     $Report.SlowUi = @($Report.OverBudget | Where-Object { $_.Ms -ge 8 })
 }
 
+# One-sided Fisher exact test: how likely the viewer has at least this many over
+# the limit when it is no worse than the control.
+function Get-FisherP([int]$Over, [int]$Count, [int]$ControlOver, [int]$ControlCount) {
+    $total = $Count + $ControlCount
+    $all = $Over + $ControlOver
+    # Logarithms of the factorials, which are far too large themselves.
+    $log = New-Object double[] ($total + 1)
+    for ($i = 1; $i -le $total; $i++) { $log[$i] = $log[$i-1] + [math]::Log($i) }
+    $fixed = $log[$all] + $log[$total-$all] + $log[$Count] + $log[$ControlCount] - $log[$total]
+    $p = 0.0
+    for ($k = $Over; $k -le [math]::Min($all, $Count); $k++) {
+        $p += [math]::Exp($fixed - $log[$k] - $log[$all-$k] - $log[$Count-$k] - $log[$ControlCount-$all+$k])
+    }
+    [math]::Min(1.0, $p)
+}
+
 # Pages over a limit against a fixed 2 ms computation that ran around every round.
 function Get-ControlVerdict([object[]]$Runs, [object[]]$Segments) {
     if ($Segments.Count -ne $Runs.Count + 1) { throw 'Incomplete control' }
@@ -56,6 +72,12 @@ function Get-ControlVerdict([object[]]$Runs, [object[]]$Segments) {
     $over = @($samples | Where-Object { $_ -ge 16000000 }).Count
     $pages = ($Runs | ForEach-Object { $_.Frames } | Measure-Object -Sum).Sum
     $pagesOver = ($Runs | ForEach-Object { $_.OverPages.Count + $_.SlowUi.Count } | Measure-Object -Sum).Sum
+    # Unpaired read-ahead leaves the page totals unknown. Work besides the pages
+    # can make more over the limit than there are pages.
+    $p = $null
+    if (!@($Runs | Where-Object { $_.UnpairedPrefetch }).Count) {
+        $p = Get-FisherP ([math]::Min($pagesOver, $pages)) $pages $over $samples.Count
+    }
     $intervals = ($Runs | ForEach-Object { [int]$_['DisplayIntervals'] } | Measure-Object -Sum).Sum
     $long = ($Runs | ForEach-Object { [int]$_['DisplayLongIntervals'] } | Measure-Object -Sum).Sum
     [ordered]@{
@@ -67,8 +89,7 @@ function Get-ControlVerdict([object[]]$Runs, [object[]]$Segments) {
         DisplayLongPercent=$(if ($intervals) { 100*$long/$intervals })
         # The control never excuses a stall. Each one needs its own cause.
         DisplayStalls=$(if ($intervals) { ($Runs | ForEach-Object { @($_['DisplayStalls'] | Where-Object { $_ }).Count } | Measure-Object -Sum).Sum })
-        # Unpaired read-ahead leaves the page totals unknown.
-        PageLimitMet=$(if (!@($Runs | Where-Object { $_.UnpairedPrefetch }).Count) { $pagesOver*$samples.Count -le $over*$pages })
+        PageLimitP=$p; PageLimitMet=$(if ($null -ne $p) { $p -ge .05 })
     }
 }
 

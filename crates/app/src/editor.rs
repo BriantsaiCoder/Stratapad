@@ -1,5 +1,8 @@
 //! Caret, selection and the editing commands of one document.
-use crate::{platform, viewer::Find};
+use crate::{
+    platform,
+    viewer::{Find, Goal},
+};
 use std::{
     io,
     ops::Range,
@@ -79,6 +82,8 @@ pub enum Command {
     ReplaceAll(Swap),
     /// Go to a row in the list of matches, which was this version.
     GoMatch(usize, u64),
+    /// Go to a match that the search in a folder found.
+    Show(Goal),
     /// Stop searching, replacing or exporting.
     StopSearch,
     /// Write the lines with a match to a file. If there is one already, it has
@@ -129,7 +134,7 @@ impl Command {
     pub fn reveals(&self) -> bool {
         let moves = matches!(self, Self::Go { .. } | Self::Point { .. });
         let edits = self.edits() && !matches!(self, Self::ReplaceAll(_));
-        edits || moves || matches!(self, Self::NextMark { .. } | Self::Reveal)
+        edits || moves || matches!(self, Self::NextMark { .. } | Self::Reveal | Self::Show(_))
     }
 }
 

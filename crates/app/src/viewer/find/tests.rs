@@ -373,7 +373,7 @@ fn the_list_is_exported_with_line_numbers() {
     // Where the former file went is told even after a stop.
     let (kept, source) = ("kept.old".into(), io::ErrorKind::AlreadyExists.into());
     let moved = SaveError::Moved { kept, source };
-    desk.doc.exported(Err(moved), &path, "", true);
+    exported(Err(moved), &path, "", true, |told| desk.doc.tell(told));
     assert!(desk.doc.take_notice().unwrap().contains("kept.old"));
     let nowhere = desk.dir.path().join("gone/out.txt");
     let told = desk.run(export(&nowhere, false)).notice.unwrap();
@@ -1317,6 +1317,143 @@ fn a_part_of_a_match_is_not_replaced() {
     assert_eq!(desk.doc.caret.range(), 2..2);
     desk.next(true);
     assert_eq!(desk.doc.caret.range(), 0..3);
+}
+
+/// What a search in the folder found at this place of the file.
+fn goal(doc: &Document, line: u64, at: Range<u64>) -> Goal {
+    Goal {
+        at,
+        near: Near {
+            line,
+            at: 0,
+            bytes: doc.stamp.bytes,
+            modified: doc.stamp.modified,
+        },
+        encoding: doc.encoding(),
+        find: find("hit", Options::default()).unwrap(),
+    }
+}
+
+#[test]
+fn a_match_in_a_file_that_was_converted_is_not_looked_for_at_its_place() {
+    let chinese = b"\xa4\xa4\xa4\xe5\xb4\xfa\xb8\xd5\xa4\xba\xaee\xa1A\xb3o\xacO\xa4\x40\xad\xd3\xc0\xc9\xae\xd7\xa1C";
+    let mut desk = Desk::new([chinese, &b"hit, and more\n"[..]].concat());
+    assert_eq!(desk.settle().encoding, "Big5");
+    desk.run(Command::Insert("😀".into()));
+    desk.run(Command::Save(crate::editor::Save {
+        utf8: true,
+        ..Default::default()
+    }));
+    while desk.doc.saving() {
+        desk.settle();
+    }
+    assert!(!desk.doc.unsaved() && desk.doc.encoding() == "UTF-8");
+    let now = fs::read_to_string(desk.dir.path().join("a.txt")).unwrap();
+    let at = now.find("hit").unwrap() as u64;
+    let hit = goal(&desk.doc, 1, at..at + 3);
+    let told = "文件編輯過，已移到原本的行號。重新載入後可移到符合的文字。";
+    assert_eq!(desk.doc.other_than(&hit), told);
+    desk.run(Command::Show(hit));
+    assert!(desk.doc.caret.range().is_empty());
+}
+
+#[test]
+fn a_match_of_the_folder_stays_while_the_document_looks_for_something_else() {
+    let mut desk = Desk::new("no\nhit\nmore\n");
+    desk.look("more", Options::default());
+    let mut hit = goal(&desk.doc, 2, 3..6);
+    // The log went on after the search in the folder.
+    hit.near.bytes -= 5;
+    desk.run(Command::Show(hit));
+    assert_eq!(desk.doc.caret.range(), 3..6);
+    let mut gone = goal(&desk.doc, 3, 7..10);
+    gone.near.bytes -= 5;
+    desk.run(Command::Show(gone));
+    assert_eq!(desk.doc.caret.range(), 7..7);
+}
+
+#[test]
+fn a_match_from_the_folder_is_replaced_only_if_the_document_has_it_too() {
+    let mut desk = Desk::new("abc d");
+    desk.look(r"\w+", regex());
+    let part = goal(&desk.doc, 1, 1..3);
+    desk.run(Command::Show(part));
+    assert_eq!(desk.doc.caret.range(), 1..3);
+    desk.run(Command::ReplaceNext(desk.swap("x"), ROWS));
+    assert_eq!(desk.text(), "abc d");
+    let whole = goal(&desk.doc, 1, 0..3);
+    desk.run(Command::Show(whole));
+    desk.run(Command::ReplaceNext(desk.swap("x"), ROWS));
+    assert_eq!(desk.text(), "x d");
+}
+
+#[test]
+fn a_match_far_to_the_right_comes_into_view_once_the_index_is_there() {
+    // A file of that size is shown before its index is there.
+    let lines = "line\n".repeat(1 << 20);
+    let text = format!("{}{}hit\n{lines}", "line\n".repeat(9), "-".repeat(200));
+    let at = text.find("hit").unwrap() as u64;
+    // The reader waits, or goes on before the match can be selected.
+    for moves in [false, true] {
+        let mut desk = Desk::new(&text);
+        let hit = goal(&desk.doc, 10, at..at + 3);
+        desk.doc.run(vec![Command::Show(hit)], false).unwrap();
+        let (mut view, mut spot) = (VIEW, Spot::Line(1));
+        let mut frame = |desk: &mut Desk, top: Option<u64>| {
+            spot = top.map_or(spot, Spot::Line);
+            let cancel = AtomicBool::new(false);
+            let doc = &mut desk.doc;
+            let frame = doc.frame(view, spot, false, false, false, &cancel);
+            let frame = frame.unwrap();
+            (view.left, spot) = (frame.left, frame.spot);
+            (frame.spot, frame.left, frame.ready)
+        };
+        assert_eq!(frame(&mut desk, None), (Spot::Line(8), 0, false));
+        assert_eq!(frame(&mut desk, None), (Spot::Line(8), 0, false));
+        if moves {
+            frame(&mut desk, Some(9));
+        }
+        let start = Instant::now();
+        while desk.doc.index.is_none() {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            desk.doc.advance().unwrap();
+        }
+        assert_eq!(desk.doc.caret.range(), at..at + 3);
+        let (top, left) = if moves { (9, 0) } else { (8, 163) };
+        assert_eq!(frame(&mut desk, None), (Spot::Line(top), left, true));
+        assert_eq!(desk.doc.take_reached(), !moves);
+        // It stays wherever the reader goes from there.
+        assert_eq!(frame(&mut desk, Some(1)).0, Spot::Line(1));
+    }
+}
+
+#[test]
+fn a_match_comes_into_view_although_its_first_page_was_given_up() {
+    let lines = "line\n".repeat(1 << 20);
+    let text = format!("{}{}hit\n{lines}", "line\n".repeat(9), "-".repeat(200));
+    let at = text.find("hit").unwrap() as u64;
+    // The page is stopped, or the window gets it after the index is there.
+    for stopped in [true, false] {
+        let mut desk = Desk::new(&text);
+        let hit = goal(&desk.doc, 10, at..at + 3);
+        desk.doc.run(vec![Command::Show(hit)], false).unwrap();
+        let (asked, go) = (Spot::Line(10), AtomicBool::new(false));
+        let doc = &mut desk.doc;
+        let first = doc.frame(VIEW, asked, false, false, false, &AtomicBool::new(stopped));
+        assert_eq!(first.is_err(), stopped);
+        // This one starts the index, if the first did not come that far.
+        if stopped {
+            let page = doc.frame(VIEW, asked, false, false, false, &go).unwrap();
+            assert_eq!((page.spot, page.ready), (Spot::Line(8), false));
+        }
+        let start = Instant::now();
+        while doc.index.is_none() {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            doc.advance().unwrap();
+        }
+        let page = doc.frame(VIEW, asked, false, false, false, &go).unwrap();
+        assert_eq!((page.spot, page.left), (Spot::Line(8), 163));
+    }
 }
 
 #[test]

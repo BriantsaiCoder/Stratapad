@@ -30,6 +30,8 @@ use std::{
 use stratapad_search::Options;
 use stratapad_session::{Entry, Session, Settings, Store, Version, fold};
 
+mod hunt;
+
 const MARKS: i32 = 1;
 const HISTORY: i32 = 2;
 /// How long the old page may stay while another tab is read.
@@ -138,6 +140,7 @@ struct State {
     untold: Vec<String>,
     /// Whether this window writes the session.
     keeps: bool,
+    hunt: hunt::Hunt,
 }
 
 /// Take what the reader of this tab has not been told yet.
@@ -186,19 +189,24 @@ pub struct Shell {
     done: Cell<bool>,
 }
 
-/// Take over from the window what to look for.
-fn look(ui: &Pad, req: &mut Request) {
-    let find = ui.get_finding().then(|| Find {
-        text: ui.get_query().into(),
-        options: Options {
-            case: ui.get_match_case(),
-            word: ui.get_whole_word(),
-            regex: ui.get_regex(),
-        },
-    });
+/// Take over from the window what to look for. Without the search bar that is
+/// what was looked for in a folder, as long as its list is there.
+fn look(ui: &Pad, req: &mut Request, hunted: Option<Arc<Find>>) {
+    let find = if ui.get_finding() {
+        Some(Arc::new(Find {
+            text: ui.get_query().into(),
+            options: Options {
+                case: ui.get_match_case(),
+                word: ui.get_whole_word(),
+                regex: ui.get_regex(),
+            },
+        }))
+    } else {
+        hunted.filter(|_| ui.get_far())
+    };
     let mut first = req.list.map_or(0, |list| list.first);
-    if req.find.as_deref() != find.as_ref() {
-        req.find = find.map(Arc::new);
+    if req.find != find {
+        req.find = find;
         first = 0;
     }
     let rows = ui.get_list_rows().clamp(1, 512) as usize;
@@ -472,28 +480,24 @@ impl Shell {
 
     pub fn open(&self, path: PathBuf) {
         let path = std::path::absolute(&path).unwrap_or(path);
-        let front = self.active();
-        // What could not be read before may be there now. A text that somebody
-        // edited stays, because it may exist nowhere else.
-        let failed = |tab: &mut Tab| {
-            let req = tab.request();
-            req.told.is_some() && req.typed == 0
-        };
-        let again = self.find(&path) == Some(front) && self.with(front, failed) == Some(true);
         self.open_entry(Entry {
             path,
             top: 1,
             caret: (1, 0),
             ..Entry::default()
         });
-        if again {
-            self.reload(String::new());
-        }
     }
 
     fn open_entry(&self, entry: Entry) {
         let path = entry.path.clone();
-        let known = self.find(&path);
+        let (front, known) = (self.active(), self.find(&path));
+        // What could not be read before may be there now. A text that somebody
+        // edited stays, because it may exist nowhere else.
+        let failed = |tab: &mut Tab| {
+            let req = tab.request();
+            req.told.is_some() && req.typed == 0
+        };
+        let again = known == Some(front) && self.with(front, failed) == Some(true);
         let id = known.unwrap_or_else(|| {
             let mut request = Request::initial(self.start);
             request.resume(entry);
@@ -502,6 +506,9 @@ impl Shell {
         Session::opened(&mut self.state.borrow_mut().recent, &path);
         self.select(id);
         self.refresh();
+        if again {
+            self.reload(String::new());
+        }
     }
 
     fn find(&self, path: &Path) -> Option<i32> {
@@ -549,7 +556,7 @@ impl Shell {
             req.view.rows = ui.get_rows().clamp(1, 512) as usize;
             req.view.width = ui.get_cols().clamp(1, 2048) as usize;
             req.listing = ui.get_panel() == MARKS;
-            look(&ui, &mut req);
+            look(&ui, &mut req, state.hunt.find.clone());
             req.show();
             ui.set_dirty(req.unsaved());
             ui.set_old(req.origin.is_some());
@@ -889,7 +896,10 @@ impl Shell {
     fn show_nothing(&self) {
         let Some(ui) = self.ui() else { return };
         clear(&ui);
-        ui.set_panel(0);
+        // The search in a folder needs no document.
+        if matches!(ui.get_panel(), MARKS | HISTORY) {
+            ui.set_panel(0);
+        }
         ui.set_ready(false);
         ui.set_editable(false);
         ui.set_dirty(false);
@@ -923,6 +933,7 @@ impl Shell {
             stop_reads(&tab.requests, &tab.wake);
             threads.push(tab.thread);
         }
+        threads.extend(state.hunt.close());
         threads
     }
 
@@ -1196,6 +1207,7 @@ impl Shell {
         let entered = Instant::now();
         let Some(ui) = self.ui() else { return false };
         let mut state = self.state.borrow_mut();
+        let hunted = state.hunt.find.clone();
         let Some(tab) = state.tab_mut(id) else {
             return false;
         };
@@ -1210,7 +1222,7 @@ impl Shell {
         }
         req.view.rows = ui.get_rows().clamp(1, 512) as usize;
         req.view.width = ui.get_cols().clamp(1, 2048) as usize;
-        look(&ui, &mut req);
+        look(&ui, &mut req, hunted);
         let layout = matches!(action, Action::Move(0) | Action::Find | Action::List(_));
         let mut command = None;
         // The numbered page on screen.
@@ -1291,6 +1303,7 @@ impl Shell {
             Action::Do(next) => {
                 // Selecting everything must not lead away from what is being read.
                 req.reveal = next != Command::SelectAll && (req.reveal || next.reveals());
+                req.follow &= !matches!(next, Command::Show(_));
                 command = Some(next);
             }
             Action::Page(rows, select) => {
@@ -1424,29 +1437,13 @@ impl Shell {
             return self.tell("文件還沒顯示，沒有匯出。請等文件顯示後再試。");
         };
         let asked = Instant::now();
-        // The dialog runs its own event loop, so hold nothing here.
-        match platform::pick(ui.window(), Some(&path)) {
-            Ok(Some(path)) => {
-                let path = std::path::absolute(&path).unwrap_or(path);
-                if self.find(&path).is_some() {
-                    self.tell("沒有匯出，因為這個檔案開啟在分頁中。請選擇其他檔名。");
-                } else if self.active() == id
-                    && self.with(id, |tab| tab.request().generation) == Some(generation)
-                {
-                    let state = self.state.borrow();
-                    let open = state
-                        .tabs
-                        .iter()
-                        .filter_map(|tab| tab.request().path.clone());
-                    let open = open.collect();
-                    drop(state);
-                    self.submit(Action::Do(Command::Export { path, asked, open }));
-                } else {
-                    self.tell("文件已經更換，沒有匯出。請再試一次。");
-                }
+        if let Some((path, open)) = self.pick_list(&ui, &path) {
+            let same = |tab: &mut Tab| tab.request().generation == generation;
+            if self.active() == id && self.with(id, same) == Some(true) {
+                self.submit(Action::Do(Command::Export { path, asked, open }));
+            } else {
+                self.tell("文件已經更換，沒有匯出。請再試一次。");
             }
-            Ok(None) => {}
-            Err(()) => self.tell("無法開啟另存新檔視窗，沒有匯出。"),
         }
         ui.invoke_focus_document();
     }

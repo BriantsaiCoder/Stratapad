@@ -3,6 +3,7 @@
 
 #[allow(unsafe_code)]
 mod file_source;
+pub use encoding_rs::Encoding;
 pub use file_source::{Fixture, FixtureError, FixtureSource, fold, publish_fixture_dir};
 
 use unicode_segmentation::UnicodeSegmentation;
@@ -168,5 +169,6 @@ mod tests {
 mod document;
 pub use document::{
     Buffer, Change, Chunk, Drive, Edit, Eol, Excerpt, Expected, FileSource, Format, IndexJob,
-    LineIndex, Page, Replacement, Row, SaveError, Saved, Snapshot, Spot, Stamp, Viewport, spans,
+    LineIndex, Page, Replacement, Row, SaveError, Saved, Snapshot, Spot, Stamp, Viewport, endings,
+    spans, write_file,
 };

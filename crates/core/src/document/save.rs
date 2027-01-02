@@ -50,7 +50,8 @@ impl Stamp {
     }
 
     /// Describe the file, unless it changed or came to this name since then. A
-    /// link counts, too. It is an error if the disk cannot tell.
+    /// link counts, too. It is an error if the disk cannot tell. One that keeps
+    /// time in coarse steps, such as FAT, can miss a change within the last step.
     pub fn unless_new(path: &Path, since: Instant) -> io::Result<Option<Self>> {
         let stamp = Self::of(path)?;
         let new = |path: &Path| {
@@ -143,6 +144,17 @@ fn retire(backup: &Path, expected: Option<&Stamp>) -> bool {
         let _ = fs::remove_file(backup);
     }
     !foreign
+}
+
+/// Let `write` fill a new file that takes the name `path` only when it is
+/// complete. What is there now has to be what was expected.
+pub fn write_file(
+    path: &Path,
+    expected: &Expected,
+    cancel: &AtomicBool,
+    write: impl FnOnce(&mut dyn Write) -> Result<(), SaveError>,
+) -> Result<Saved, SaveError> {
+    put(path, expected, cancel, 0, |out| write(out))
 }
 
 /// Let `write` fill a new file, and give it the name `path`. It has about
@@ -262,6 +274,12 @@ pub(super) fn put(
 impl Snapshot {
     /// The unchanged content of a whole file.
     pub fn of(source: &Arc<FileSource>) -> Self {
+        Self::of_as(source, source.encoding)
+    }
+
+    /// The same if the start of the file did not tell the encoding, see
+    /// `FileSource::settled`.
+    pub fn of_as(source: &Arc<FileSource>, encoding: &'static Encoding) -> Self {
         let start = source.bom as u64;
         let whole = Piece {
             start,
@@ -270,11 +288,11 @@ impl Snapshot {
         };
         Self {
             source: source.clone(),
-            base: source.encoding,
+            base: encoding,
             added: Arc::default(),
             pieces: Arc::new((whole.len > 0).then_some(whole).into_iter().collect()),
             format: Format {
-                encoding: source.encoding,
+                encoding,
                 bom: start > 0,
             },
             counted: false,

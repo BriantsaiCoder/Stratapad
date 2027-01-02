@@ -71,6 +71,23 @@ pub fn read_error(e: &std::io::Error) -> &'static str {
     }
 }
 
+/// Why a file or folder among many could not be read, in a few words.
+pub fn unread(e: &std::io::Error) -> &'static str {
+    use std::io::ErrorKind;
+    if in_use(e) {
+        return "正由其他程式使用";
+    }
+    match e.kind() {
+        ErrorKind::NotFound => "已不存在",
+        ErrorKind::PermissionDenied => "沒有讀取權限",
+        ErrorKind::NotADirectory => "不是資料夾",
+        ErrorKind::InvalidData | ErrorKind::UnexpectedEof => "讀取時內容剛好變更",
+        // The system can say so about any file, the search only about rules.
+        ErrorKind::FileTooLarge if e.raw_os_error().is_none() => "排除規則太多，沒有套用",
+        _ => "讀取失敗，請檢查磁碟和連線",
+    }
+}
+
 #[cfg(all(test, windows))]
 #[test]
 fn sharing_conflicts_explain_retry_and_do_not_mask_other_failures() {
@@ -375,6 +392,78 @@ fn local_times_differ_from_utc_by_the_zone_only() {
     assert!((-12..=14).contains(&((day - 29) * 24 + hour - 12)));
 }
 
+/// Put letters and their marks together (NFC). A name can have them apart and
+/// still read the same.
+#[cfg(windows)]
+#[allow(unsafe_code, reason = "Text in and out of a system function")]
+pub fn compose(text: &str) -> Option<String> {
+    use windows::Win32::Globalization::{NormalizationC, NormalizeString};
+    let text: Vec<u16> = text.encode_utf16().collect();
+    // It never gets three times as long.
+    let mut whole = vec![0; text.len() * 3];
+    // SAFETY: Both are slices that are live during the call.
+    let len = unsafe { NormalizeString(NormalizationC, &text, Some(&mut whole)) };
+    let whole = whole.get(..usize::try_from(len).ok()?)?;
+    String::from_utf16(whole)
+        .ok()
+        .filter(|text| !text.is_empty())
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code, reason = "Text in and out of Core Foundation")]
+pub fn compose(text: &str) -> Option<String> {
+    use std::ffi::c_void;
+    const UTF_8: u32 = 0x0800_0100;
+    const COMPOSED: isize = 2;
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFStringCreateMutable(alloc: *const c_void, most: isize) -> *mut c_void;
+        fn CFStringAppendCharacters(text: *mut c_void, from: *const u16, len: isize);
+        fn CFStringNormalize(text: *mut c_void, form: isize);
+        fn CFStringGetLength(text: *const c_void) -> isize;
+        fn CFStringGetCString(text: *const c_void, to: *mut u8, len: isize, encoding: u32) -> u8;
+        fn CFRelease(text: *const c_void);
+    }
+    let text: Vec<u16> = text.encode_utf16().collect();
+    // SAFETY: The string is made and released here, and both buffers are live
+    // during the calls that get them along with their lengths.
+    unsafe {
+        let whole = CFStringCreateMutable(std::ptr::null(), 0);
+        if whole.is_null() {
+            return None;
+        }
+        CFStringAppendCharacters(whole, text.as_ptr(), text.len().cast_signed());
+        CFStringNormalize(whole, COMPOSED);
+        // No UTF-16 unit takes more than three bytes, and a NUL ends it.
+        let most = CFStringGetLength(whole) * 3 + 1;
+        let mut bytes = vec![0; most.cast_unsigned()];
+        let done = CFStringGetCString(whole, bytes.as_mut_ptr(), most, UTF_8) != 0;
+        CFRelease(whole);
+        let end = bytes.iter().position(|byte| *byte == 0)?;
+        bytes.truncate(end);
+        done.then(|| String::from_utf8(bytes).ok()).flatten()
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn compose(_: &str) -> Option<String> {
+    None
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn letters_and_marks_come_together() {
+    for (apart, whole) in [
+        ("cafe\u{301}.txt", "café.txt"),
+        ("\u{1112}\u{1161}\u{11ab}", "한"),
+        // Composition leaves these three apart, so the text gets longer.
+        ("\u{1d160}", "\u{1d158}\u{1d165}\u{1d16e}"),
+        ("報告\u{1f600}", "報告\u{1f600}"),
+    ] {
+        assert_eq!(compose(apart).as_deref(), Some(whole));
+    }
+}
+
 pub fn is_mac() -> bool {
     cfg!(target_os = "macos")
 }
@@ -504,7 +593,6 @@ pub fn pick(
     _: &slint::Window,
     save: Option<&std::path::Path>,
 ) -> Result<Option<std::path::PathBuf>, ()> {
-    use std::os::unix::ffi::OsStringExt;
     let mut run = std::process::Command::new("/usr/bin/osascript");
     if let Some(old) = save {
         let ask = "POSIX path of (choose file name default name (item 1 of argv))";
@@ -512,6 +600,13 @@ pub fn pick(
     } else {
         run.args(["-e", "POSIX path of (choose file)"]);
     }
+    picked(&mut run)
+}
+
+/// The path that a dialog of the system returns.
+#[cfg(target_os = "macos")]
+fn picked(run: &mut std::process::Command) -> Result<Option<std::path::PathBuf>, ()> {
+    use std::os::unix::ffi::OsStringExt;
     let output = run.output().map_err(|_| ())?;
     if !output.status.success() {
         // AppleScript reports a user cancellation as error -128.
@@ -532,6 +627,84 @@ pub fn pick(
 pub fn pick(
     _: &slint::Window,
     _: Option<&std::path::Path>,
+) -> Result<Option<std::path::PathBuf>, ()> {
+    Err(())
+}
+
+/// Ask for a folder, and begin at this one.
+#[cfg(windows)]
+#[allow(unsafe_code, reason = "System folder dialog through COM")]
+pub fn pick_folder(
+    window: &slint::Window,
+    begin: &std::path::Path,
+) -> Result<Option<std::path::PathBuf>, ()> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::{
+        Foundation::{ERROR_CANCELLED, HWND},
+        System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+            CoTaskMemFree, CoUninitialize,
+        },
+        UI::Shell::{
+            FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
+            IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
+        },
+    };
+    let owner = match window_id(window) {
+        0 => return Err(()),
+        id => HWND(id as *mut _),
+    };
+    let pick = || -> windows::core::Result<std::path::PathBuf> {
+        // SAFETY: COM is ready on this thread and the owner is live until the
+        // synchronous modal call returns. The path ends with a NUL and is freed once.
+        unsafe {
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+            let options = dialog.GetOptions()?;
+            dialog.SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR)?;
+            // Without it the system knows a better place.
+            let begin = windows::core::HSTRING::from(begin);
+            if let Ok(begin) = SHCreateItemFromParsingName::<_, _, IShellItem>(&begin, None) {
+                let _ = dialog.SetFolder(&begin);
+            }
+            dialog.Show(Some(owner))?;
+            let name = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let path = std::ffi::OsString::from_wide(name.as_wide());
+            CoTaskMemFree(Some(name.as_ptr().cast()));
+            Ok(path.into())
+        }
+    };
+    // SAFETY: This thread runs the message loop of the window. Every success is
+    // undone below, after everything from COM is gone.
+    let ready = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let picked = pick();
+    if ready.is_ok() {
+        // SAFETY: See above.
+        unsafe { CoUninitialize() };
+    }
+    match picked {
+        Ok(path) => Ok(Some(path)),
+        Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => Ok(None),
+        Err(e) => {
+            tracing::warn!("cannot ask for a folder: {e}");
+            Err(())
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn pick_folder(
+    _: &slint::Window,
+    _: &std::path::Path,
+) -> Result<Option<std::path::PathBuf>, ()> {
+    let mut run = std::process::Command::new("/usr/bin/osascript");
+    picked(run.args(["-e", "POSIX path of (choose folder)"]))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn pick_folder(
+    _: &slint::Window,
+    _: &std::path::Path,
 ) -> Result<Option<std::path::PathBuf>, ()> {
     Err(())
 }

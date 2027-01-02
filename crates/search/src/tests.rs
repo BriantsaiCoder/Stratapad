@@ -3,7 +3,7 @@ use proptest::prelude::*;
 use std::path::Path;
 use stratapad_core::{Buffer, Edit, FileSource, Viewport};
 
-static NEVER: AtomicBool = AtomicBool::new(false);
+pub(crate) static NEVER: AtomicBool = AtomicBool::new(false);
 
 fn open(text: &[u8], label: &str, check: impl FnOnce(&mut Buffer)) {
     use std::sync::atomic::AtomicU32;
@@ -26,7 +26,7 @@ fn open(text: &[u8], label: &str, check: impl FnOnce(&mut Buffer)) {
     std::fs::remove_file(path).unwrap();
 }
 
-fn query(text: &str, options: Options) -> Query {
+pub(crate) fn query(text: &str, options: Options) -> Query {
     Query::new(text, options).unwrap()
 }
 
@@ -40,12 +40,12 @@ fn all(found: &Matches) -> Vec<Range<u64>> {
     (0..found.rows()).flat_map(|row| found.row(row)).collect()
 }
 
-const PLAIN: Options = Options {
+pub(crate) const PLAIN: Options = Options {
     case: true,
     word: false,
     regex: false,
 };
-const REGEX: Options = Options {
+pub(crate) const REGEX: Options = Options {
     regex: true,
     ..PLAIN
 };
@@ -327,6 +327,22 @@ fn damaged_bytes_hide_no_match_beside_them() {
         let bytes = query("(?-u:[\\x80-\\xff])", REGEX);
         let found = all(&search(&bytes, buffer));
         assert_eq!(found, [2..3, 10..11, 11..12]);
+    });
+}
+
+/// The text is read in parts, and a line can be the first one of a part.
+#[test]
+fn damaged_bytes_hide_no_match_at_the_start_of_a_part() {
+    let options = Options {
+        word: true,
+        ..REGEX
+    };
+    let lines = 200_000;
+    let text = b"\x80\xe4\xb8\xad 123456789A\n".repeat(lines);
+    open(&text, "utf-8", |buffer| {
+        let found = search(&query("中", options), buffer);
+        // Nothing before the first line tells where a character starts.
+        assert_eq!(found.total(), lines as u64 - 1);
     });
 }
 

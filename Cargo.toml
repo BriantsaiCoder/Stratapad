@@ -16,3 +16,31 @@ unsafe_code = "forbid"
 strip = true
 lto = true
 codegen-units = 1
+
+# Pictures come with the toolkit. None of these draw, read or search a document.
+[profile.release.package.resvg]
+opt-level = "z"
+[profile.release.package.usvg]
+opt-level = "z"
+[profile.release.package.tiny-skia]
+opt-level = "z"
+[profile.release.package.tiny-skia-path]
+opt-level = "z"
+[profile.release.package.svgtypes]
+opt-level = "z"
+[profile.release.package.roxmltree]
+opt-level = "z"
+[profile.release.package.zune-jpeg]
+opt-level = "z"
+[profile.release.package.image-webp]
+opt-level = "z"
+[profile.release.package.png]
+opt-level = "z"
+[profile.release.package.image]
+opt-level = "z"
+[profile.release.package.url]
+opt-level = "z"
+[profile.release.package.serde_json]
+opt-level = "z"
+[profile.release.package.muda]
+opt-level = "z"

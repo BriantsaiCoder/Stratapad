@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod editor;
+mod folder;
 mod keys;
 mod leave;
 mod measure;
@@ -197,6 +198,15 @@ fn span((from, to): (usize, usize)) -> ui::Span {
     }
 }
 
+fn hit(line: &Line) -> ui::Hit {
+    ui::Hit {
+        kind: 0,
+        line: line.number.to_string().into(),
+        content: line.text.as_str().into(),
+        spots: ModelRc::new(VecModel::from_iter(line.spots.iter().copied().map(span))),
+    }
+}
+
 /// Show how the search goes on, and the part of the list on screen.
 fn show_found(ui: &Pad, found: Found) {
     ui.set_find_note(found.note.into());
@@ -221,13 +231,8 @@ fn show_found(ui: &Pad, found: Found) {
         new
     });
     if new {
-        let row = |line: &Line| ui::Hit {
-            line: line.number.to_string().into(),
-            content: line.text.as_str().into(),
-            spots: ModelRc::new(VecModel::from_iter(line.spots.iter().copied().map(span))),
-        };
         ui.set_hits(ModelRc::new(VecModel::from_iter(
-            list.lines.iter().map(row),
+            list.lines.iter().map(hit),
         )));
     }
 }
@@ -424,19 +429,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     ui.set_mac(platform::is_mac());
     ui.set_cjk(platform::cjk().into());
     ui.set_mono(platform::mono().into());
-    ui.on_runs(|s| {
-        ModelRc::new(VecModel::from(
-            stratapad_core::display_runs(&s)
-                .into_iter()
-                .map(|(column, kind, content)| ui::Run {
-                    column: column as i32,
-                    wide: kind == RunKind::Wide,
-                    control: kind == RunKind::Control,
-                    content: content.into(),
-                })
-                .collect::<Vec<_>>(),
-        ))
-    });
+    ui.on_runs(runs);
     measure::attach(&ui, start, probe, typing, report.clone());
     // Measurements leave nothing behind and start from nothing.
     let shelf = if probe || ci {
@@ -492,6 +485,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         platform::hold_sign_out(ui.window(), move || {
             holds.upgrade().is_some_and(|shell| shell.holds())
         });
+        // A window that starts minimized is not drawn for now.
+        slint::Timer::single_shot(std::time::Duration::from_millis(200), measure::started);
+        measure::first_drawing().await;
         let Some(shell) = first.upgrade() else { return };
         if let Some(path) = path {
             shell.open(path);
@@ -511,9 +507,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if !shell.written(std::time::Duration::from_secs(10)) {
         tracing::warn!("the settings or the open files could not be written in time");
     }
-    join_workers(threads, probe, std::time::Duration::from_secs(2))?;
+    let joined = join_workers(threads, probe, std::time::Duration::from_secs(2));
     drop(shell);
-    drop(painter);
+    if let Some(painter) = painter {
+        painter.close();
+    }
+    joined?;
     #[cfg(feature = "perf-trace")]
     perf::flush(start)?;
     hidden?;
@@ -522,6 +521,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         measure::result()?;
     }
     Ok(())
+}
+
+/// The parts of a text that are drawn on their own.
+fn runs(text: slint::SharedString) -> ModelRc<ui::Run> {
+    let runs = stratapad_core::display_runs(&text).into_iter();
+    ModelRc::new(VecModel::from_iter(runs.map(|(column, kind, content)| {
+        ui::Run {
+            column: column as i32,
+            wide: kind == RunKind::Wide,
+            control: kind == RunKind::Control,
+            content: content.into(),
+        }
+    })))
 }
 
 /// Lead everything the reader does in the window to the open documents.
@@ -589,6 +601,15 @@ fn connect(ui: &Pad, shell: &Rc<Shell>, typing: bool) {
         s.submit(Action::Do(Command::GoMatch(row.max(0) as usize, list)))
     });
     on!(on_export, |s| s.export());
+    on!(on_open_far, |s| s.open_far());
+    on!(on_pick_far, |s| s.pick_far());
+    on!(on_hunt, |s| s.hunt());
+    on!(on_stop_hunt, |s| s.stop_hunt());
+    on!(on_far_moved, |s| s.far_moved());
+    on!(on_far_ready, |s| s.far_ready());
+    on!(on_use_far, |s, row| s.use_far(row));
+    on!(on_take_far, |s| s.take_far());
+    on!(on_export_far, |s| s.export_far());
     ui.on_escape(|text| viewer::escape(&text).into());
     on!(on_clear_marks, |s| s
         .submit(Action::Do(Command::ClearMarks)));

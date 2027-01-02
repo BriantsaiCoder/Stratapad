@@ -94,18 +94,26 @@ if ($r.OverBudget.Count -ne 2 -or $r.SlowUi.Count -ne 1 -or $r.SlowUi[0].Stage -
 $r=Read-FrameTrace ($heavy+'frame 361 20000001 20000001 20000001 20000001 20000001 20000001 20000001 20000002'+
     'frame 364 30000001 30000001 30000001 30000001 30000001 30000001 30000001 30000002'+'trace_end') Drag 0
 if ($r.CallbackBudgetMet -or $r.OverBudget.Count -ne 2) { throw 'Opening work before a movement' }
-# Over-limit pages pass only when a computation without the viewer is over at least as often.
+# Pages over the limit fail when they are clearly more frequent than in a computation without the viewer.
+foreach ($case in @(1,2400,7,25200,.51706),@(1,6000,4,25200,.65629),@(2,2400,7,25200,.18101),@(3,2400,7,25200,.04952),@(0,6000,4,25200,1),@(3,3,0,3,.05),@(3,3,3,3,1)) {
+    $p=Get-FisherP $case[0] $case[1] $case[2] $case[3]
+    if ([math]::Abs($p-$case[4]) -gt .00005) { throw "Fisher $case gives $p" }
+}
 $page=@{DrawNs=@(1000000,3000000); DisplayIntervals=200; DisplayLongIntervals=1; Frames=300; OverPages=@(4); SlowUi=@(); DisplayStalls=@(@{Row=4}); UnpairedPrefetch=0}
 $calm=[long[]](@(2000000)*300)
 $busy=[long[]]($calm[0..298]+16000000L)
-if ((Get-ControlVerdict @($page) @($calm,$busy)).PageLimitMet -or !(Get-ControlVerdict @($page) @($busy,$busy)).PageLimitMet) { throw 'Control comparison' }
+$r=Get-ControlVerdict @($page) @($calm,$calm)
+if (!$r.PageLimitMet -or [math]::Abs($r.PageLimitP-1/3) -gt .00005) { throw 'One page over the limit' }
+$page.OverPages=@(4,7,10,13)
+if ((Get-ControlVerdict @($page) @($calm,$calm)).PageLimitMet -or !(Get-ControlVerdict @($page) @($busy,$busy)).PageLimitMet) { throw 'Control comparison' }
 $page.OverPages=@()
 $r=Get-ControlVerdict @($page) @($calm,$calm)
 if (!$r.PageLimitMet -or $r.DisplayLongPercent -ne .5 -or $r.UiDraw.P99 -ne 3 -or $r.Samples -ne 600 -or $r.SegmentOver.Count -ne 2 -or $r.DisplayStalls -ne 1) { throw 'Control totals' }
-$page.SlowUi=@(@{Ms=9})
+$page.SlowUi=@(@{Ms=9})*4
 if ((Get-ControlVerdict @($page) @($calm,$calm)).PageLimitMet) { throw 'Lost slow UI work' }
 $page.UnpairedPrefetch=1
-if ($null -ne (Get-ControlVerdict @($page) @($busy,$busy)).PageLimitMet) { throw 'Unknown page totals' }
+$r=Get-ControlVerdict @($page) @($busy,$busy)
+if ($null -ne $r.PageLimitMet -or $null -ne $r.PageLimitP) { throw 'Unknown page totals' }
 $heavy=[long[]](@(4000000)*300)
 foreach ($bad in @(,$calm),@($heavy,$heavy)) {
     $rejected=$false

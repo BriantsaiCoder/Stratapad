@@ -12,6 +12,7 @@ use slint::{
 };
 use std::{
     cell::{Cell, RefCell},
+    task::{Poll, Waker},
     time::{Duration, Instant},
 };
 
@@ -169,6 +170,8 @@ impl CustomApplicationHandler for Frames {
             return EventResult::Propagate;
         };
         let before = Instant::now();
+        // Whoever waits for this goes on after the event.
+        started();
         if window
             .dispatch_winit_window_event(event_loop, event)
             .is_err()
@@ -201,7 +204,40 @@ pub fn painted(shown: Option<Shown>) {
     observe(Event::Painted(shown));
 }
 
+/// The window has been drawn once, or there is nothing to wait for.
+pub fn started() {
+    if !STARTED.replace(true)
+        && let Some(waiting) = WAITING.take()
+    {
+        waiting.wake();
+    }
+}
+
+/// The first drawing of the window costs the most by far, because every letter
+/// of its controls is new. What comes after this is never a part of it.
+pub async fn first_drawing() {
+    std::future::poll_fn(|context| {
+        if STARTED.get() {
+            return Poll::Ready(());
+        }
+        WAITING.set(Some(context.waker().clone()));
+        Poll::Pending
+    })
+    .await;
+}
+
+#[test]
+fn nothing_is_opened_before_the_window_was_drawn() {
+    let mut context = std::task::Context::from_waker(Waker::noop());
+    let mut waiting = std::pin::pin!(first_drawing());
+    assert!(waiting.as_mut().poll(&mut context).is_pending());
+    started();
+    assert!(waiting.as_mut().poll(&mut context).is_ready());
+}
+
 thread_local! {
+    static STARTED: Cell<bool> = const {Cell::new(false)};
+    static WAITING: Cell<Option<Waker>> = const {Cell::new(None)};
     static OBSERVER: RefCell<Option<Observer>> = const {RefCell::new(None)};
     static TIMING: Cell<Option<[Instant;6]>> = const {Cell::new(None)};
     static RESULT: Cell<Result<(), &'static str>> = const {Cell::new(Err("incomplete scroll run"))};
