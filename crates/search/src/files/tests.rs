@@ -143,7 +143,7 @@ fn what_git_ignores_can_be_left_out() {
 
 #[test]
 fn a_wrong_rule_for_git_is_no_failure() {
-    let wrong = b"[b-a]\n*.out\n".as_slice();
+    let wrong = b"[b\n*.out\n".as_slice();
     let files = [
         (".gitignore", wrong),
         ("work/.gitignore", wrong),
@@ -189,6 +189,10 @@ fn rules_come_from_the_repository_alone() {
             };
             link(&other.join("info/exclude"), ".gitignore");
             link(&other, ".git");
+            fs::create_dir(work.join(".git")).unwrap();
+            link(&other.join("info"), ".git/info");
+            fs::create_dir(work.join(".git/info")).unwrap();
+            link(&other.join("info/exclude"), ".git/info/exclude");
         }
         // The rules of this repository end where the one in the folder starts.
         fs::create_dir_all(work.join(".git/info")).unwrap();
@@ -201,7 +205,7 @@ fn rules_come_from_the_repository_alone() {
 
 #[test]
 fn too_many_rules_for_git_are_told_and_not_used() {
-    let many = b"a?\n".repeat(200_000);
+    let many = b"a?\n".repeat(400_000);
     let files = [
         (".gitignore", b"*.out\n".as_slice()),
         ("a1", b"hit"),
@@ -211,13 +215,17 @@ fn too_many_rules_for_git_are_told_and_not_used() {
         ("in/b.out", b"hit"),
     ];
     folder(&files, |folder| {
-        let found = run(&query("hit", PLAIN), &scope(folder, ""), &NEVER);
+        let mut scope = scope(folder, "");
+        let found = run(&query("hit", PLAIN), &scope, &NEVER);
         assert_eq!(found.files.keys().collect::<Vec<_>>(), ["a1", "in/a2"]);
         let [failure] = &found.failed[..] else {
             panic!("{:?}", found.failed)
         };
         assert_eq!(failure.path, folder.join("in/.gitignore"));
         assert_eq!(failure.error.kind(), io::ErrorKind::FileTooLarge);
+        // Nothing is told about a folder that is not searched.
+        scope.deep = false;
+        assert_eq!(names(&scope), ["a1"]);
     });
 }
 

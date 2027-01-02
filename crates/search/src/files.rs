@@ -229,13 +229,18 @@ impl Query {
                 };
                 let (path, kind) = (entry.path(), entry.file_type());
                 let below = kind.is_some_and(|kind| kind.is_dir());
-                let ignored = || rules.as_ref().is_some_and(|all| all.leave_out(path, below));
+                let ignored = || {
+                    rules
+                        .as_ref()
+                        .is_some_and(|all| all.leave_out(path, below, cancel))
+                };
                 if entry.depth() > 0
                     && (entry.file_name() == ".git" || scope.names.leaves_out(&entry) || ignored())
                 {
                     return WalkState::Skip;
                 }
-                if let Some(rules) = rules.as_ref().filter(|_| below) {
+                let searched = below && (scope.deep || entry.depth() == 0);
+                if let Some(rules) = rules.as_ref().filter(|_| searched) {
                     rules.enter(path, |failure| each(Found::Failed(failure)));
                 }
                 if !kind.is_some_and(|kind| kind.is_file()) {

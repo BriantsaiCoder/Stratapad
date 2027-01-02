@@ -82,8 +82,8 @@ pub fn unread(e: &std::io::Error) -> &'static str {
         ErrorKind::PermissionDenied => "沒有讀取權限",
         ErrorKind::NotADirectory => "不是資料夾",
         ErrorKind::InvalidData | ErrorKind::UnexpectedEof => "讀取時內容剛好變更",
-        // Only what Git is told to ignore has a limit.
-        ErrorKind::FileTooLarge => "排除規則太多，沒有套用",
+        // The system can say so about any file, the search only about rules.
+        ErrorKind::FileTooLarge if e.raw_os_error().is_none() => "排除規則太多，沒有套用",
         _ => "讀取失敗，請檢查磁碟和連線",
     }
 }
