@@ -29,16 +29,27 @@ slint::slint! {
         HorizontalLayout { padding: 6px; padding-left: 8px; padding-right: 8px; Text { text: root.text; color: Palette.foreground; } }
     }
 
-    // A text that may be longer than its place, or than the window.
+    // A text that may be longer than its place. Slint puts a tooltip 8 px below the
+    // pointer and centers it there, even if that is not inside the window. It stays
+    // while the pointer moves on.
     component Whole inherits Rectangle {
         in property <string> text;
-        in property <length> most;
+        // Where the pointer is, and how far the window goes to the right and below.
+        in property <length> pointer-x;
+        in property <length> pointer-y;
+        in property <length> wide;
+        in property <length> high;
+        private property <length> from-x;
+        private property <length> from-y;
+        init => { root.from-x = root.pointer-x; root.from-y = root.pointer-y; }
+        x: clamp(self.width / -2, 12px - root.from-x, root.wide - 12px - root.from-x - self.width);
+        y: min(0px, root.high - 8px - root.from-y - self.height);
         width: told.width + 16px;
         height: told.height + 12px;
         background: Palette.alternate-background;
         border-width: 1px; border-color: Palette.border; border-radius: 4px;
         told := Text {
-            x: 8px; y: 6px; width: min(self.preferred-width, root.most);
+            x: 8px; y: 6px; width: min(self.preferred-width, root.wide - 40px);
             text: root.text; color: Palette.foreground; wrap: char-wrap;
         }
     }
@@ -238,7 +249,7 @@ slint::slint! {
             y: 2px; height: 34px; padding-left: 12px; padding-right: 8px; padding-top: 2px; padding-bottom: 2px; spacing: 6px;
             Text { text: "搜尋結果"; font-weight: 600; vertical-alignment: center; }
             // The end of a long path tells more than its beginning.
-            if root.place != "": Rectangle {
+            if root.place != "": source := Rectangle {
                 width: min(path.preferred-width, max(120px, (root.width - 300px) / 2));
                 clip: true;
                 path := Text { x: parent.width - self.width; width: self.preferred-width; height: parent.height; text: root.place; vertical-alignment: center; }
@@ -246,7 +257,8 @@ slint::slint! {
                     x: 0px; width: 16px; background: Palette.background;
                     Text { x: 0px; text: "…"; vertical-alignment: center; }
                 }
-                Tooltip { Whole { text: root.place; most: root.width - 40px; } }
+                near := TouchArea { }
+                Tooltip { Whole { text: root.place; pointer-x: source.x + near.mouse-x; pointer-y: source.y + near.mouse-y; wide: root.width; high: root.height; } }
             }
             Text { text: root.note; vertical-alignment: center; overflow: elide; min-width: 0px; horizontal-stretch: 1; }
             Chip { text: "匯出…"; name: "匯出搜尋結果"; enabled: root.total > 0; clicked => { root.export(); } }
@@ -296,7 +308,7 @@ slint::slint! {
                 }
                 over := TouchArea { clicked => { root.focus(); root.use(root.start + i); } }
                 // The name of the file is at the end of its path.
-                if hit.kind != 0 && row.end > root.width - 17px: Tooltip { Whole { text: hit.content; most: root.width - 40px; } }
+                if hit.kind != 0 && row.end > root.width - 17px: Tooltip { Whole { text: hit.content; pointer-x: over.mouse-x; pointer-y: row.y + over.mouse-y; wide: root.width; high: root.height - 14px; } }
             }
         }
         Rail {

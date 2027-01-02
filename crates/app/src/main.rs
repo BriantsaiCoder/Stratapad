@@ -429,19 +429,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     ui.set_mac(platform::is_mac());
     ui.set_cjk(platform::cjk().into());
     ui.set_mono(platform::mono().into());
-    ui.on_runs(|s| {
-        ModelRc::new(VecModel::from(
-            stratapad_core::display_runs(&s)
-                .into_iter()
-                .map(|(column, kind, content)| ui::Run {
-                    column: column as i32,
-                    wide: kind == RunKind::Wide,
-                    control: kind == RunKind::Control,
-                    content: content.into(),
-                })
-                .collect::<Vec<_>>(),
-        ))
-    });
+    ui.on_runs(runs);
     measure::attach(&ui, start, probe, typing, report.clone());
     // Measurements leave nothing behind and start from nothing.
     let shelf = if probe || ci {
@@ -533,6 +521,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         measure::result()?;
     }
     Ok(())
+}
+
+/// The parts of a text that are drawn on their own.
+fn runs(text: slint::SharedString) -> ModelRc<ui::Run> {
+    let runs = stratapad_core::display_runs(&text).into_iter();
+    ModelRc::new(VecModel::from_iter(runs.map(|(column, kind, content)| {
+        ui::Run {
+            column: column as i32,
+            wide: kind == RunKind::Wide,
+            control: kind == RunKind::Control,
+            content: content.into(),
+        }
+    })))
 }
 
 /// Lead everything the reader does in the window to the open documents.

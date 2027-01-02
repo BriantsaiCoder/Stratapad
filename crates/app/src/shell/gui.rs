@@ -510,7 +510,7 @@ const DISCARD: usize = 1;
 fn windows() {
     let (tx, events) = mpsc::channel();
     slint::platform::set_platform(Box::new(Screen(tx))).unwrap();
-    let scenes: [(&str, Scene); 50] = [
+    let scenes: [(&str, Scene); 51] = [
         ("messages stay", messages_stay_until_the_reader_goes_on),
         ("undo", undoing_everything_is_no_unsaved_change),
         ("quit", quitting_asks_about_what_was_typed_meanwhile),
@@ -556,6 +556,7 @@ fn windows() {
             the_list_of_a_folder_opens_files_only_on_demand,
         ),
         ("folder: panel", the_search_in_a_folder_needs_no_document),
+        ("folder: long", a_path_that_does_not_fit_is_shown_as_a_whole),
         ("stay", staying_leaves_no_question_behind),
         ("blocked: stay", staying_does_not_hold_back_a_message),
         ("long", a_long_question_leaves_its_buttons_in_reach),
@@ -1445,6 +1446,65 @@ fn a_match_far_to_the_right_of_a_large_file_is_shown(desk: &Desk) {
         let decor = desk.ui.get_decor();
         let shown = decor.iter().filter(|row| row.select.from < row.select.to);
         assert_eq!(shown.count(), 1, "{word} {}", desk.ui.get_position());
+    }
+}
+
+/// What another picture changed, from the left and from the top.
+fn changed(
+    before: &slint::SharedPixelBuffer<slint::Rgba8Pixel>,
+    after: &slint::SharedPixelBuffer<slint::Rgba8Pixel>,
+) -> [u32; 4] {
+    let (wide, mut found) = (before.width() as usize, [u32::MAX, u32::MAX, 0, 0]);
+    let pixels = before.as_slice().iter().zip(after.as_slice());
+    for (at, _) in pixels.enumerate().filter(|(_, (a, b))| a != b) {
+        let (x, y) = ((at % wide) as u32, (at / wide) as u32);
+        found = [
+            found[0].min(x),
+            found[1].min(y),
+            found[2].max(x),
+            found[3].max(y),
+        ];
+    }
+    found
+}
+
+fn a_path_that_does_not_fit_is_shown_as_a_whole(desk: &Desk) {
+    use slint::platform::WindowEvent::PointerMoved;
+    desk.ui.on_runs(crate::runs);
+    let deep = desk.dir.join("long-name-".repeat(20));
+    let long = deep.join("name-".repeat(48)).join("name-".repeat(48));
+    fs::create_dir_all(&long).unwrap();
+    fs::write(long.join("c.txt"), "there").unwrap();
+    fs::write(deep.join("a.txt"), "there\n".repeat(4)).unwrap();
+    desk.open("a.txt");
+    desk.shell.state.borrow_mut().hunt.choose(&deep);
+    hunt(desk, "there");
+    assert_eq!(desk.ui.get_far_place(), deep.display().to_string());
+    let window = desk.ui.window();
+    let scale = window.scale_factor();
+    let size = window.size().to_logical(scale);
+    let look = |x: f32, y: f32| {
+        let position = slint::LogicalPosition::new(x, y);
+        window.dispatch_event(PointerMoved { position });
+        for _ in 0..3 {
+            desk.rest();
+        }
+        window.take_snapshot().unwrap()
+    };
+    // The list is 200 px high and above the last line of the window.
+    let top = size.height - 238.0;
+    let away = || look(700.0, top - 100.0);
+    // Wherever the pointer is, all of it is in the window. The long one is the last row.
+    let edge = size.width - 30.0;
+    for (x, y) in [(200.0, 20.0), (20.0, 180.0), (700.0, 180.0), (edge, 180.0)] {
+        let [left, _, right, bottom] = changed(&away(), &look(x, top + y));
+        let (left, right) = (left as f32 / scale, right as f32 / scale);
+        assert!(left >= 10.0 && right <= size.width - 10.0, "{left} {right}");
+        assert!(right - left > 400.0, "{left} {right}");
+        assert!(
+            bottom as f32 / scale <= size.height - 10.0,
+            "{bottom} {scale}"
+        );
     }
 }
 
